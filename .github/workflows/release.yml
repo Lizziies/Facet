@@ -70,7 +70,7 @@ jobs:
       - name: configure
         shell: pwsh
         run: |
-          cmake -S . -B build -G "Visual Studio 17 2022" -A x64 `
+          cmake -S . -B build -A x64 `
             -DFACET_VERSION="${{ steps.ver.outputs.version }}" `
             -DFACET_REPO_OWNER="${{ github.repository_owner }}" `
             -DFACET_REPO_NAME="${{ github.event.repository.name }}"

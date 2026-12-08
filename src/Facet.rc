@@ -1,0 +1,30 @@
+#include <windows.h>
+
+1 RCDATA "../loader/fonts/InstrumentSerif-Italic.ttf"
+2 RCDATA "../loader/fonts/BricolageGrotesque-Regular.ttf"
+3 RCDATA "../loader/fonts/BricolageGrotesque-SemiBold.ttf"
+4 RCDATA "../loader/fonts/JetBrainsMono-Regular.ttf"
+5 RCDATA "../loader/hero.png"
+
+VS_VERSION_INFO VERSIONINFO
+FILEVERSION FACET_VERSION_RC
+PRODUCTVERSION FACET_VERSION_RC
+FILEOS VOS_NT_WINDOWS32
+FILETYPE VFT_DLL
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904B0"
+        BEGIN
+            VALUE "FileDescription", "Facet"
+            VALUE "FileVersion", FACET_VERSION
+            VALUE "ProductName", "Facet"
+            VALUE "ProductVersion", FACET_VERSION
+            VALUE "OriginalFilename", "Facet.dll"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0409, 1200
+    END
+END

@@ -1,0 +1,12 @@
+title = "Facet secret scan"
+
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "ImGui keyboard range check is not an API key"
+targetRules = ["generic-api-key"]
+condition = "AND"
+regexTarget = "line"
+paths = ['''^lib/imgui/imgui\.cpp$''']
+regexes = ['''^\s*if \(\(key >= ImGuiKey_0 && key <= ImGuiKey_9\) \|\| \(key >= ImGuiKey_A && key <= ImGuiKey_Z\) \|\| \(key >= ImGuiKey_Keypad0 && key <= ImGuiKey_Keypad9\)\s*$''']

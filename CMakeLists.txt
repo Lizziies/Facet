@@ -1,0 +1,78 @@
+cmake_minimum_required(VERSION 3.20)
+project(Facet LANGUAGES C CXX RC)
+
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+
+if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
+    set(CMAKE_BUILD_TYPE Release)
+endif()
+
+if(NOT DEFINED FACET_VERSION)
+    set(FACET_VERSION "0.3.1")
+endif()
+if(NOT DEFINED FACET_REPO_OWNER)
+    set(FACET_REPO_OWNER "Lizziies")
+endif()
+if(NOT DEFINED FACET_REPO_NAME)
+    set(FACET_REPO_NAME "Facet")
+endif()
+string(REGEX REPLACE "[-+].*$" "" FACET_VERSION_CORE "${FACET_VERSION}")
+string(REPLACE "." "," FACET_VERSION_RC "${FACET_VERSION_CORE},0")
+
+# sigs.json goes into the dll as bytes, so a missing or broken override file never leaves Facet without signatures
+set(SIGS_JSON ${CMAKE_CURRENT_SOURCE_DIR}/sigs/sigs.json)
+set(SIGS_CPP ${CMAKE_CURRENT_BINARY_DIR}/BundledSigs.cpp)
+file(READ ${SIGS_JSON} sigs_hex HEX)
+string(REGEX REPLACE "([0-9a-f][0-9a-f])" "0x\\1," sigs_bytes "${sigs_hex}")
+file(CONFIGURE OUTPUT ${SIGS_CPP} CONTENT "static const char bytes[] = {${sigs_bytes}0x00};\nextern const char* facetBundledSigs;\nconst char* facetBundledSigs = bytes;\n")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${SIGS_JSON})
+
+file(GLOB_RECURSE SOURCES CONFIGURE_DEPENDS src/*.cpp)
+set(MINIZ_SOURCES lib/miniz/miniz.c)
+file(GLOB MINHOOK_SOURCES lib/minhook/src/*.c lib/minhook/src/hde/hde64.c)
+set(IMGUI_SOURCES
+    lib/imgui/imgui.cpp
+    lib/imgui/imgui_draw.cpp
+    lib/imgui/imgui_tables.cpp
+    lib/imgui/imgui_widgets.cpp
+    lib/imgui/backends/imgui_impl_dx11.cpp
+    lib/imgui/backends/imgui_impl_win32.cpp
+)
+
+add_library(Facet SHARED ${SOURCES} src/Facet.rc ${SIGS_CPP} ${MINHOOK_SOURCES} ${MINIZ_SOURCES} ${IMGUI_SOURCES})
+set_source_files_properties(src/Facet.rc PROPERTIES OBJECT_DEPENDS
+    "${CMAKE_CURRENT_SOURCE_DIR}/loader/fonts/InstrumentSerif-Italic.ttf;${CMAKE_CURRENT_SOURCE_DIR}/loader/fonts/BricolageGrotesque-Regular.ttf;${CMAKE_CURRENT_SOURCE_DIR}/loader/fonts/BricolageGrotesque-SemiBold.ttf;${CMAKE_CURRENT_SOURCE_DIR}/loader/fonts/JetBrainsMono-Regular.ttf;${CMAKE_CURRENT_SOURCE_DIR}/loader/hero.png")
+set_target_properties(Facet PROPERTIES PREFIX "")
+target_include_directories(Facet PRIVATE src lib/minhook/include lib/imgui lib/imgui/backends lib/json lib/miniz lib/stb)
+target_compile_definitions(Facet PRIVATE FACET_VERSION="${FACET_VERSION}" FACET_VERSION_RC=${FACET_VERSION_RC} WIN32_LEAN_AND_MEAN NOMINMAX UNICODE _UNICODE IMGUI_DEFINE_MATH_OPERATORS MINIZ_NO_STDIO MINIZ_NO_TIME)
+target_link_libraries(Facet PRIVATE d3d11 d3d12 dxgi d3dcompiler dwmapi imm32 version shell32 ole32 user32)
+
+add_executable(FacetLoader WIN32
+    loader/Main.cpp loader/View.cpp loader/Worker.cpp loader/Inject.cpp loader/Image.cpp loader/Lang.cpp loader/Log.cpp loader/Update.cpp loader/Loader.rc
+    ${IMGUI_SOURCES})
+target_include_directories(FacetLoader PRIVATE lib/imgui lib/imgui/backends lib/json)
+target_compile_definitions(FacetLoader PRIVATE UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN _WIN32_WINNT=0x0A00 IMGUI_DEFINE_MATH_OPERATORS
+    FACET_VERSION="${FACET_VERSION}" FACET_VERSION_RC=${FACET_VERSION_RC}
+    FACET_REPO_OWNER="${FACET_REPO_OWNER}" FACET_REPO_NAME="${FACET_REPO_NAME}")
+set_source_files_properties(loader/Loader.rc PROPERTIES OBJECT_DEPENDS
+    "${CMAKE_CURRENT_SOURCE_DIR}/loader/facet.ico;${CMAKE_CURRENT_SOURCE_DIR}/loader/Loader.manifest;${CMAKE_CURRENT_SOURCE_DIR}/loader/hero.png")
+target_link_libraries(FacetLoader PRIVATE advapi32 bcrypt user32 windowscodecs d3d11 dxgi d3dcompiler dwmapi imm32 version shell32 ole32 winhttp)
+
+if(MSVC)
+    # /EHa: guard::call catches access violations with __try, and only with /EHa does the unwind run destructors, so
+    # a fault inside a hook body cannot leave a std::mutex locked and hang the next caller
+    target_compile_options(Facet PRIVATE /utf-8 /W3 /permissive- /EHa /bigobj)
+    # only the pdb's file name goes into the dll, not the folder it was built in
+    target_link_options(Facet PRIVATE /PDBALTPATH:%_PDB%)
+    target_link_options(FacetLoader PRIVATE /PDBALTPATH:%_PDB% /MANIFEST:NO)
+    target_compile_options(FacetLoader PRIVATE /utf-8 /W3 /permissive- /EHsc)
+else()
+    target_compile_options(Facet PRIVATE -Wall -Wno-unknown-pragmas -Wno-missing-field-initializers)
+    # COM methods that return structs (ID3D12CommandQueue::GetDesc) need the MSVC calling convention
+    target_compile_definitions(Facet PRIVATE WIDL_EXPLICIT_AGGREGATE_RETURNS)
+    target_link_options(Facet PRIVATE -static -static-libgcc -static-libstdc++ -s)
+    target_compile_options(FacetLoader PRIVATE -Wall -municode -Wno-missing-field-initializers)
+    target_link_options(FacetLoader PRIVATE -municode -mwindows -static -static-libgcc -static-libstdc++ -s)
+endif()

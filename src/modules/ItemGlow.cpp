@@ -1,0 +1,383 @@
+#include "ItemGlow.hpp"
+#include "ItemIcons.hpp"
+#include "core/Guard.hpp"
+#include "core/Lang.hpp"
+#include "core/Log.hpp"
+#include "game/Gui.hpp"
+#include "game/Memory.hpp"
+#include "hook/Hook.hpp"
+#include "hook/Input.hpp"
+#include "sig/Sigs.hpp"
+#include "ui/Theme.hpp"
+#include "ui/Ui.hpp"
+
+#include <windows.h>
+
+#include <algorithm>
+#include <cmath>
+#include <string>
+#include <string_view>
+#include <unordered_map>
+
+namespace {
+
+constexpr theme::Swatch swatches[] = {
+    {"Pink", 0xF28DB2}, {"Bubblegum", 0xFF6FB5}, {"Purple", 0xB79CFF}, {"Gold", 0xFFD27A},
+    {"Mint", 0x7FE8C3}, {"Sky", 0x7CC8FF},       {"Red", 0xFF5A6E},    {"White", 0xFFFFFF},
+};
+constexpr int swatchCount = int(std::size(swatches));
+
+struct KindInfo {
+    const char* id;
+    const char* label;
+    const char* key;
+    bool on;
+    int color;
+    // the game's own texture under data/resource_packs/vanilla, without the extension
+    const char* vanilla;
+};
+
+constexpr KindInfo kinds[ItemGlow::KindCount] = {
+    {"totem_of_undying", "Totems", "totem", true, 0, "textures/items/totem"},
+    {"end_crystal", "End Crystals", "crystal", false, 2, "textures/items/end_crystal"},
+    {"respawn_anchor", "Respawn Anchors", "anchor", false, 6, "textures/blocks/respawn_anchor_side0"},
+    {"glowstone", "Glowstone", "glowstone", false, 3, "textures/blocks/glowstone"},
+    {"obsidian", "Obsidian", "obsidian", false, 5, "textures/blocks/obsidian"},
+};
+
+constexpr const char* styleNames[] = {"Glow", "Frame", "Fill"};
+
+// InventoryItemRenderer::render(MinecraftUIRenderContext&, IClientInstance&, UIControl&, int pass, RectangleArea&),
+// slot 16 of its vtable (1.26.65: +0x5756d60). Every item slot of the JSON UI is a control with its own clone of
+// this renderer, and the renderer keeps the ItemStack it shows. Called once per render pass.
+using RenderFn = void (*)(void*, void*, void*, void*, int, void*);
+RenderFn originalRender = nullptr;
+bool hooked = false;
+std::atomic<ItemGlow*> owner{nullptr};
+
+// Items are rebuilt with every world, so a cached address is checked against the first bytes of the item, which
+// hold its vtable and the start of its own fields.
+struct Known {
+    uint64_t tag[2];
+    int kind;
+};
+std::mutex cacheLock;
+std::unordered_map<uintptr_t, Known> kindCache;
+
+// MSVC std::string: inline buffer or heap pointer at +0, size at +0x10, capacity at +0x18
+bool readString(uintptr_t at, std::string& out) {
+    size_t size = mem::get<size_t>(at + 0x10, ~size_t(0)), cap = mem::get<size_t>(at + 0x18, 0);
+    if (size == 0 || size > 96 || cap < size || cap > (1u << 20)) return false;
+    uintptr_t text = cap >= 16 ? mem::pointer(at) : at;
+    out.resize(size);
+    return mem::readBytes(text, out.data(), size);
+}
+
+int kindOfName(std::string_view name) {
+    if (auto colon = name.find(':'); colon != std::string_view::npos) {
+        if (name.substr(0, colon) != "minecraft") return -1;
+        name.remove_prefix(colon + 1);
+    }
+    for (int k = 0; k < ItemGlow::KindCount; k++)
+        if (name == kinds[k].id) return k;
+    return -1;
+}
+
+bool looksLikeId(const std::string& s) {
+    return std::all_of(s.begin(), s.end(), [](char c) { return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == ':' || c == '.'; });
+}
+
+// The item's full name sits in a HashedString at Item+0x120 (hash, then the string at +0x128); the game compares
+// it there when it checks a slot. If an update moves it, the first identifier-shaped string in the item is used.
+int classify(uintptr_t item) {
+    std::string s;
+    int at = sigs::offset("item.name");
+    if (at >= 0 && readString(item + at, s) && s.find(':') != std::string::npos && looksLikeId(s)) return kindOfName(s);
+    for (int o = 0; o < 0x400; o += 8)
+        if (readString(item + o, s) && s.starts_with("minecraft:") && looksLikeId(s)) return kindOfName(s);
+    return -1;
+}
+
+int kindOf(uintptr_t item) {
+    uint64_t tag[2]{};
+    int name = sigs::offset("item.name");
+    if (!mem::read(item, tag[0]) || (name >= 8 && !mem::read(item + name - 8, tag[1]))) return -1;
+    std::scoped_lock g(cacheLock);
+    auto it = kindCache.find(item);
+    if (it != kindCache.end() && it->second.tag[0] == tag[0] && it->second.tag[1] == tag[1]) return it->second.kind;
+    int k = classify(item);
+    if (kindCache.size() > 4096) kindCache.clear();
+    kindCache[item] = {{tag[0], tag[1]}, k};
+    return k;
+}
+
+std::mutex totemLock;
+std::vector<std::pair<slots::Seen, ULONGLONG>> totems;
+std::atomic<float> lastScale{0.f};
+constexpr ULONGLONG recentMs = 150;
+
+void noteTotem(const slots::Seen& seen) {
+    ULONGLONG now = GetTickCount64();
+    std::scoped_lock g(totemLock);
+    std::erase_if(totems, [&](const auto& t) { return now - t.second > recentMs; });
+    for (auto& t : totems)
+        if (std::fabs(t.first.x - seen.x) < 0.5f && std::fabs(t.first.y - seen.y) < 0.5f) {
+            t.second = now;
+            return;
+        }
+    if (totems.size() < 32) totems.push_back({seen, now});
+}
+
+void collect(uintptr_t self, uintptr_t ctx, uintptr_t control) {
+    ItemGlow* glow = owner.load();
+    // the icons for the menu preview are taken even with the module off
+    if (!glow) return;
+    int stack = sigs::offset("itemRenderer.stack"), itemAt = sigs::offset("stack.item");
+    int pos = sigs::offset("control.pos"), size = sigs::offset("control.size");
+    if (stack < 0 || itemAt < 0 || pos < 0 || size < 0) return;
+    uintptr_t item = mem::pointer(mem::pointer(self + stack + itemAt));
+    if (!item) return;
+    int kind = kindOf(item);
+    if (kind < 0) return;
+    float s = gui::scale(ctx);
+    if (s <= 0.f) return;
+    float x = mem::get<float>(control + pos), y = mem::get<float>(control + pos + 4);
+    float w = mem::get<float>(control + size), h = mem::get<float>(control + size + 4);
+    if (!(w > 0.f && h > 0.f && w < 200.f && h < 200.f)) return;
+    icons::seen(kind, x * s, y * s, w * s, h * s);
+    lastScale = s;
+    if (kind == ItemGlow::Totem && input::gameMouse()) noteTotem({x * s, y * s, w * s, h * s});
+    if (glow->enabled() && glow->wants(kind)) glow->add({x * s, y * s, w * s, h * s, s, kind});
+}
+
+void render(void* self, void* ctx, void* client, void* control, int pass, void* clip) {
+    hook::Active active;
+    originalRender(self, ctx, client, control, pass, clip);
+    guard::call("item glow", [&] { collect(uintptr_t(self), uintptr_t(ctx), uintptr_t(control)); });
+}
+
+void install() {
+    uintptr_t target = sigs::address("InventoryItemRenderer::render");
+    if (!target) {
+        logger::warn("item glow: signature InventoryItemRenderer::render missing, module stays grey");
+        return;
+    }
+    hooked = hook::install("InventoryItemRenderer::render", reinterpret_cast<void*>(target), render, &originalRender);
+    if (hooked) logger::info("item glow hook installed");
+}
+
+}
+
+ItemGlow::ItemGlow()
+    : Module("Totem Highlight",
+             "Totems glow in every slot: hotbar, inventory, offhand and chests, so you find the next one right away when "
+             "you re-totem. Crystals, anchors, glowstone and obsidian too if you want, each in its own color.") {
+    present("Item Highlight", "Totem", "highlight", "Totems and crystals glow in every slot.");
+    auto& s = settings();
+    for (int k = 0; k < KindCount; k++) {
+        // s[key] would insert a null for every kind that was never saved, and that null ends up in config.json
+        auto it = s.find(kinds[k].key);
+        bool stored = it != s.end() && it->is_object();
+        if (it != s.end() && !stored) s.erase(it);
+        on_[k] = stored ? config::read(*it, "on", kinds[k].on) : kinds[k].on;
+        color_[k] = std::clamp(stored ? config::read(*it, "color", kinds[k].color) : kinds[k].color, 0, swatchCount - 1);
+    }
+    style_ = std::clamp(config::read(s, "style", int(Glow)), 0, 2);
+    strength_ = std::clamp(config::read(s, "strength", 80), 20, 100);
+    pulse_ = config::read(s, "pulse", true);
+    sparkle_ = config::read(s, "sparkle", false);
+    icons::Kind list[KindCount];
+    for (int k = 0; k < KindCount; k++) list[k] = {kinds[k].key, kinds[k].vanilla};
+    icons::install(list, KindCount);
+    install();
+    owner = this;
+}
+
+ItemGlow::~ItemGlow() { owner = nullptr; }
+
+bool ItemGlow::available() const { return hooked; }
+
+void ItemGlow::add(const Slot& s) {
+    std::scoped_lock g(lock_);
+    for (auto& p : pending_)
+        if (std::fabs(p.x - s.x) < 0.5f && std::fabs(p.y - s.y) < 0.5f) return;
+    if (pending_.size() < 256) pending_.push_back(s);
+}
+
+void ItemGlow::save() {
+    auto& s = settings();
+    for (int k = 0; k < KindCount; k++) s[kinds[k].key] = {{"on", on_[k].load()}, {"color", color_[k].load()}};
+    s["style"] = style_.load();
+    s["strength"] = strength_.load();
+    s["pulse"] = pulse_.load();
+    s["sparkle"] = sparkle_.load();
+    saved();
+}
+
+// The game can skip a UI pass now and then; holding the last slots for two frames keeps the glow from flickering.
+void ItemGlow::onFrame(ImDrawList* draw) {
+    {
+        std::scoped_lock g(lock_);
+        if (!pending_.empty() || ++emptyFrames_ > 2) {
+            shown_.swap(pending_);
+            pending_.clear();
+            emptyFrames_ = 0;
+        }
+    }
+    if (shown_.empty()) return;
+    float t = float(GetTickCount64() % 100000) / 1000.f;
+    for (auto& s : shown_) paint(draw, s, swatches[color_[s.kind]].rgb, t);
+}
+
+void ItemGlow::paint(ImDrawList* draw, const Slot& s, ImU32 rgb, float t) const {
+    float px = s.px;
+    float k = strength_ / 100.f;
+    float beat = pulse_ ? 0.78f + 0.22f * std::sin(t * 3.4f + s.x * 0.01f) : 1.f;
+    float pad = px;
+    ImVec2 a{s.x - pad, s.y - pad}, b{s.x + s.w + pad, s.y + s.h + pad};
+    float round = 3.f * px;
+    int style = style_;
+
+    if (style == Glow) {
+        for (int i = 0; i < 6; i++) {
+            float grow = (i + 0.5f) * 1.4f * px;
+            float alpha = k * beat * 0.34f * (1.f - i / 6.f) * (1.f - i / 6.f);
+            draw->AddRect({a.x - grow, a.y - grow}, {b.x + grow, b.y + grow}, theme::rgba(rgb, alpha), round + grow, 0, 1.6f * px);
+        }
+    }
+    // The overlay lies over the game, so anything inside the slot would tint the item and make it look see-through.
+    // Fill colours only the slot's border, the GUI unit between the slot edge and the item.
+    if (style == Fill) {
+        float band = pad + 0.5f * px;
+        draw->AddRect({a.x + band * 0.5f, a.y + band * 0.5f}, {b.x - band * 0.5f, b.y - band * 0.5f}, theme::rgba(rgb, k * beat * 0.6f), round, 0, band);
+    }
+    draw->AddRect(a, b, theme::rgba(rgb, std::min(1.f, k * beat * (style == Frame ? 1.f : 0.85f))), round, 0, (style == Frame ? 1.6f : 1.1f) * px);
+
+    if (!sparkle_) return;
+    float twinkle = 0.5f + 0.5f * std::sin(t * 5.1f + s.y * 0.03f);
+    ImVec2 c{b.x - 2.2f * px, a.y + 2.2f * px};
+    float r = (1.6f + 1.4f * twinkle) * px, w = r * 0.28f;
+    ImU32 star = theme::rgba(0xFFFFFF, k * (0.45f + 0.55f * twinkle));
+    draw->AddQuadFilled({c.x, c.y - r}, {c.x + w, c.y}, {c.x, c.y + r}, {c.x - w, c.y}, star);
+    draw->AddQuadFilled({c.x - r, c.y}, {c.x, c.y - w}, {c.x + r, c.y}, {c.x, c.y + w}, star);
+}
+
+void ItemGlow::preview() {
+    float sc = ui::scale();
+    float slot = 40.f * sc, gap = 6.f * sc;
+    ImVec2 p = ImGui::GetCursorScreenPos();
+    ImDrawList* d = ImGui::GetWindowDrawList();
+    float t = float(GetTickCount64() % 100000) / 1000.f;
+    int shown[] = {Totem, -1, Crystal, -1, Totem};
+    for (int i = 0; i < 5; i++) {
+        ImVec2 a{p.x + i * (slot + gap), p.y}, b{a.x + slot, a.y + slot};
+        d->AddRectFilled(a, b, IM_COL32(58, 52, 66, 255), 4.f * sc);
+        d->AddRect(a, b, IM_COL32(24, 20, 28, 255), 4.f * sc, 0, 2.f * sc);
+        int kind = shown[i];
+        if (kind < 0) continue;
+        ImVec2 c{(a.x + b.x) * 0.5f, (a.y + b.y) * 0.5f};
+        float half = slot * 0.5f - 5.f * sc;
+        if (ImTextureID tex = icons::texture(kind)) theme::pixelImage(d, tex, {c.x - half, c.y - half}, {c.x + half, c.y + half});
+        if (!on_[kind]) continue;
+        Slot s{a.x + 4.f * sc, a.y + 4.f * sc, slot - 8.f * sc, slot - 8.f * sc, slot / 18.f, kind};
+        paint(d, s, swatches[color_[kind]].rgb, t);
+    }
+    ImGui::Dummy({5.f * slot + 4.f * gap, slot + 4.f * sc});
+    if (!icons::fromPack(Totem) || !icons::fromPack(Crystal))
+        theme::hint("Until a totem and a crystal have been in a slot, the preview shows the game's own textures; after that the ones from your pack.");
+    ImGui::Dummy({0.f, 6.f * sc});
+}
+
+void ItemGlow::kindRow(int kind) {
+    float sc = ui::scale();
+    ImDrawList* d = ImGui::GetWindowDrawList();
+    float width = ImGui::GetContentRegionAvail().x;
+    ImVec2 p = ImGui::GetCursorScreenPos();
+    ImGui::PushID(kind);
+    d->AddText(theme::regular(), 14.f * sc, {p.x, p.y + 2.f * sc}, theme::text(on_[kind] ? 0.95f : 0.55f), i18n::tr(kinds[kind].label));
+    ImGui::SetCursorScreenPos({p.x + width - 38.f * sc, p.y});
+    if (theme::toggle("on", on_[kind], true)) {
+        on_[kind] = !on_[kind];
+        save();
+    }
+    ImGui::SetCursorScreenPos({p.x, p.y + 26.f * sc});
+    int color = color_[kind];
+    if (theme::swatches("color", swatches, color, on_[kind])) {
+        color_[kind] = color;
+        save();
+    }
+    ImGui::PopID();
+    ImGui::Dummy({0.f, 4.f * sc});
+}
+
+void ItemGlow::drawSettings() {
+    float sc = ui::scale();
+    preview();
+    theme::heading("Look");
+    int style = style_;
+    if (theme::chips("style", styleNames, style)) {
+        style_ = style;
+        save();
+    }
+    ImGui::Dummy({0.f, 6.f * sc});
+    int strength = strength_;
+    if (theme::slider("Strength", &strength, 20, 100, "%d %%")) {
+        strength_ = strength;
+        save();
+    }
+    auto flag = [&](const char* label, std::atomic<bool>& value) {
+        if (!theme::toggleRow(label, value)) return;
+        value = !value;
+        save();
+    };
+    ImGui::Dummy({0.f, 4.f * sc});
+    flag("Pulse", pulse_);
+    flag("Sparkle", sparkle_);
+    ImGui::Dummy({0.f, 6.f * sc});
+    theme::heading("Items");
+    for (int k = 0; k < KindCount; k++) kindRow(k);
+    ImGui::Dummy({0.f, 16.f * sc});
+}
+
+namespace slots {
+
+std::vector<Seen> recentTotems() {
+    ULONGLONG now = GetTickCount64();
+    std::vector<Seen> out;
+    std::scoped_lock g(totemLock);
+    for (auto& t : totems)
+        if (now - t.second <= recentMs) out.push_back(t.first);
+    return out;
+}
+
+float guiScale() { return lastScale; }
+
+}
+
+static const i18n::Entry german[] = {
+    {"Totems and crystals glow in every slot.", "Totems und Crystals leuchten in jedem Slot."},
+    {"Look", "Aussehen"},
+    {"Items", "Items"},
+    {"Bubblegum", "Kaugummi"},
+    {"Mint", "Minze"},
+    {"End Crystals", "End-Crystals"},
+    {"Respawn Anchors", "Anker"},
+    {"Pink", "Rosa"},
+    {"Until a totem and a crystal have been in a slot, the preview shows the game's own textures; after that the ones from your pack.",
+     "Bis Totem und Crystal einmal in einem Slot waren, zeigt die Vorschau die Texturen des Spiels, danach die aus deinem Pack."},
+    {"Purple", "Lila"},
+    {"Sky", "Himmel"},
+    {"Red", "Rot"},
+    {"White", "Weiß"},
+    {"Glow", "Leuchten"},
+    {"Frame", "Rahmen"},
+    {"Fill", "Fläche"},
+    {"Totems glow in every slot: hotbar, inventory, offhand and chests, so you find the next one right away when "
+     "you re-totem. Crystals, anchors, glowstone and obsidian too if you want, each in its own color.",
+     "Totems leuchten in jedem Slot: Hotbar, Inventar, Offhand und Kisten. So findest du beim Nachlegen sofort den nächsten. "
+     "Auf Wunsch auch Crystals, Anker, Glowstone und Obsidian, jedes in seiner Farbe."},
+    {"Strength", "Stärke"},
+    {"Pulse", "Pulsieren"},
+    {"Sparkle", "Glitzer"},
+};
+static const i18n::Table table(german);

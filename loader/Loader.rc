@@ -1,0 +1,32 @@
+#include <windows.h>
+
+1 ICON "facet.ico"
+2 RCDATA "fonts/BricolageGrotesque-Regular.ttf"
+3 RCDATA "fonts/BricolageGrotesque-SemiBold.ttf"
+4 RCDATA "fonts/InstrumentSerif-Italic.ttf"
+5 RCDATA "hero.png"
+6 RCDATA "fonts/JetBrainsMono-Regular.ttf"
+1 24 "Loader.manifest"
+
+VS_VERSION_INFO VERSIONINFO
+FILEVERSION FACET_VERSION_RC
+PRODUCTVERSION FACET_VERSION_RC
+FILEOS VOS_NT_WINDOWS32
+FILETYPE VFT_APP
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040704B0"
+        BEGIN
+            VALUE "FileDescription", "Facet Loader"
+            VALUE "FileVersion", FACET_VERSION
+            VALUE "ProductName", "Facet"
+            VALUE "ProductVersion", FACET_VERSION
+            VALUE "OriginalFilename", "FacetLoader.exe"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0407, 1200
+    END
+END

@@ -1,0 +1,365 @@
+#include "ItemIcons.hpp"
+#include "core/Image.hpp"
+#include "core/Paths.hpp"
+#include "hook/Dx.hpp"
+
+#include <windows.h>
+#include <d3d11.h>
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstring>
+#include <fstream>
+#include <mutex>
+#include <string>
+#include <vector>
+
+namespace icons {
+
+namespace {
+
+struct Rect {
+    int x = 0, y = 0, w = 0, h = 0;
+};
+
+struct Shot {
+    ID3D11Texture2D* staging = nullptr;
+    DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
+    int w = 0, h = 0, age = 0;
+    bool pending = false;
+};
+
+struct Icon {
+    ID3D11ShaderResourceView* view = nullptr;
+    ULONGLONG taken = 0;
+    bool clean = false;
+    bool captured = false;
+    Shot shot;
+    // the pixels of the current icon; a copy that matches them changes nothing
+    std::vector<uint8_t> pixels;
+};
+
+std::mutex lock;
+std::array<Rect, maxKinds> spotted{};
+std::array<Icon, maxKinds> list{};
+std::vector<std::string> names;
+std::vector<std::string> vanillas;
+bool loaded = false;
+
+// Until an icon came off the screen cleanly it is tried every few seconds; after that a pack swap only needs to show
+// up eventually. Each try is a copy and a readback in the middle of the game's frame.
+constexpr ULONGLONG retryMs = 4000, refreshMs = 30000;
+
+std::filesystem::path fileOf(int kind) { return paths::root() / L"icons" / (names[size_t(kind)] + ".rgba"); }
+
+float half(uint16_t h) {
+    int e = (h >> 10) & 0x1f, m = h & 0x3ff;
+    float v = e == 0 ? std::ldexp(float(m), -24) : e == 31 ? 1.f : std::ldexp(float(m | 0x400), e - 25);
+    return h & 0x8000 ? -v : v;
+}
+
+uint8_t unit(float v) { return uint8_t(std::clamp(v, 0.f, 1.f) * 255.f + 0.5f); }
+
+bool toRgba(DXGI_FORMAT f, const uint8_t* src, UINT pitch, int w, int h, std::vector<uint8_t>& out) {
+    out.resize(size_t(w) * h * 4);
+    for (int y = 0; y < h; y++) {
+        const uint8_t* row = src + size_t(y) * pitch;
+        uint8_t* o = out.data() + size_t(y) * w * 4;
+        for (int x = 0; x < w; x++, o += 4) {
+            switch (f) {
+            case DXGI_FORMAT_R8G8B8A8_UNORM:
+            case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
+                std::memcpy(o, row + x * 4, 3);
+                break;
+            case DXGI_FORMAT_B8G8R8A8_UNORM:
+            case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
+            case DXGI_FORMAT_B8G8R8X8_UNORM:
+                o[0] = row[x * 4 + 2], o[1] = row[x * 4 + 1], o[2] = row[x * 4];
+                break;
+            case DXGI_FORMAT_R10G10B10A2_UNORM: {
+                uint32_t p;
+                std::memcpy(&p, row + x * 4, 4);
+                o[0] = uint8_t((p & 0x3ff) >> 2), o[1] = uint8_t(((p >> 10) & 0x3ff) >> 2), o[2] = uint8_t(((p >> 20) & 0x3ff) >> 2);
+                break;
+            }
+            case DXGI_FORMAT_R16G16B16A16_FLOAT: {
+                uint16_t p[3];
+                std::memcpy(p, row + x * 8, 6);
+                // scRGB: linear, 1.0 is SDR white
+                for (int i = 0; i < 3; i++) o[i] = unit(std::pow(std::clamp(half(p[i]), 0.f, 1.f), 1.f / 2.2f));
+                break;
+            }
+            default:
+                return false;
+            }
+            o[3] = 255;
+        }
+    }
+    return true;
+}
+
+// Spread of the outer ring of pixels. A slot in the inventory has a flat background, one in the hotbar shows the
+// world behind it; the flat ones give clean icons.
+float borderNoise(const std::vector<uint8_t>& px, int w, int h) {
+    double sum[3]{}, sq[3]{};
+    int n = 0;
+    auto add = [&](int x, int y) {
+        const uint8_t* p = &px[(size_t(y) * w + x) * 4];
+        for (int i = 0; i < 3; i++) sum[i] += p[i], sq[i] += double(p[i]) * p[i];
+        n++;
+    };
+    for (int x = 0; x < w; x++) add(x, 0), add(x, h - 1);
+    for (int y = 1; y < h - 1; y++) add(0, y), add(w - 1, y);
+    double var = 0;
+    for (int i = 0; i < 3; i++) var += sq[i] / n - (sum[i] / n) * (sum[i] / n);
+    return float(std::sqrt(std::max(0.0, var / 3)));
+}
+
+// Clears the slot background: everything reachable from the edge that stays close to the edge colour.
+void keyOut(std::vector<uint8_t>& px, int w, int h) {
+    const uint8_t* c = px.data();
+    int bg[3] = {c[0], c[1], c[2]};
+    auto close = [&](size_t i) {
+        return std::abs(px[i * 4] - bg[0]) + std::abs(px[i * 4 + 1] - bg[1]) + std::abs(px[i * 4 + 2] - bg[2]) < 48;
+    };
+    std::vector<int> todo;
+    auto push = [&](int x, int y) {
+        size_t i = size_t(y) * w + x;
+        if (px[i * 4 + 3] && close(i)) {
+            px[i * 4 + 3] = 0;
+            todo.push_back(int(i));
+        }
+    };
+    for (int x = 0; x < w; x++) push(x, 0), push(x, h - 1);
+    for (int y = 0; y < h; y++) push(0, y), push(w - 1, y);
+    while (!todo.empty()) {
+        int i = todo.back();
+        todo.pop_back();
+        int x = i % w, y = i / w;
+        if (x > 0) push(x - 1, y);
+        if (x < w - 1) push(x + 1, y);
+        if (y > 0) push(x, y - 1);
+        if (y < h - 1) push(x, y + 1);
+    }
+}
+
+ID3D11ShaderResourceView* upload(ID3D11Device* dev, const std::vector<uint8_t>& rgba, int w, int h) {
+    D3D11_TEXTURE2D_DESC d{};
+    d.Width = UINT(w), d.Height = UINT(h), d.MipLevels = 1, d.ArraySize = 1;
+    d.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    d.SampleDesc.Count = 1;
+    d.Usage = D3D11_USAGE_IMMUTABLE;
+    d.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+    D3D11_SUBRESOURCE_DATA init{rgba.data(), UINT(w) * 4, 0};
+    ID3D11Texture2D* tex = nullptr;
+    if (FAILED(dev->CreateTexture2D(&d, &init, &tex))) return nullptr;
+    ID3D11ShaderResourceView* view = nullptr;
+    dev->CreateShaderResourceView(tex, nullptr, &view);
+    tex->Release();
+    return view;
+}
+
+void store(int kind, const std::vector<uint8_t>& rgba, int w, int h) {
+    std::error_code ec;
+    std::filesystem::create_directories(fileOf(kind).parent_path(), ec);
+    std::ofstream out(fileOf(kind), std::ios::binary);
+    uint32_t size[2] = {uint32_t(w), uint32_t(h)};
+    out.write(reinterpret_cast<const char*>(size), sizeof(size));
+    out.write(reinterpret_cast<const char*>(rgba.data()), std::streamsize(rgba.size()));
+}
+
+// The game folder is the one Minecraft.Windows.exe runs from; its vanilla pack holds plain PNG and TGA files.
+std::filesystem::path vanillaRoot() {
+    wchar_t exe[MAX_PATH]{};
+    DWORD n = GetModuleFileNameW(nullptr, exe, MAX_PATH);
+    if (!n || n >= MAX_PATH) return {};
+    return std::filesystem::path(exe).parent_path() / L"data" / L"resource_packs" / L"vanilla";
+}
+
+bool readVanilla(int kind, std::vector<uint8_t>& rgba, int& w, int& h) {
+    if (size_t(kind) >= vanillas.size() || vanillas[size_t(kind)].empty()) return false;
+    auto root = vanillaRoot();
+    if (root.empty()) return false;
+    std::filesystem::path rel(vanillas[size_t(kind)]);
+    rel.make_preferred();
+    for (const wchar_t* ext : {L".png", L".tga"}) {
+        auto path = root / rel;
+        path += ext;
+        std::error_code ec;
+        auto size = std::filesystem::file_size(path, ec);
+        if (ec || !size || size > 1024 * 1024) continue;
+        std::ifstream in(path, std::ios::binary);
+        std::vector<uint8_t> bytes(static_cast<size_t>(size));
+        if (!in.read(reinterpret_cast<char*>(bytes.data()), std::streamsize(size))) continue;
+        auto image = img::decode(bytes);
+        if (!image) continue;
+        // animated textures are a strip of square frames; the first one is the icon
+        int side = std::min(image->width, image->height);
+        if (side <= 0 || side > 256) continue;
+        w = h = side;
+        rgba.resize(size_t(side) * size_t(side) * 4);
+        for (int y = 0; y < side; y++)
+            std::memcpy(&rgba[size_t(y) * size_t(side) * 4], &image->rgba[size_t(y) * size_t(image->width) * 4], size_t(side) * 4);
+        return true;
+    }
+    return false;
+}
+
+void restore(ID3D11Device* dev) {
+    loaded = true;
+    for (int k = 0; k < int(names.size()); k++) {
+        Icon& icon = list[size_t(k)];
+        std::ifstream in(fileOf(k), std::ios::binary);
+        uint32_t size[2]{};
+        if (in.read(reinterpret_cast<char*>(size), sizeof(size)) && size[0] && size[1] && size[0] <= 256 && size[1] <= 256) {
+            std::vector<uint8_t> rgba(size_t(size[0]) * size[1] * 4);
+            if (in.read(reinterpret_cast<char*>(rgba.data()), std::streamsize(rgba.size()))) {
+                icon.view = upload(dev, rgba, int(size[0]), int(size[1]));
+                icon.clean = rgba[3] == 0;
+                icon.captured = icon.view != nullptr;
+                if (icon.captured) icon.pixels = std::move(rgba);
+            }
+        }
+        if (icon.view) continue;
+        std::vector<uint8_t> rgba;
+        int w = 0, h = 0;
+        if (readVanilla(k, rgba, w, h)) icon.view = upload(dev, rgba, w, h);
+    }
+}
+
+template <class T>
+void drop(T*& p) {
+    if (p) p->Release();
+    p = nullptr;
+}
+
+void releaseAll() {
+    for (auto& i : list) {
+        drop(i.view);
+        drop(i.shot.staging);
+        i.shot.pending = false;
+        i.captured = false;
+        i.pixels.clear();
+    }
+    loaded = false;
+}
+
+// The copy was queued a few frames ago; DO_NOT_WAIT keeps a GPU that is behind from stalling the frame.
+void collect(ID3D11Device* dev, ID3D11DeviceContext* ctx, int kind) {
+    Icon& icon = list[size_t(kind)];
+    Shot& s = icon.shot;
+    if (++s.age < 3) return;
+    D3D11_MAPPED_SUBRESOURCE m{};
+    HRESULT hr = ctx->Map(s.staging, 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &m);
+    if (hr == DXGI_ERROR_WAS_STILL_DRAWING && s.age < 90) return;
+    if (SUCCEEDED(hr)) {
+        std::vector<uint8_t> rgba;
+        bool ok = toRgba(s.format, static_cast<const uint8_t*>(m.pData), m.RowPitch, s.w, s.h, rgba);
+        ctx->Unmap(s.staging, 0);
+        bool flat = ok && borderNoise(rgba, s.w, s.h) < 10.f;
+        if (flat) {
+            keyOut(rgba, s.w, s.h);
+            size_t solid = 0;
+            for (size_t i = 3; i < rgba.size(); i += 4) solid += rgba[i] != 0;
+            ok = solid >= 12;
+        }
+        // a new texture and the file only when the pixels changed: both used to happen on every refresh and
+        // stalled the frame for up to 20 ms
+        if (ok && (flat || !icon.clean || !icon.captured) && rgba != icon.pixels)
+            if (auto* view = upload(dev, rgba, s.w, s.h)) {
+                drop(icon.view);
+                icon.view = view;
+                icon.clean = flat;
+                icon.captured = true;
+                store(kind, rgba, s.w, s.h);
+                icon.pixels = std::move(rgba);
+            }
+    }
+    s.pending = false;
+}
+
+void shoot(ID3D11Device* dev, ID3D11DeviceContext* ctx, ID3D11Resource* back, int kind, Rect r) {
+    ID3D11Texture2D* tex = nullptr;
+    if (FAILED(back->QueryInterface(IID_PPV_ARGS(&tex)))) return;
+    D3D11_TEXTURE2D_DESC bd{};
+    tex->GetDesc(&bd);
+    tex->Release();
+    int x0 = std::max(0, r.x), y0 = std::max(0, r.y);
+    int x1 = std::min(int(bd.Width), r.x + r.w), y1 = std::min(int(bd.Height), r.y + r.h);
+    if (x1 - x0 < 8 || y1 - y0 < 8 || bd.SampleDesc.Count != 1) return;
+    Shot& s = list[size_t(kind)].shot;
+    if (s.staging && (s.w != x1 - x0 || s.h != y1 - y0 || s.format != bd.Format)) drop(s.staging);
+    if (!s.staging) {
+        D3D11_TEXTURE2D_DESC d{};
+        d.Width = UINT(x1 - x0), d.Height = UINT(y1 - y0), d.MipLevels = 1, d.ArraySize = 1;
+        d.Format = bd.Format;
+        d.SampleDesc.Count = 1;
+        d.Usage = D3D11_USAGE_STAGING;
+        d.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+        if (FAILED(dev->CreateTexture2D(&d, nullptr, &s.staging))) return;
+    }
+    D3D11_BOX box{UINT(x0), UINT(y0), 0, UINT(x1), UINT(y1), 1};
+    ctx->CopySubresourceRegion(s.staging, 0, 0, 0, 0, back, 0, &box);
+    s.format = bd.Format;
+    s.w = x1 - x0, s.h = y1 - y0, s.age = 0;
+    s.pending = true;
+    list[size_t(kind)].taken = GetTickCount64();
+}
+
+void frame(ID3D11Device* dev, ID3D11DeviceContext* ctx, ID3D11Resource* back) {
+    std::scoped_lock g(lock);
+    if (!dev) {
+        releaseAll();
+        return;
+    }
+    if (!loaded) restore(dev);
+    ULONGLONG now = GetTickCount64();
+    bool shot = false;
+    for (int k = 0; k < int(names.size()); k++) {
+        Icon& icon = list[size_t(k)];
+        if (icon.shot.pending) {
+            collect(dev, ctx, k);
+            continue;
+        }
+        Rect r = spotted[size_t(k)];
+        ULONGLONG wait = icon.clean && icon.captured ? refreshMs : retryMs;
+        if (shot || !r.w || (icon.taken && now - icon.taken < wait)) continue;
+        shoot(dev, ctx, back, k, r);
+        shot = true;
+    }
+    spotted.fill({});
+}
+
+}
+
+void install(const Kind* kinds, int count) {
+    std::scoped_lock g(lock);
+    names.clear();
+    vanillas.clear();
+    for (int i = 0; i < std::min(count, maxKinds); i++) {
+        names.emplace_back(kinds[i].key);
+        vanillas.emplace_back(kinds[i].vanilla ? kinds[i].vanilla : "");
+    }
+    dx::onImage(frame);
+}
+
+void seen(int kind, float x, float y, float w, float h) {
+    if (kind < 0 || kind >= maxKinds) return;
+    std::scoped_lock g(lock);
+    spotted[size_t(kind)] = {int(std::lround(x)), int(std::lround(y)), int(std::lround(w)), int(std::lround(h))};
+}
+
+ImTextureID texture(int kind) {
+    if (kind < 0 || kind >= maxKinds) return 0;
+    std::scoped_lock g(lock);
+    return ImTextureID(reinterpret_cast<uintptr_t>(list[size_t(kind)].view));
+}
+
+bool fromPack(int kind) {
+    if (kind < 0 || kind >= maxKinds) return false;
+    std::scoped_lock g(lock);
+    return list[size_t(kind)].captured;
+}
+
+}

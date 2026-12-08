@@ -1,0 +1,14 @@
+build/
+build-*/
+out/
+.vs/
+__pycache__/
+re/
+*.exe
+*.dll
+*.pdb
+*.obj
+*.log
+*.idb
+*.i64
+mc.exe

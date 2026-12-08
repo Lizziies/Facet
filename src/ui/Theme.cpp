@@ -8,6 +8,7 @@
 #include "hook/GameInput.hpp"
 #include "hook/Input.hpp"
 #include "Icons.hpp"
+#include "Logo.hpp"
 #include "core/Image.hpp"
 
 #include <imgui_internal.h>
@@ -274,13 +275,10 @@ void heroBlock(ImDrawList* d, ImVec2 a, ImVec2 b, float rounding) {
     d->AddRectFilledMultiColor({a.x, mid}, b, rgba(side, 0.f), rgba(side, 0.f), rgba(side, 1.f), rgba(side, 1.f));
     d->AddRectFilledMultiColor(a, {b.x, mid}, rgba(side, 0.25f), rgba(side, 0.25f), rgba(side, 0.f), rgba(side, 0.f));
 
-    ImFont* serif = fontSerif ? fontSerif : fontBold;
-    float wordSize = 42.f * sc;
-    ImVec2 word = measure(serif, wordSize, "facet");
-    float r = wordSize * 0.075f;
-    ImVec2 at = snap({(a.x + b.x - word.x - r * 2.6f) * 0.5f, b.y - word.y - 12.f * sc});
-    textAt(d, serif, wordSize, at, text(1.f), "facet");
-    diamond(d, {at.x + word.x + r * 1.6f, at.y + word.y * 0.78f}, r, accent(1.f));
+    float lh = 27.f * sc;
+    float lw = logo::width(lh);
+    ImVec2 at = snap({(a.x + b.x - lw) * 0.5f, b.y - lh - 18.f * sc});
+    logo::draw(d, at, lh, 1.f, true);
     float vs = 11.f * sc;
     ImVec2 vt = measure(fontMono, vs, FACET_VERSION);
     textAt(d, fontMono, vs, snap({b.x - vt.x - 12.f * sc, a.y + 11.f * sc}), rgba(dim, 1.f), FACET_VERSION);
@@ -953,20 +951,19 @@ void welcome(float alpha, float left) {
     if (alpha <= 0.f) return;
     float sc = s();
     ImDrawList* d = ImGui::GetForegroundDrawList();
-    ImFont* serif = fontSerif ? fontSerif : fontBold;
     ImFont* face = fontBrand ? fontBrand : fontRegular;
     ImFont* faceBold = fontBrandBold ? fontBrandBold : fontBold;
     std::string title = i18n::tr("Loaded and ready"), key = keyName(input::menuKey()), rest = i18n::tr("opens the menu");
-    float wordSize = 38.f * sc, titleSize = 16.5f * sc, keySize = 13.f * sc, restSize = 14.f * sc;
-    ImVec2 word = measure(serif, wordSize, "facet"), tt = measure(faceBold, titleSize, title);
+    float wordH = 24.f * sc, titleSize = 16.5f * sc, keySize = 13.f * sc, restSize = 14.f * sc;
+    ImVec2 tt = measure(faceBold, titleSize, title);
     ImVec2 kt = measure(faceBold, keySize, key), rt = measure(face, restSize, rest);
-    float r = wordSize * 0.075f, wordW = word.x + r * 2.6f;
+    float wordW = logo::width(wordH);
     ImVec2 keyPad{7.f * sc, 3.f * sc};
     float chipW = kt.x + keyPad.x * 2.f, chipH = kt.y + keyPad.y * 2.f;
     float padX = 24.f * sc, padY = 16.f * sc, gap = 20.f * sc, rowGap = 7.f * sc;
     float textW = std::max(tt.x, chipW + 8.f * sc + rt.x);
     float w = padX + wordW + gap * 2.f + 1.f + textW + padX;
-    float h = std::max(word.y + padY * 2.f, padY * 2.f + tt.y + rowGap + chipH);
+    float h = std::max(wordH + padY * 2.f, padY * 2.f + tt.y + rowGap + chipH);
     float rounding = 12.f * sc;
     ImVec2 a = snap({(ImGui::GetIO().DisplaySize.x - w) * 0.5f, 26.f * sc - (1.f - alpha) * 12.f * sc}), b = snap({a.x + w, a.y + h});
 
@@ -977,9 +974,8 @@ void welcome(float alpha, float left) {
     d->AddRectFilled(a, b, rgba(base, 0.97f * alpha), rounding);
     d->AddRect(a, b, rgba(hairline, alpha), rounding, 0, 1.f);
 
-    ImVec2 wp = snap({a.x + padX, (a.y + b.y - word.y) * 0.5f});
-    textAt(d, serif, wordSize, wp, text(alpha), "facet");
-    diamond(d, {wp.x + word.x + r * 1.6f, wp.y + word.y * 0.78f}, r, accent(alpha));
+    ImVec2 wp = snap({a.x + padX, (a.y + b.y - wordH) * 0.5f});
+    logo::draw(d, wp, wordH, alpha, true);
 
     float sx = a.x + padX + wordW + gap;
     vline(d, sx, a.y + padY + 3.f * sc, b.y - padY - 3.f * sc, rgba(hairline, alpha));

@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/logo.svg" alt="FACET" width="380">
+</p>
+
 # Facet
 
 Facet ist ein kleiner Crystal-PvP-Zusatz für Minecraft Bedrock (Windows). Er läuft neben OderSo und kümmert sich vor allem um Crystal-Kram, den OderSo nicht hat. Er nimmt keine von OderSos Tasten und doppelt nur ein Modul mit Absicht: das Fadenkreuz.

@@ -2,6 +2,7 @@
 #include "Lang.hpp"
 #include "Update.hpp"
 #include "Worker.hpp"
+#include "../src/ui/Logo.hpp"
 
 #include <imgui.h>
 #include <shellapi.h>
@@ -29,7 +30,6 @@ using lang::tr;
 constexpr float width = 320.f, height = 336.f;
 constexpr float pi = 3.14159265f;
 
-ImFont* serif = nullptr;
 ImFont* body = nullptr;
 ImFont* strong = nullptr;
 ImFont* mono = nullptr;
@@ -80,13 +80,9 @@ float ease(const char* id, float target, float speed = 18.f) {
     return v;
 }
 
-// "facet" in Instrument Serif italic with a small accent diamond as the full stop
-void wordmark(ImDrawList* d, ImVec2 p, float size) {
-    ImVec2 m = measure(serif, size, "facet");
-    text(d, serif, size, p, rgba(ink), "facet");
-    float r = size * 0.075f * sc;
-    ImVec2 c{p.x + m.x + r * 1.6f, p.y + m.y * 0.78f};
-    d->AddQuadFilled({c.x, c.y - r}, {c.x + r, c.y}, {c.x, c.y + r}, {c.x - r, c.y}, rgba(pink));
+void centeredWordmark(ImDrawList* d, float y, float height) {
+    float h = height * sc;
+    logo::draw(d, {(width * sc - logo::width(h)) * 0.5f, y * sc}, h, 1.f, true);
 }
 
 void openLogs() {
@@ -150,12 +146,6 @@ void backdrop(ImDrawList* d) {
     d->AddImage(picture, a, b, {u0 + drift, 0.06f}, {u1 + drift, 0.06f + h}, rgba(0xFFFFFF, 0.8f));
     d->AddRectFilledMultiColor(at(0, 70), b, rgba(bg, 0.f), rgba(bg, 0.f), rgba(bg), rgba(bg));
     d->AddRectFilledMultiColor(a, at(width, 40), rgba(bg, 0.55f), rgba(bg, 0.55f), rgba(bg, 0.f), rgba(bg, 0.f));
-}
-
-void centeredWordmark(ImDrawList* d, float y, float size) {
-    ImVec2 m = measure(serif, size, "facet");
-    float r = size * 0.075f * sc;
-    wordmark(d, {(width * sc - m.x - r * 2.6f) * 0.5f, y * sc}, size);
 }
 
 struct LogLine {
@@ -441,11 +431,9 @@ void loadFonts() {
     };
     body = embedded(2);
     strong = embedded(3);
-    serif = embedded(4);
     mono = embedded(6);
     if (!body) body = io.Fonts->AddFontDefault();
     if (!strong) strong = body;
-    if (!serif) serif = strong;
     if (!mono) mono = body;
 }
 
@@ -489,7 +477,7 @@ bool frame(HWND window, Settings& settings) {
     bool close = false;
     d->AddRectFilled({0, 0}, size, rgba(bg));
     backdrop(d);
-    centeredWordmark(d, 108.f, 54.f);
+    centeredWordmark(d, 118.f, 36.f);
     topIcons(d, window, close);
     updateCard(d, upd);
     // one side fades out before the other fades in, so the two never overlap

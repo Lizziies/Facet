@@ -1,0 +1,33 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 452.20 140.00" width="452" height="140" role="img" aria-label="FACET">
+  <defs>
+    <radialGradient id="glow" cx="34%" cy="48%" r="46%">
+      <stop offset="0%" stop-color="#F28DB2" stop-opacity="0.22"/>
+      <stop offset="100%" stop-color="#141215" stop-opacity="0"/>
+    </radialGradient>
+    <filter id="shadow" x="-10%" y="-20%" width="120%" height="150%">
+      <feDropShadow dx="0" dy="3" stdDeviation="4" flood-color="#07050A" flood-opacity="0.65"/>
+    </filter>
+  </defs>
+  <rect x="1" y="1" width="450.20" height="138.00" rx="16" fill="#141215" stroke="#2A272D" stroke-width="1.5"/>
+  <rect x="1" y="1" width="450.20" height="138.00" rx="16" fill="url(#glow)"/>
+  <g filter="url(#shadow)">
+    <g fill="#F2EFF5">
+      <rect x="54.00" y="34.00" width="11.88" height="72.00"/>
+      <rect x="54.00" y="34.00" width="46.08" height="11.88"/>
+      <rect x="54.00" y="64.24" width="37.44" height="11.88"/>
+      <path d="M 257.82 96.01 A 33.12 37.44 0 1 1 257.82 43.99 L 249.28 52.24 A 21.24 25.56 0 1 0 249.28 87.76 Z"/>
+      <rect x="280.08" y="34.00" width="11.88" height="72.00"/>
+      <rect x="280.08" y="34.00" width="46.08" height="11.88"/>
+      <rect x="280.08" y="64.24" width="37.44" height="11.88"/>
+      <rect x="280.08" y="94.12" width="46.08" height="11.88"/>
+      <rect x="344.88" y="34.00" width="53.28" height="11.88"/>
+      <rect x="365.58" y="34.00" width="11.88" height="72.00"/>
+    </g>
+    <g>
+      <polygon points="149.76,31.12 149.76,67.12 134.64,106.00 117.36,106.00" fill="#F5A5C6"/>
+      <polygon points="149.76,31.12 143.28,61.36 125.28,106.00 117.36,106.00" fill="#FFD2E4"/>
+      <polygon points="149.76,31.12 182.16,106.00 164.88,106.00 149.76,67.12" fill="#C45A88"/>
+      <polygon points="149.76,31.12 182.16,106.00 174.24,106.00 156.24,61.36" fill="#9C3C68"/>
+    </g>
+  </g>
+</svg>

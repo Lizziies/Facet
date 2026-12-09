@@ -86,9 +86,59 @@ Status current;
 std::optional<Release> found;
 fs::path selfExe;
 fs::path targetDll;
+HWND ownerWindow = nullptr;
 bool quit = false;
 bool beginRequested = false;
 std::atomic<bool> restartFlag{false};
+
+std::mutex sessionLock;
+HINTERNET activeSession = nullptr;
+bool sessionAborted = false;
+
+struct TrackedSession {
+    HINTERNET h = nullptr;
+    bool open(const std::wstring& ua) {
+        HINTERNET s = WinHttpOpen(ua.c_str(), WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+        if (!s) return false;
+        std::scoped_lock g(sessionLock);
+        if (sessionAborted) {
+            WinHttpCloseHandle(s);
+            return false;
+        }
+        activeSession = s;
+        h = s;
+        return true;
+    }
+    void close() {
+        if (!h) return;
+        HINTERNET toClose = nullptr;
+        {
+            std::scoped_lock g(sessionLock);
+            if (activeSession == h) {
+                activeSession = nullptr;
+                toClose = h;
+            }
+            h = nullptr;
+        }
+        if (toClose) WinHttpCloseHandle(toClose);
+    }
+    ~TrackedSession() { close(); }
+    TrackedSession() = default;
+    TrackedSession(const TrackedSession&) = delete;
+    TrackedSession& operator=(const TrackedSession&) = delete;
+    explicit operator bool() const { return h != nullptr; }
+};
+
+void abortActiveHttp() {
+    HINTERNET toClose = nullptr;
+    {
+        std::scoped_lock g(sessionLock);
+        sessionAborted = true;
+        toClose = activeSession;
+        activeSession = nullptr;
+    }
+    if (toClose) WinHttpCloseHandle(toClose);
+}
 
 std::wstring widen(std::string_view s) {
     if (s.empty()) return {};
@@ -196,9 +246,16 @@ bool hasControlOrSpace(std::string_view s) {
     return false;
 }
 
+bool hasPathTraversal(std::string_view lowerPath) {
+    return lowerPath.find("..") != std::string_view::npos || lowerPath.find("%2e") != std::string_view::npos ||
+           lowerPath.find('\\') != std::string_view::npos || lowerPath.find("%5c") != std::string_view::npos;
+}
+
 bool isAllowedAssetUrl(const std::string& url) {
-    if (hasControlOrSpace(url) || url.find("..") != std::string::npos) return false;
-    return lowerAscii(url).starts_with(expectedDownloadPrefix());
+    if (hasControlOrSpace(url)) return false;
+    std::string low = lowerAscii(url);
+    if (hasPathTraversal(low)) return false;
+    return low.starts_with(expectedDownloadPrefix());
 }
 
 struct ParsedUrl {
@@ -215,6 +272,7 @@ std::optional<ParsedUrl> parseHttpsUrl(const std::string& url) {
     wchar_t path[2048]{};
     wchar_t extra[2048]{};
     wchar_t user[64]{};
+    wchar_t pass[64]{};
     URL_COMPONENTSW uc{sizeof(uc)};
     uc.lpszHostName = host;
     uc.dwHostNameLength = DWORD(std::size(host));
@@ -224,8 +282,12 @@ std::optional<ParsedUrl> parseHttpsUrl(const std::string& url) {
     uc.dwExtraInfoLength = DWORD(std::size(extra));
     uc.lpszUserName = user;
     uc.dwUserNameLength = DWORD(std::size(user));
+    uc.lpszPassword = pass;
+    uc.dwPasswordLength = DWORD(std::size(pass));
     if (!WinHttpCrackUrl(wurl.c_str(), DWORD(wurl.size()), 0, &uc)) return std::nullopt;
-    if (uc.nScheme != INTERNET_SCHEME_HTTPS || uc.dwHostNameLength == 0 || uc.dwUserNameLength != 0) return std::nullopt;
+    if (uc.nScheme != INTERNET_SCHEME_HTTPS || uc.nPort != INTERNET_DEFAULT_HTTPS_PORT || uc.dwHostNameLength == 0 ||
+        uc.dwUserNameLength != 0 || uc.dwPasswordLength != 0)
+        return std::nullopt;
     std::wstring target(path, uc.dwUrlPathLength);
     target.append(extra, uc.dwExtraInfoLength);
     if (auto frag = target.find(L'#'); frag != std::wstring::npos) target.erase(frag);
@@ -238,26 +300,27 @@ bool isAllowedHost(const std::wstring& host, const std::wstring& target, bool ap
     if (apiMode) return h == L"api.github.com";
     if (h == L"github.com") {
         std::string path = lowerAscii(narrow(target));
-        return path.starts_with(expectedDownloadPathPrefix());
+        return !hasPathTraversal(path) && path.starts_with(expectedDownloadPathPrefix());
     }
     return h == L"objects.githubusercontent.com" || h == L"release-assets.githubusercontent.com" ||
            h == L"github-releases.githubusercontent.com";
 }
 
 struct HttpResponse {
-    Handle session;
+    TrackedSession session;
     Handle conn;
     Handle req;
     DWORD status = 0;
     int64_t contentLength = -1;
 };
 
+bool isStopping();
+
 bool openHttps(HttpResponse& r, const std::string& initialUrl, bool apiMode, int timeoutMs, DWORD& outStatus) {
     outStatus = 0;
     std::wstring ua = L"FacetLoader/" + widen(FACET_VERSION);
-    r.session.h = WinHttpOpen(ua.c_str(), WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
-    if (!r.session) {
-        loaderlog::error(std::format("updater: WinHttpOpen failed ({})", GetLastError()));
+    if (!r.session.open(ua)) {
+        if (!isStopping()) loaderlog::error(std::format("updater: WinHttpOpen failed ({})", GetLastError()));
         return false;
     }
     WinHttpSetTimeouts(r.session.h, timeoutMs, timeoutMs, timeoutMs, timeoutMs);
@@ -293,7 +356,10 @@ bool openHttps(HttpResponse& r, const std::string& initialUrl, bool apiMode, int
 
         // follow redirects manually so every hop is checked for https and allowed GitHub hosts
         DWORD noRedirect = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
-        WinHttpSetOption(req.h, WINHTTP_OPTION_REDIRECT_POLICY, &noRedirect, sizeof(noRedirect));
+        if (!WinHttpSetOption(req.h, WINHTTP_OPTION_REDIRECT_POLICY, &noRedirect, sizeof(noRedirect))) {
+            loaderlog::error(std::format("updater: failed to disable automatic redirects ({})", GetLastError()));
+            return false;
+        }
         DWORD disable = WINHTTP_DISABLE_COOKIES;
         WinHttpSetOption(req.h, WINHTTP_OPTION_DISABLE_FEATURE, &disable, sizeof(disable));
 
@@ -474,37 +540,44 @@ std::string parseExpectedHash(const std::string& sumsText, std::string_view file
 }
 
 std::optional<Release> parseReleaseJson(const std::string& body) {
-    json j = json::parse(body, nullptr, false);
-    if (j.is_discarded() || !j.is_object()) return std::nullopt;
-    if (j.value("draft", false) || j.value("prerelease", false)) return std::nullopt;
-    if (!j.contains("tag_name") || !j["tag_name"].is_string()) return std::nullopt;
-    if (!j.contains("assets") || !j["assets"].is_array()) return std::nullopt;
+    try {
+        json j = json::parse(body, nullptr, false);
+        if (j.is_discarded() || !j.is_object()) return std::nullopt;
+        if (j.contains("draft") && (!j["draft"].is_boolean() || j["draft"].get<bool>())) return std::nullopt;
+        if (j.contains("prerelease") && (!j["prerelease"].is_boolean() || j["prerelease"].get<bool>())) return std::nullopt;
+        if (!j.contains("tag_name") || !j["tag_name"].is_string()) return std::nullopt;
+        if (!j.contains("assets") || !j["assets"].is_array()) return std::nullopt;
 
-    Release r;
-    r.tag = j["tag_name"].get<std::string>();
-    if (parseParts(r.tag).empty()) return std::nullopt;
-    r.version = coreVersion(r.tag);
+        Release r;
+        r.tag = j["tag_name"].get<std::string>();
+        if (parseParts(r.tag).empty()) return std::nullopt;
+        r.version = coreVersion(r.tag);
 
-    for (const auto& a : j["assets"]) {
-        if (!a.is_object() || !a.contains("name") || !a["name"].is_string() ||
-            !a.contains("browser_download_url") || !a["browser_download_url"].is_string())
-            continue;
-        std::string name = a["name"].get<std::string>();
-        std::string url = a["browser_download_url"].get<std::string>();
-        if (!isAllowedAssetUrl(url)) continue;
-        if (name == "Facet.dll") r.dllUrl = url;
-        else if (name == "FacetLoader.exe") r.loaderUrl = url;
-        else if (name == "SHA256SUMS.txt" || (r.sumsUrl.empty() && name == "checksums.txt")) r.sumsUrl = url;
+        for (const auto& a : j["assets"]) {
+            if (!a.is_object() || !a.contains("name") || !a["name"].is_string() ||
+                !a.contains("browser_download_url") || !a["browser_download_url"].is_string())
+                continue;
+            std::string name = a["name"].get<std::string>();
+            std::string url = a["browser_download_url"].get<std::string>();
+            if (!isAllowedAssetUrl(url)) continue;
+            if (name == "Facet.dll") r.dllUrl = url;
+            else if (name == "FacetLoader.exe") r.loaderUrl = url;
+            else if (name == "SHA256SUMS.txt" || (r.sumsUrl.empty() && name == "checksums.txt")) r.sumsUrl = url;
+        }
+        if (r.dllUrl.empty() || r.loaderUrl.empty() || r.sumsUrl.empty()) return std::nullopt;
+        return r;
+    } catch (const json::exception&) {
+        return std::nullopt;
     }
-    if (r.dllUrl.empty() || r.loaderUrl.empty() || r.sumsUrl.empty()) return std::nullopt;
-    return r;
 }
 
 bool isDllLocked(const fs::path& dllPath) {
     auto st = worker::status();
     if (st.facet || st.phase == worker::Phase::injecting) return true;
     std::error_code ec;
-    if (!fs::exists(dllPath, ec)) return false;
+    bool exists = fs::exists(dllPath, ec);
+    if (ec) return true;
+    if (!exists) return false;
     HANDLE h = CreateFileW(dllPath.c_str(), GENERIC_WRITE | DELETE, 0, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (h == INVALID_HANDLE_VALUE) {
         DWORD err = GetLastError();
@@ -546,15 +619,22 @@ void runUpdate(const Release& rel) {
     fs::path staging = selfExe.parent_path() / L".facet-update";
     removeDirectoryQuiet(staging);
     std::error_code ec;
-    if (!fs::create_directories(staging, ec)) {
+    fs::create_directories(staging, ec);
+    if (ec || !fs::is_directory(staging, ec)) {
         setFailed("Could not write update files.", "updater: failed to create staging directory");
         return;
     }
 
+    fs::path stagedDll = staging / L"Facet.dll";
+    fs::path stagedExe = staging / L"FacetLoader.exe";
+    fs::remove(stagedDll, ec);
+    fs::remove(stagedExe, ec);
+
     auto sums = httpsGetText(rel.sumsUrl, false, 64 * 1024, 15000);
     if (!sums) {
         removeDirectoryQuiet(staging);
-        setFailed("Download failed.", "updater: failed to download SHA256SUMS.txt");
+        if (!isStopping()) setFailed("Download failed.", "updater: failed to download SHA256SUMS.txt");
+        else worker::setUpdatePending(false);
         return;
     }
     std::string wantDll = parseExpectedHash(*sums, "Facet.dll");
@@ -564,9 +644,6 @@ void runUpdate(const Release& rel) {
         setFailed("Release is incomplete.", "updater: SHA256SUMS.txt missing Facet.dll or FacetLoader.exe entry");
         return;
     }
-
-    fs::path stagedDll = staging / L"Facet.dll";
-    fs::path stagedExe = staging / L"FacetLoader.exe";
 
     auto setProg = [](float p) {
         std::scoped_lock g(lock);
@@ -664,18 +741,27 @@ void runUpdate(const Release& rel) {
     DeleteFileW(dllOld.c_str());
     DeleteFileW(exeOld.c_str());
 
+    ec.clear();
     bool dllExisted = fs::exists(targetDll, ec);
-    bool movedOldDll = !dllExisted;
-    DWORD lastErr = ERROR_SUCCESS;
-    for (int i = 0; i < 5 && !movedOldDll; i++) {
-        if (MoveFileExW(targetDll.c_str(), dllOld.c_str(), MOVEFILE_REPLACE_EXISTING)) {
-            movedOldDll = true;
-            break;
-        }
-        lastErr = GetLastError();
-        if (lastErr != ERROR_SHARING_VIOLATION && lastErr != ERROR_ACCESS_DENIED) break;
-        Sleep(200);
+    if (ec) {
+        removeDirectoryQuiet(staging);
+        setFailed("Could not replace files.", "updater: failed to check target Facet.dll");
+        return;
     }
+
+    auto moveRetry = [](const fs::path& src, const fs::path& dst, DWORD& errOut) {
+        errOut = ERROR_SUCCESS;
+        for (int i = 0; i < 5; i++) {
+            if (MoveFileExW(src.c_str(), dst.c_str(), MOVEFILE_REPLACE_EXISTING)) return true;
+            errOut = GetLastError();
+            if (errOut != ERROR_SHARING_VIOLATION && errOut != ERROR_ACCESS_DENIED) break;
+            Sleep(200);
+        }
+        return false;
+    };
+
+    DWORD lastErr = ERROR_SUCCESS;
+    bool movedOldDll = !dllExisted || moveRetry(targetDll, dllOld, lastErr);
     if (!movedOldDll) {
         removeDirectoryQuiet(staging);
         setFailed("Could not replace files.", std::format("updater: moving old Facet.dll failed ({})", lastErr));
@@ -683,39 +769,42 @@ void runUpdate(const Release& rel) {
     }
 
     auto rollbackDll = [&] {
-        DeleteFileW(targetDll.c_str());
-        if (dllExisted) MoveFileExW(dllOld.c_str(), targetDll.c_str(), MOVEFILE_REPLACE_EXISTING);
+        if (dllExisted) {
+            DWORD rbErr = ERROR_SUCCESS;
+            if (!moveRetry(dllOld, targetDll, rbErr))
+                loaderlog::error(std::format("updater: rollback of Facet.dll failed ({})", rbErr));
+        } else {
+            DeleteFileW(targetDll.c_str());
+        }
     };
 
-    if (!MoveFileExW(stagedDll.c_str(), targetDll.c_str(), MOVEFILE_REPLACE_EXISTING)) {
-        DWORD err = GetLastError();
+    if (!moveRetry(stagedDll, targetDll, lastErr)) {
         rollbackDll();
         removeDirectoryQuiet(staging);
-        setFailed("Could not replace files.", std::format("updater: moving new Facet.dll failed ({})", err));
+        setFailed("Could not replace files.", std::format("updater: moving new Facet.dll failed ({})", lastErr));
         return;
     }
 
     inject::grant(targetDll);
 
-    if (!MoveFileExW(selfExe.c_str(), exeOld.c_str(), MOVEFILE_REPLACE_EXISTING)) {
-        DWORD err = GetLastError();
+    if (!moveRetry(selfExe, exeOld, lastErr)) {
         rollbackDll();
         removeDirectoryQuiet(staging);
-        setFailed("Could not replace files.", std::format("updater: moving old FacetLoader.exe failed ({})", err));
+        setFailed("Could not replace files.", std::format("updater: moving old FacetLoader.exe failed ({})", lastErr));
         return;
     }
 
     auto rollbackAll = [&] {
-        DeleteFileW(selfExe.c_str());
-        MoveFileExW(exeOld.c_str(), selfExe.c_str(), MOVEFILE_REPLACE_EXISTING);
+        DWORD rbErr = ERROR_SUCCESS;
+        if (!moveRetry(exeOld, selfExe, rbErr))
+            loaderlog::error(std::format("updater: rollback of FacetLoader.exe failed ({})", rbErr));
         rollbackDll();
     };
 
-    if (!MoveFileExW(stagedExe.c_str(), selfExe.c_str(), MOVEFILE_REPLACE_EXISTING)) {
-        DWORD err = GetLastError();
+    if (!moveRetry(stagedExe, selfExe, lastErr)) {
         rollbackAll();
         removeDirectoryQuiet(staging);
-        setFailed("Could not replace files.", std::format("updater: moving new FacetLoader.exe failed ({})", err));
+        setFailed("Could not replace files.", std::format("updater: moving new FacetLoader.exe failed ({})", lastErr));
         return;
     }
 
@@ -736,6 +825,12 @@ void runUpdate(const Release& rel) {
 
     loaderlog::info(std::format("updater: swapped to {}, restarting", rel.tag));
     restartFlag.store(true);
+    HWND w = nullptr;
+    {
+        std::scoped_lock g(lock);
+        w = ownerWindow;
+    }
+    if (w) PostMessageW(w, WM_CLOSE, 0, 0);
 }
 
 void runThread() {
@@ -783,14 +878,15 @@ void runThread() {
 
 }
 
-void cleanupAfterStart(const fs::path& exePath, const fs::path& dllPath, DWORD waitedPid, const std::string& expectedVersion) {
-    if (waitedPid != 0) {
-        if (HANDLE old = OpenProcess(SYNCHRONIZE, FALSE, waitedPid)) {
-            WaitForSingleObject(old, 10000);
-            CloseHandle(old);
-        }
+void waitForProcess(DWORD waitedPid) {
+    if (waitedPid == 0) return;
+    if (HANDLE old = OpenProcess(SYNCHRONIZE, FALSE, waitedPid)) {
+        WaitForSingleObject(old, 10000);
+        CloseHandle(old);
     }
+}
 
+void cleanupAfterStart(const fs::path& exePath, const fs::path& dllPath, const std::string& expectedVersion) {
     fs::path exeOld = exePath;
     exeOld += L".old";
     fs::path dllOld = dllPath;
@@ -816,11 +912,17 @@ void cleanupAfterStart(const fs::path& exePath, const fs::path& dllPath, DWORD w
     }
 }
 
-void start(const fs::path& exePath, const fs::path& dllPath) {
+void start(const fs::path& exePath, const fs::path& dllPath, HWND window) {
+    {
+        std::scoped_lock g(sessionLock);
+        sessionAborted = false;
+        activeSession = nullptr;
+    }
     {
         std::scoped_lock g(lock);
         selfExe = exePath;
         targetDll = dllPath;
+        ownerWindow = window;
         quit = false;
         beginRequested = false;
         current = {};
@@ -830,11 +932,18 @@ void start(const fs::path& exePath, const fs::path& dllPath) {
     workerThread = std::thread(runThread);
 }
 
+void detachWindow() {
+    std::scoped_lock g(lock);
+    ownerWindow = nullptr;
+}
+
 void stop() {
     {
         std::scoped_lock g(lock);
         quit = true;
+        ownerWindow = nullptr;
     }
+    abortActiveHttp();
     wake.notify_all();
     if (workerThread.joinable()) workerThread.join();
 }
@@ -844,6 +953,9 @@ void begin() {
         std::scoped_lock g(lock);
         if (!found) return;
         if (current.state != State::available && current.state != State::failed) return;
+        current.state = State::downloading;
+        current.progress = 0.f;
+        current.error.clear();
         beginRequested = true;
     }
     worker::setUpdatePending(true);
@@ -880,7 +992,7 @@ std::string fileVersion(const fs::path& file) {
     VS_FIXEDFILEINFO* info = nullptr;
     UINT len = 0;
     if (!GetFileVersionInfoW(path.c_str(), 0, bytes, data.data()) ||
-        !VerQueryValueW(data.data(), L"\\", reinterpret_cast<void**>(&info), &len) || !info)
+        !VerQueryValueW(data.data(), L"\\", reinterpret_cast<void**>(&info), &len) || !info || len < sizeof(VS_FIXEDFILEINFO))
         return {};
     return std::format("{}.{}.{}", HIWORD(info->dwFileVersionMS), LOWORD(info->dwFileVersionMS), HIWORD(info->dwFileVersionLS));
 }

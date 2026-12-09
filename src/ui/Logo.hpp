@@ -28,13 +28,13 @@ inline void drawPass(ImDrawList* d, ImVec2 origin, float h, float alpha, bool mo
 
     float x = 0.f;
 
-    // F
+    // F (disjoint bars so semi-transparent fades have no dark corner overlap seams)
     rect(x, 0.f, x + stroke, 1.f, white);
-    rect(x, 0.f, x + wF, stroke, white);
-    rect(x, 0.42f, x + 0.52f, 0.42f + stroke, white);
+    rect(x + stroke, 0.f, x + wF, stroke, white);
+    rect(x + stroke, 0.42f, x + 0.52f, 0.42f + stroke, white);
     x += wF + gFA;
 
-    // A: four-plane faceted pink crystal
+    // A: four-plane faceted pink crystal (disjoint facets)
     auto pt = [&](float px, float py) -> ImVec2 { return {origin.x + (x + px) * h, origin.y + py * h}; };
     ImVec2 top = pt(0.45f, -0.04f);
     ImVec2 bl = pt(0.00f, 1.00f), bli = pt(0.24f, 1.00f);
@@ -44,39 +44,39 @@ inline void drawPass(ImDrawList* d, ImVec2 origin, float h, float alpha, bool mo
         d->AddQuadFilled(top, mid, bli, bl, monoCol);
         d->AddQuadFilled(top, br, bri, mid, monoCol);
     } else {
-        d->AddQuadFilled(top, mid, bli, bl, color(0xF5A5C6, alpha));
-        d->AddQuadFilled(top, pt(0.36f, 0.38f), pt(0.11f, 1.00f), bl, color(0xFFD2E4, alpha));
-        d->AddQuadFilled(top, br, bri, mid, color(0xC45A88, alpha));
-        d->AddQuadFilled(top, br, pt(0.79f, 1.00f), pt(0.54f, 0.38f), color(0x9C3C68, alpha));
+        ImVec2 lRidge = pt(0.36f, 0.38f), lBase = pt(0.11f, 1.00f);
+        ImVec2 rRidge = pt(0.54f, 0.38f), rBase = pt(0.79f, 1.00f);
+        ImU32 leftInner = color(0xF5A5C6, alpha);
+        ImU32 leftOuter = color(0xFFD2E4, alpha);
+        ImU32 rightInner = color(0xC45A88, alpha);
+        ImU32 rightOuter = color(0x9C3C68, alpha);
+        d->AddQuadFilled(top, lRidge, lBase, bl, leftOuter);
+        d->AddTriangleFilled(top, mid, lRidge, leftInner);
+        d->AddQuadFilled(lRidge, mid, bli, lBase, leftInner);
+        d->AddQuadFilled(top, br, rBase, rRidge, rightOuter);
+        d->AddTriangleFilled(top, rRidge, mid, rightInner);
+        d->AddQuadFilled(rRidge, rBase, bri, mid, rightInner);
     }
     x += wA + gAC;
 
-    // C: geometric elliptical ribbon
-    constexpr int segs = 28;
+    // C: one stroked arc, so no antialiased seams show between segments
     constexpr float pi = 3.14159265f;
-    float rx = 0.46f * h, ry = 0.52f * h;
-    float irx = (0.46f - stroke) * h, iry = (0.52f - stroke) * h;
     float cx = origin.x + (x + 0.46f) * h, cy = origin.y + 0.50f * h;
-    float a0 = 44.f * pi / 180.f, a1 = 316.f * pi / 180.f;
-    for (int i = 0; i < segs; i++) {
-        float t0 = a0 + (a1 - a0) * (float(i) / float(segs));
-        float t1 = a0 + (a1 - a0) * (float(i + 1) / float(segs));
-        float c0 = std::cos(t0), s0 = std::sin(t0), c1 = std::cos(t1), s1 = std::sin(t1);
-        d->AddQuadFilled({cx + rx * c0, cy + ry * s0}, {cx + rx * c1, cy + ry * s1},
-                         {cx + irx * c1, cy + iry * s1}, {cx + irx * c0, cy + iry * s0}, white);
-    }
+    d->PathEllipticalArcTo({cx, cy}, {(0.46f - stroke * 0.5f) * h, (0.52f - stroke * 0.5f) * h}, 0.f,
+                           44.f * pi / 180.f, 316.f * pi / 180.f, 32);
+    d->PathStroke(white, stroke * h);
     x += wC + gCE;
 
-    // E
+    // E (disjoint bars)
     rect(x, 0.f, x + stroke, 1.f, white);
-    rect(x, 0.f, x + wE, stroke, white);
-    rect(x, 0.42f, x + 0.52f, 0.42f + stroke, white);
-    rect(x, 1.f - stroke, x + wE, 1.f, white);
+    rect(x + stroke, 0.f, x + wE, stroke, white);
+    rect(x + stroke, 0.42f, x + 0.52f, 0.42f + stroke, white);
+    rect(x + stroke, 1.f - stroke, x + wE, 1.f, white);
     x += wE + gET;
 
-    // T
+    // T (disjoint bars)
     rect(x, 0.f, x + wT, stroke, white);
-    rect(x + (wT - stroke) * 0.5f, 0.f, x + (wT + stroke) * 0.5f, 1.f, white);
+    rect(x + (wT - stroke) * 0.5f, stroke, x + (wT + stroke) * 0.5f, 1.f, white);
 }
 
 inline void draw(ImDrawList* d, ImVec2 pos, float height, float alpha = 1.f, bool shadow = true) {

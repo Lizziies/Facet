@@ -86,8 +86,9 @@ std::wstring windowsDir() {
     return lower(dir);
 }
 
-std::optional<Modules> modules(DWORD pid) {
+std::optional<Modules> modules(DWORD pid, bool& denied) {
     static const std::wstring windows = windowsDir();
+    denied = false;
     Modules mods;
     mods.hash = 14695981039346656037ull;
     HANDLE snap = INVALID_HANDLE_VALUE;
@@ -95,7 +96,12 @@ std::optional<Modules> modules(DWORD pid) {
     for (int i = 0; i < 10 && snap == INVALID_HANDLE_VALUE; i++) {
         snap = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, pid);
         if (snap != INVALID_HANDLE_VALUE) break;
-        if (GetLastError() != ERROR_BAD_LENGTH) return std::nullopt;
+        DWORD err = GetLastError();
+        if (err == ERROR_ACCESS_DENIED) {
+            denied = true;
+            return std::nullopt;
+        }
+        if (err != ERROR_BAD_LENGTH) return std::nullopt;
         Sleep(5);
     }
     if (snap == INVALID_HANDLE_VALUE) return std::nullopt;
@@ -152,7 +158,9 @@ std::string fileVersion(DWORD pid) {
     std::vector<char> data(bytes);
     VS_FIXEDFILEINFO* info = nullptr;
     UINT len = 0;
-    if (!GetFileVersionInfoW(path, 0, bytes, data.data()) || !VerQueryValueW(data.data(), L"\\", reinterpret_cast<void**>(&info), &len) || !info) return {};
+    if (!GetFileVersionInfoW(path, 0, bytes, data.data()) || !VerQueryValueW(data.data(), L"\\", reinterpret_cast<void**>(&info), &len) || !info ||
+        len < sizeof(VS_FIXEDFILEINFO))
+        return {};
     return std::format("{}.{}.{}", HIWORD(info->dwFileVersionMS), LOWORD(info->dwFileVersionMS), HIWORD(info->dwFileVersionLS));
 }
 
@@ -173,9 +181,11 @@ std::optional<Game> scan() {
     g.window = hasWindow(pid);
     g.version = version;
     g.facet = facetMutex(pid);
-    auto mods = modules(pid);
+    bool denied = false;
+    auto mods = modules(pid, denied);
     if (!mods) {
         g.unknown = true;
+        g.accessDenied = denied;
         return g;
     }
     g.clients = clients(mods->names);
@@ -263,7 +273,8 @@ Result load(DWORD pid, const fs::path& dll) {
         }
         // the exit code is only the low half of the module handle, so zero can still be a success;
         // zero with the mutex present means a copy of Facet was already in and DllMain refused this one
-        auto mods = code ? std::nullopt : modules(pid);
+        bool ignoredDenied = false;
+        auto mods = code ? std::nullopt : modules(pid, ignoredDenied);
         if (code != 0 || facetMutex(pid) || (mods && hasFacet(mods->names))) r = Result::ok;
     }
     VirtualFreeEx(p, mem, 0, MEM_RELEASE);

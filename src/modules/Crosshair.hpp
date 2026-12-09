@@ -66,14 +66,15 @@ public:
         float angle = 0.f;
         float aim = 0.f;
         float alpha = 1.f;
-        ImU32 color = 0, second = 0, dark = 0;
+        ImU32 color = 0, second = 0, dark = 0, black = 0;
         bool outline = true;
     };
 
     Crosshair();
     ~Crosshair() override;
     bool available() const override;
-    bool draws() const override { return true; }
+    bool draws() const override;
+    void onDisable() override;
     void onFrame(ImDrawList* draw) override;
     void drawSettings() override;
 

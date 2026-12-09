@@ -10,6 +10,7 @@ void report(const char* where, const char* what);
 
 void installNet();
 void removeNet();
+bool trapping();
 
 // Every hook body goes through here: a fault inside Facet is logged and the game carries on.
 template <class F>

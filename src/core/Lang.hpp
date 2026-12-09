@@ -18,7 +18,7 @@ struct Table {
     explicit Table(std::span<const Entry> entries);
 };
 
-// lang.txt in Facet's folder holds "de" or "en" and is shared with the loader; without it the Windows language decides
+// lang.txt in Facet's folder holds "de" or "en" and is shared with the loader; without it English is used
 bool german();
 void setGerman(bool on);
 // picks up a choice the loader wrote while the game runs

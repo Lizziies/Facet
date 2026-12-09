@@ -6,8 +6,11 @@
 #include <windows.h>
 #include <json.hpp>
 
+#include <atomic>
+#include <charconv>
 #include <format>
 #include <fstream>
+#include <functional>
 #include <map>
 #include <mutex>
 #include <sstream>
@@ -18,28 +21,48 @@ extern const char* facetBundledSigs;
 namespace sigs {
 
 static std::mutex lock;
-static std::map<std::string, uintptr_t> addresses;
-static std::map<std::string, int> offsets;
+// immutable once load() sets ready; lookups are lock-free and allocation-free on every game/render frame
+static std::map<std::string, uintptr_t, std::less<>> addresses;
+static std::map<std::string, int, std::less<>> offsets;
+static std::atomic<bool> ready{false};
 static Stats current;
 
 static std::vector<int> parts(const std::string& v) {
     std::vector<int> out;
+    if (v.empty()) return out;
     std::stringstream ss(v);
     std::string p;
-    while (std::getline(ss, p, '.')) out.push_back(std::atoi(p.c_str()));
+    while (std::getline(ss, p, '.')) {
+        if (p.empty()) return {};
+        int n = 0;
+        auto r = std::from_chars(p.data(), p.data() + p.size(), n);
+        if (r.ec != std::errc{} || r.ptr != p.data() + p.size() || n < 0) return {};
+        out.push_back(n);
+    }
     return out;
 }
 
+static std::wstring moduleFilePath() {
+    std::vector<wchar_t> buf(512, L'\0');
+    for (;;) {
+        DWORD n = GetModuleFileNameW(nullptr, buf.data(), DWORD(buf.size()));
+        if (n == 0) return {};
+        if (n < buf.size() - 1 || buf.size() >= 32768) return std::wstring(buf.data(), n);
+        buf.resize(buf.size() * 2, L'\0');
+    }
+}
+
 static std::string gameVersion() {
-    wchar_t exe[MAX_PATH]{};
-    GetModuleFileNameW(nullptr, exe, MAX_PATH);
+    std::wstring exe = moduleFilePath();
+    if (exe.empty()) return {};
     DWORD handle = 0;
-    DWORD size = GetFileVersionInfoSizeW(exe, &handle);
+    DWORD size = GetFileVersionInfoSizeW(exe.c_str(), &handle);
     if (!size) return {};
     std::vector<BYTE> data(size);
     VS_FIXEDFILEINFO* info = nullptr;
     UINT len = 0;
-    if (!GetFileVersionInfoW(exe, 0, size, data.data()) || !VerQueryValueW(data.data(), L"\\", reinterpret_cast<void**>(&info), &len) || !info)
+    if (!GetFileVersionInfoW(exe.c_str(), 0, size, data.data()) ||
+        !VerQueryValueW(data.data(), L"\\", reinterpret_cast<void**>(&info), &len) || !info || len < sizeof(VS_FIXEDFILEINFO))
         return {};
     return std::format("{}.{}.{}", HIWORD(info->dwFileVersionMS), LOWORD(info->dwFileVersionMS), HIWORD(info->dwFileVersionLS));
 }
@@ -60,11 +83,13 @@ static nlohmann::json database() {
 static std::string pick(const nlohmann::json& versions, const std::string& game) {
     if (versions.contains(game) && versions[game].is_object()) return game;
     auto want = parts(game);
+    if (want.empty()) return {};
     std::string best;
     std::vector<int> bestV;
     for (auto& [v, entry] : versions.items()) {
         if (!entry.is_object()) continue;
         auto pv = parts(v);
+        if (pv.empty()) continue;
         if (pv <= want && pv > bestV) {
             best = v;
             bestV = pv;
@@ -81,8 +106,8 @@ void load() {
     std::string version = pick(versions, game);
     logger::info("minecraft {}, signatures for {}", game.empty() ? "unknown" : game, version.empty() ? "nothing" : version);
 
-    std::map<std::string, uintptr_t> found;
-    std::map<std::string, int> offs;
+    std::map<std::string, uintptr_t, std::less<>> found;
+    std::map<std::string, int, std::less<>> offs;
     int total = 0;
     if (!version.empty()) {
         auto& entry = versions[version];
@@ -112,20 +137,23 @@ void load() {
         }
     }
 
-    std::scoped_lock g(lock);
-    addresses = std::move(found);
-    offsets = std::move(offs);
-    current = {game, version, int(addresses.size()), total};
+    {
+        std::scoped_lock g(lock);
+        addresses = std::move(found);
+        offsets = std::move(offs);
+        current = {game, version, int(addresses.size()), total};
+    }
+    ready.store(true, std::memory_order_release);
 }
 
-uintptr_t address(const std::string& name) {
-    std::scoped_lock g(lock);
+uintptr_t address(std::string_view name) {
+    if (!ready.load(std::memory_order_acquire)) return 0;
     auto it = addresses.find(name);
     return it == addresses.end() ? 0 : it->second;
 }
 
-int offset(const std::string& name, int fallback) {
-    std::scoped_lock g(lock);
+int offset(std::string_view name, int fallback) {
+    if (!ready.load(std::memory_order_acquire)) return fallback;
     auto it = offsets.find(name);
     return it == offsets.end() ? fallback : it->second;
 }

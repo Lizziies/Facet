@@ -60,19 +60,25 @@ uintptr_t render(uintptr_t a1, uintptr_t ctx, uintptr_t a3, uintptr_t a4, uintpt
     guard::call("totem pop", [&] {
         int remaining = int(uint32_t(left));
         if (remaining <= 0) return;
-        partial = partialAt(ctx);
-        // the partial tick is a fraction; anything else means the offsets are off and nothing is changed
-        if (!partial || !mem::read(partial, saved) || !(saved >= 0.f && saved <= 1.f)) return;
-        float elapsed = pop::remap(ticks - float(remaining) + saved, st.duration);
-        if (elapsed >= ticks) {
-            skip = true;
-            return;
+        if (std::fabs(st.duration - 1.f) >= 0.001f) {
+            partial = partialAt(ctx);
+            // the partial tick is a fraction; anything else means the offsets are off and nothing is changed
+            if (!partial || !mem::read(partial, saved) || !(saved >= 0.f && saved <= 1.f)) return;
+            float elapsed = pop::remap(ticks - float(remaining) + saved, st.duration);
+            if (elapsed >= ticks) {
+                skip = true;
+                return;
+            }
+            float whole = std::floor(elapsed);
+            if (mem::write(partial, elapsed - whole)) {
+                swapped = true;
+                newLeft = uintptr_t(uint32_t(int(ticks - whole)));
+            }
         }
-        float whole = std::floor(elapsed);
-        newLeft = uintptr_t(uint32_t(int(ticks - whole)));
-        swapped = mem::write(partial, elapsed - whole);
-        float in[16];
-        if (!mem::readBytes(rect, in, sizeof(in))) return;
+        float in[16]{};
+        if (!mem::readBytes(rect, in, sizeof(in))) {
+            if (!mem::readBytes(rect, in, 4 * sizeof(float))) return;
+        }
         std::copy(std::begin(in), std::end(in), std::begin(shaped));
         pop::reshape(in, shaped, st.scale, st.x, st.y);
         if (finite(in, 4) && finite(shaped, 4)) useRect = reinterpret_cast<uintptr_t>(shaped);

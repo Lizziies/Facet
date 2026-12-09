@@ -14,7 +14,7 @@ float scale(uintptr_t ctx) {
     uintptr_t data = mem::pointer(mem::pointer(ctx + client) + gui);
     if (!data) return 0.f;
     float s = mem::get<float>(data + at), inv = mem::get<float>(data + at + 4);
-    if (!(s >= 0.5f && s <= 16.f) || std::fabs(s * inv - 1.f) > 0.01f) return 0.f;
+    if (!(s >= 0.5f && s <= 16.f) || !(std::fabs(s * inv - 1.f) <= 0.01f)) return 0.f;
     return s;
 }
 

@@ -32,6 +32,9 @@ std::optional<Image> decode(std::span<const uint8_t> bytes) {
 }
 
 std::string encodePng(const Image& image) {
+    if (image.width <= 0 || image.height <= 0 ||
+        image.rgba.size() < size_t(image.width) * size_t(image.height) * 4)
+        return {};
     size_t len = 0;
     void* png = tdefl_write_image_to_png_file_in_memory_ex(image.rgba.data(), image.width, image.height, 4, &len, 6, MZ_FALSE);
     if (!png) return {};
@@ -41,6 +44,9 @@ std::string encodePng(const Image& image) {
 }
 
 Image fit(const Image& image, int side) {
+    if (side <= 0 || image.width <= 0 || image.height <= 0 ||
+        image.rgba.size() < size_t(image.width) * size_t(image.height) * 4)
+        return {};
     if (image.width <= side && image.height <= side) return image;
     float k = float(side) / float(std::max(image.width, image.height));
     int w = std::max(1, int(float(image.width) * k)), h = std::max(1, int(float(image.height) * k));

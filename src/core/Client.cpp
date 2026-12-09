@@ -1,6 +1,7 @@
 #include "Client.hpp"
 #include "Config.hpp"
 #include "Guard.hpp"
+#include "Lang.hpp"
 #include "Log.hpp"
 #include "Paths.hpp"
 #include "game/Game.hpp"
@@ -9,8 +10,10 @@
 #include "hook/GameInput.hpp"
 #include "hook/Hook.hpp"
 #include "hook/Input.hpp"
+#include "modules/ItemIcons.hpp"
 #include "modules/Module.hpp"
 #include "sig/Sigs.hpp"
+#include "ui/Theme.hpp"
 #include "ui/Ui.hpp"
 
 #include <atomic>
@@ -31,8 +34,10 @@ static void boot() {
     logger::open();
     logger::info("facet {} loading", FACET_VERSION);
     guard::installNet();
+    i18n::german();
     config::load();
     input::setMenuKey(config::read(config::root(), "menuKey", 0));
+    theme::preloadHero();
     sigs::load();
     if (!hook::init()) {
         logger::error("minhook init failed");
@@ -45,24 +50,27 @@ static void boot() {
     logger::info("facet ready, press Right Shift in game");
 }
 
-// Order matters: the window and every hook let go first, then the renderer, so no game thread is inside Facet
-// when the dll goes away.
+// Order matters: hooks and swapchain tables come down and park before draining, then the window subclass is
+// restored, so no render or game thread can re-hook anything or return into unmapped code after unload.
 static bool teardown() {
     leaving = true;
     ui::toggleMenu(false);
     modules::shutdown();
     game::shutdown();
-    bool windowFree = input::uninstall();
     if (!dx::retire(1000)) logger::info("no frame to take the overlay down in, releasing it from facet's thread");
     bool tablesFree = dx::unhookTables();
-    hook::disableAll();
+    // disable and park relays before draining so other overlays copying our prologues stop entering Facet
+    hook::shutdown();
+    bool windowFree = input::uninstall();
     // freeing the dll under a thread that is still in a detour (a long Present, a nested window procedure) would
     // return it into unmapped code
     if (!hook::drain(3000)) {
         logger::warn("a game thread is still inside facet; facet stays loaded but does nothing");
         return false;
     }
+    input::holdUse(false);
     dx::release();
+    icons::flushDisk();
     config::save();
     if (!windowFree) {
         logger::warn("another program hooked the game window after facet; facet stays loaded but does nothing");
@@ -72,7 +80,6 @@ static bool teardown() {
         logger::warn("another program patched the swapchain table after facet; facet stays loaded but does nothing");
         return false;
     }
-    hook::shutdown();
     guard::removeNet();
     logger::info("facet unloaded");
     logger::close();
@@ -84,6 +91,10 @@ static DWORD WINAPI run(void*) {
     while (!unloadAsked) {
         input::poll();
         gameinput::tick();
+        config::tick();
+        i18n::tick();
+        icons::flushDisk();
+        dx::flushPerfLog();
         if (unloadWaits && !gameinput::offset()) unloadAsked = true;
         Sleep(10);
     }
@@ -91,9 +102,12 @@ static DWORD WINAPI run(void*) {
     return 0;
 }
 
-void start(HMODULE module) {
+bool start(HMODULE module) {
     self = module;
-    if (HANDLE t = CreateThread(nullptr, 0, run, nullptr, 0, nullptr)) CloseHandle(t);
+    HANDLE t = CreateThread(nullptr, 0, run, nullptr, 0, nullptr);
+    if (!t) return false;
+    CloseHandle(t);
+    return true;
 }
 
 // While the game still sees the mouse shifted by the menu, unhooking would turn the camera. The unload then waits

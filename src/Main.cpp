@@ -1,10 +1,16 @@
 #include "core/Client.hpp"
+#include "hook/Dx.hpp"
+#include "ui/Ui.hpp"
 
 #include <windows.h>
 
 #include <string>
 
 static HANDLE once = nullptr;
+
+// read by tools/bench after every Present: what the overlay cost on the CPU and how much it drew
+extern "C" __declspec(dllexport) double facetOverlayMs() { return dx::overlayMs(); }
+extern "C" __declspec(dllexport) int facetOverlayVertices() { return ui::lastVertices(); }
 
 BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID) {
     if (reason == DLL_PROCESS_DETACH && once) {
@@ -21,6 +27,10 @@ BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID) {
         return FALSE;
     }
     DisableThreadLibraryCalls(module);
-    client::start(module);
+    if (!client::start(module)) {
+        CloseHandle(once);
+        once = nullptr;
+        return FALSE;
+    }
     return TRUE;
 }

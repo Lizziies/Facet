@@ -234,30 +234,44 @@ void styleImGui() {
 
 int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
-    loaderlog::open();
-    loaderlog::info(std::format("loader started (version {})", FACET_VERSION));
 
     fs::path exe = exePath();
     fs::path dll = exe.parent_path() / L"Facet.dll";
     StartArgs startArgs = parseArgs();
-    update::cleanupAfterStart(exe, dll, startArgs.waitPid, startArgs.expectedVersion);
+    update::waitForProcess(startArgs.waitPid);
 
-    HANDLE single = CreateMutexW(nullptr, TRUE, L"Local\\FacetLoader");
-    if (GetLastError() == ERROR_ALREADY_EXISTS) {
+    HANDLE single = nullptr;
+    for (int attempt = 0; attempt < 25; attempt++) {
+        single = CreateMutexW(nullptr, TRUE, L"Local\\FacetLoader");
+        if (GetLastError() != ERROR_ALREADY_EXISTS) break;
+        if (single) {
+            CloseHandle(single);
+            single = nullptr;
+        }
+        if (startArgs.waitPid == 0) break;
+        Sleep(200);
+    }
+    if (!single) {
         if (HWND other = FindWindowW(className, nullptr)) {
             ShowWindow(other, SW_RESTORE);
             SetForegroundWindow(other);
         }
-        loaderlog::close();
+        CoUninitialize();
         return 0;
     }
+
+    loaderlog::open();
+    loaderlog::info(std::format("loader started (version {})", FACET_VERSION));
+    update::cleanupAfterStart(exe, dll, startArgs.expectedVersion);
 
     lang::load();
     std::error_code ec;
     if (!fs::exists(dll, ec)) {
         loaderlog::error("Facet.dll is missing next to FacetLoader.exe");
         MessageBoxW(nullptr, lang::wide("Facet.dll is missing. Put FacetLoader.exe and Facet.dll in the same folder.").c_str(), L"Facet", MB_ICONERROR);
+        CloseHandle(single);
         loaderlog::close();
+        CoUninitialize();
         return 1;
     }
 
@@ -300,7 +314,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
     view::Settings saved = settings;
     worker::setAuto(settings.autoInject);
     worker::start(dll);
-    update::start(exe, dll);
+    update::start(exe, dll, window);
 
     ShowWindow(window, show);
     UpdateWindow(window);
@@ -347,17 +361,19 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
         }
     }
 
-    // joining can take up to the 10 s injection wait; the window should not hang there visibly
+    // tear down the window before joining background threads so another launch cannot restore a dying window
     ShowWindow(window, SW_HIDE);
-    update::stop();
-    worker::stop();
+    update::detachWindow();
     if (renderer) ImGui_ImplDX11_Shutdown();
     ImGui_ImplWin32_Shutdown();
     ImGui::DestroyContext();
     if (hero.view) hero.view->Release();
     releaseDevice();
     DestroyWindow(window);
+    update::stop();
+    worker::stop();
     if (single) CloseHandle(single);
     loaderlog::close();
+    CoUninitialize();
     return 0;
 }

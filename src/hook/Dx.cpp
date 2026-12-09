@@ -1,7 +1,6 @@
 #include "Dx.hpp"
 #include "Hook.hpp"
-#include "core/Config.hpp"
-#include "core/Lang.hpp"
+#include "core/Client.hpp"
 #include "core/Guard.hpp"
 #include "core/Log.hpp"
 #include "game/Memory.hpp"
@@ -13,7 +12,9 @@
 #include <dxgi1_4.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
+#include <mutex>
 #include <utility>
 #include <vector>
 
@@ -47,7 +48,7 @@ static ID3D11On12Device* on12 = nullptr;
 static ID3D12CommandQueue* queue = nullptr;
 // first direct queue the game submits work on; used when the swapchain won't hand out its own queue
 static std::atomic<ID3D12CommandQueue*> seenQueue{nullptr};
-static bool queuePending = false;
+static std::atomic<bool> queuePending{false};
 static IDXGISwapChain* chain = nullptr;
 static bool ready = false;
 static int setupFailures = 0;
@@ -59,12 +60,36 @@ struct Buffer {
 };
 static std::vector<Buffer> buffers;
 static std::atomic<ImageHook> imageHook{nullptr};
+static std::mutex resetLock;
+static std::array<void (*)(), 8> resetHooks{};
+static int resetHookCount = 0;
 static ID3D11RenderTargetView* rtv11 = nullptr;
 
 static ID3D12Fence* fence = nullptr;
 static HANDLE fenceEvent = nullptr;
 static UINT64 fenceValue = 0;
 static LARGE_INTEGER qpf{};
+
+struct PerfSnapshot {
+    double fps = 0.0;
+    double avgMs = 0.0;
+    double worstMs = 0.0;
+};
+static std::mutex perfLock;
+static PerfSnapshot perfSnap{};
+static std::atomic<bool> perfReady{false};
+
+static void notifyDeviceLost() {
+    std::array<void (*)(), 8> copy{};
+    int count = 0;
+    {
+        std::scoped_lock g(resetLock);
+        count = resetHookCount;
+        copy = resetHooks;
+    }
+    for (int i = 0; i < count; i++)
+        if (copy[i]) guard::call("device lost", [&] { copy[i](); });
+}
 
 template <class T>
 static void drop(T*& p) {
@@ -90,7 +115,7 @@ static void waitGpu() {
     if (SUCCEEDED(fence->SetEventOnCompletion(value, fenceEvent))) WaitForSingleObject(fenceEvent, 2000);
 }
 
-// On dx11 ctx is the game's own immediate context, which only the game's render thread may use.
+// On dx11 ctx is the game's own immediate context; never call ClearState() on it or we wipe the game's pipeline.
 static void dropTargets() {
     drop(rtv11);
     for (auto& b : buffers) {
@@ -98,7 +123,7 @@ static void dropTargets() {
         drop(b.wrapped);
     }
     buffers.clear();
-    if (ctx && (dx12 || inPresent || inResize)) {
+    if (ctx && dx12) {
         ctx->ClearState();
         ctx->Flush();
     }
@@ -144,10 +169,13 @@ static ID3D12CommandQueue* findQueue(IDXGISwapChain* sc, ID3D12Device* d12) {
 
 static bool setup(IDXGISwapChain* sc) {
     static int noDevice = 0;
+    if (client::unloading() || retireAsked || dead) return false;
+    HWND win = findWindow(sc);
+    if (!win) return false;
     ID3D12Device* d12 = nullptr;
     if (SUCCEEDED(sc->GetDevice(IID_PPV_ARGS(&d12)))) {
         ID3D12CommandQueue* q = findQueue(sc, d12);
-        queuePending = !q;
+        queuePending.store(!q, std::memory_order_release);
         if (!q) {
             d12->Release();
             return false;
@@ -161,16 +189,21 @@ static bool setup(IDXGISwapChain* sc) {
             logger::error("D3D11On12CreateDevice failed 0x{:08X}", unsigned(hr));
             return false;
         }
-        d11->QueryInterface(IID_PPV_ARGS(&on12));
+        if (FAILED(d11->QueryInterface(IID_PPV_ARGS(&on12))) || !on12) {
+            logger::error("ID3D11On12Device QueryInterface failed");
+            return false;
+        }
+        if (auto* seen = seenQueue.exchange(nullptr)) seen->Release();
         dx12 = true;
     } else if (SUCCEEDED(sc->GetDevice(IID_PPV_ARGS(&d11)))) {
         d11->GetImmediateContext(&ctx);
+        if (!ctx) return false;
         dx12 = false;
     } else {
         once(noDevice, "swapchain gives neither a d3d12 nor a d3d11 device");
         return false;
     }
-    hwnd = findWindow(sc);
+    hwnd = win;
     chain = sc;
     logger::info("renderer: {} window={}", dx12 ? "dx12 through 11on12" : "dx11", (void*)hwnd);
     ready = ui::init(hwnd, d11, ctx);
@@ -179,18 +212,29 @@ static bool setup(IDXGISwapChain* sc) {
 
 enum class Owner { Same, OtherWindow, OtherDevice, Unknown };
 
+static IUnknown* identityOf(IUnknown* obj) {
+    if (!obj) return nullptr;
+    IUnknown* id = nullptr;
+    obj->QueryInterface(IID_PPV_ARGS(&id));
+    return id;
+}
+
 static Owner ownerOf(IDXGISwapChain* sc) {
     if (findWindow(sc) != hwnd) return Owner::OtherWindow;
-    IUnknown* now = nullptr;
-    IUnknown* mine = nullptr;
     ID3D12Device* d12 = nullptr;
     ID3D11Device* d = nullptr;
-    if (SUCCEEDED(sc->GetDevice(IID_PPV_ARGS(&d12)))) now = d12;
-    else if (SUCCEEDED(sc->GetDevice(IID_PPV_ARGS(&d)))) now = d;
+    IUnknown* nowRaw = nullptr;
+    if (SUCCEEDED(sc->GetDevice(IID_PPV_ARGS(&d12)))) nowRaw = d12;
+    else if (SUCCEEDED(sc->GetDevice(IID_PPV_ARGS(&d)))) nowRaw = d;
     ID3D12Device* queueDevice = nullptr;
-    if (dx12 && queue && SUCCEEDED(queue->GetDevice(IID_PPV_ARGS(&queueDevice)))) mine = queueDevice;
-    if (!dx12) mine = d11;
-    Owner o = !now || !mine ? Owner::Unknown : now == mine ? Owner::Same : Owner::OtherDevice;
+    IUnknown* mineRaw = nullptr;
+    if (dx12 && queue && SUCCEEDED(queue->GetDevice(IID_PPV_ARGS(&queueDevice)))) mineRaw = queueDevice;
+    if (!dx12) mineRaw = d11;
+    IUnknown* nowId = identityOf(nowRaw);
+    IUnknown* mineId = identityOf(mineRaw);
+    Owner o = !nowId || !mineId ? Owner::Unknown : nowId == mineId ? Owner::Same : Owner::OtherDevice;
+    drop(nowId);
+    drop(mineId);
     drop(d12);
     drop(d);
     drop(queueDevice);
@@ -209,9 +253,11 @@ static void adopt(IDXGISwapChain* sc) {
 // go, and setup runs again on the next frame instead of the overlay staying off for good.
 static void rebuild() {
     if (auto hook = imageHook.load()) guard::call("image hook", [&] { hook(nullptr, nullptr, nullptr); });
+    notifyDeviceLost();
     dropTargets();
     ui::unbind();
     if (auto* q = seenQueue.exchange(nullptr)) q->Release();
+    queuePending.store(false, std::memory_order_release);
     drop(on12);
     drop(ctx);
     drop(d11);
@@ -238,7 +284,7 @@ static bool follow(IDXGISwapChain* sc) {
     }
 }
 
-static bool waitingForQueue() { return queuePending; }
+static bool waitingForQueue() { return queuePending.load(std::memory_order_acquire); }
 
 static bool wrap(IDXGISwapChain* sc, UINT index, Buffer& out) {
     ID3D12Resource* res = nullptr;
@@ -258,6 +304,8 @@ static void draw(IDXGISwapChain* sc) {
     }
     if (dead) return;
     if (!ready) {
+        // ignore windowless helper swapchains without counting them as setup failures
+        if (!findWindow(sc)) return;
         if (setupCooldown > 0) {
             setupCooldown--;
             return;
@@ -266,8 +314,9 @@ static void draw(IDXGISwapChain* sc) {
             drop(on12);
             drop(ctx);
             drop(d11);
+            drop(queue);
             setupCooldown = 30;
-            if (waitingForQueue()) return;
+            if (waitingForQueue() || client::unloading()) return;
             if (++setupFailures >= 10) {
                 logger::error("renderer setup failed {} times, the menu stays off", setupFailures);
                 dead = true;
@@ -277,8 +326,6 @@ static void draw(IDXGISwapChain* sc) {
     }
     if (sc != chain && !follow(sc)) return;
     mem::nextFrame();
-    config::tick();
-    i18n::tick();
     if (!ui::wantsFrame()) return;
 
     if (!dx12) {
@@ -295,8 +342,14 @@ static void draw(IDXGISwapChain* sc) {
             guard::call("image hook", [&] { hook(d11, ctx, back); });
             if (back) back->Release();
         }
+        ID3D11RenderTargetView* prevRtv = nullptr;
+        ID3D11DepthStencilView* prevDsv = nullptr;
+        ctx->OMGetRenderTargets(1, &prevRtv, &prevDsv);
         ctx->OMSetRenderTargets(1, &rtv11, nullptr);
-        ui::frame();
+        guard::call("ui frame", [] { ui::frame(); });
+        ctx->OMSetRenderTargets(1, &prevRtv, prevDsv);
+        drop(prevRtv);
+        drop(prevDsv);
         return;
     }
     IDXGISwapChain3* sc3 = nullptr;
@@ -320,7 +373,7 @@ static void draw(IDXGISwapChain* sc) {
     ctx->Flush();
 }
 
-// once a minute the log gets the frame rate and what the overlay costs, so a slower feel can be measured
+// once a minute the log gets the frame rate and what the overlay costs, published off the render thread
 static void account(LARGE_INTEGER start, double ms) {
     static LARGE_INTEGER since{};
     static int frames = 0;
@@ -331,14 +384,30 @@ static void account(LARGE_INTEGER start, double ms) {
     worst = std::max(worst, ms);
     double seconds = double(start.QuadPart - since.QuadPart) / double(qpf.QuadPart);
     if (seconds < 60.0) return;
-    logger::info("frames: {:.0f} fps, overlay {:.2f} ms average, {:.2f} ms worst", frames / seconds, total / frames, worst);
+    {
+        std::scoped_lock g(perfLock);
+        perfSnap = {frames / seconds, total / frames, worst};
+        perfReady.store(true, std::memory_order_release);
+    }
     since = start;
     frames = 0;
     total = worst = 0.0;
 }
 
+void flushPerfLog() {
+    if (!perfReady.load(std::memory_order_acquire)) return;
+    PerfSnapshot s{};
+    {
+        std::scoped_lock g(perfLock);
+        if (!perfReady.exchange(false, std::memory_order_acq_rel)) return;
+        s = perfSnap;
+    }
+    logger::info("frames: {:.0f} fps, overlay {:.2f} ms average, {:.2f} ms worst", s.fps, s.avgMs, s.worstMs);
+}
+
 static void beforePresent(IDXGISwapChain* sc, UINT flags) {
     if (flags & DXGI_PRESENT_TEST) return;
+    if (dead && retired) return;
     LARGE_INTEGER a, b;
     QueryPerformanceCounter(&a);
     guard::call("present", [&] { draw(sc); });
@@ -370,7 +439,7 @@ static HRESULT present1Via(Present1Fn next, IDXGISwapChain1* sc, UINT sync, UINT
 }
 
 static void beforeResize(IDXGISwapChain* sc) {
-    if (sc == chain) guard::call("resize", [] { dropTargets(); });
+    if (!retireAsked && !dead && sc == chain) guard::call("resize", [] { dropTargets(); });
 }
 
 static HRESULT resizeVia(ResizeFn next, IDXGISwapChain* sc, UINT count, UINT w, UINT h, DXGI_FORMAT fmt, UINT flags) {
@@ -429,8 +498,10 @@ static void patch(void* object, int index, void* detour, Slot& slot) {
     void** at = *static_cast<void***>(object) + index;
     DWORD old = 0;
     if (!VirtualProtect(at, sizeof(void*), PAGE_READWRITE, &old)) return;
-    slot = {at, *at, detour};
-    *at = detour;
+    slot.at = at;
+    slot.detour = detour;
+    slot.original = *at;
+    slot.original = InterlockedExchangePointer(at, detour);
     VirtualProtect(at, sizeof(void*), old, &old);
 }
 
@@ -441,8 +512,8 @@ static bool restore(Slot& slot) {
     bool free = false;
     DWORD old = 0;
     if (VirtualProtect(slot.at, sizeof(void*), PAGE_READWRITE, &old)) {
-        if (*slot.at == slot.detour) *slot.at = slot.original;
-        free = *slot.at == slot.original;
+        void* prev = InterlockedCompareExchangePointer(slot.at, slot.original, slot.detour);
+        free = prev == slot.detour || prev == slot.original;
         VirtualProtect(slot.at, sizeof(void*), old, &old);
     }
     slot.at = nullptr;
@@ -459,6 +530,14 @@ bool unhookTables() {
 
 void onImage(ImageHook hook) { imageHook = hook; }
 
+void onDeviceLost(void (*hook)()) {
+    if (!hook) return;
+    std::scoped_lock g(resetLock);
+    for (int i = 0; i < resetHookCount; i++)
+        if (resetHooks[i] == hook) return;
+    if (resetHookCount < int(resetHooks.size())) resetHooks[resetHookCount++] = hook;
+}
+
 // Unload takes the overlay down on the render thread, between two of the game's frames. A game that presents
 // nothing for a while (minimised) leaves it to release() from Facet's thread.
 bool retire(unsigned timeoutMs) {
@@ -469,7 +548,9 @@ bool retire(unsigned timeoutMs) {
 
 void release() {
     dead = true;
+    queuePending.store(false, std::memory_order_release);
     if (auto hook = imageHook.exchange(nullptr)) guard::call("image hook", [&] { hook(nullptr, nullptr, nullptr); });
+    notifyDeviceLost();
     dropTargets();
     if (auto* q = seenQueue.exchange(nullptr)) q->Release();
     ui::shutdown();
@@ -480,11 +561,13 @@ void release() {
     drop(fence);
     if (fenceEvent) CloseHandle(fenceEvent);
     fenceEvent = nullptr;
+    chain = nullptr;
+    ready = false;
 }
 
 static void STDMETHODCALLTYPE execute(ID3D12CommandQueue* q, UINT n, ID3D12CommandList* const* lists) {
     hook::Active active;
-    if (!seenQueue.load(std::memory_order_relaxed) && !dead) {
+    if (queuePending.load(std::memory_order_relaxed) && !seenQueue.load(std::memory_order_relaxed) && !dead) {
         guard::call("execute", [&] {
             if (q->GetDesc().Type != D3D12_COMMAND_LIST_TYPE_DIRECT) return;
             ID3D12CommandQueue* none = nullptr;
@@ -545,23 +628,22 @@ bool install() {
 
     bool ok = hook::create("Present", hook::vfunc(sc, 8), present, &oPresent) &&
               hook::create("ResizeBuffers", hook::vfunc(sc, 13), resize, &oResize);
+    IDXGISwapChain1* sc1 = nullptr;
+    bool hasSc1 = ok && SUCCEEDED(sc->QueryInterface(IID_PPV_ARGS(&sc1)));
+    if (hasSc1) hook::create("Present1", hook::vfunc(sc1, 22), present1, &oPresent1);
+    IDXGISwapChain3* sc3 = nullptr;
+    bool hasSc3 = ok && SUCCEEDED(sc->QueryInterface(IID_PPV_ARGS(&sc3)));
+    if (hasSc3) hook::create("ResizeBuffers1", hook::vfunc(sc3, 39), resize1, &oResize1);
     if (ok) {
+        hookQueue();
+        // patch swapchain vtable entries only after all hooks are created
         patch(sc, 8, reinterpret_cast<void*>(presentTable), sPresent);
         patch(sc, 13, reinterpret_cast<void*>(resizeTable), sResize);
+        if (hasSc1) patch(sc1, 22, reinterpret_cast<void*>(present1Table), sPresent1);
+        if (hasSc3) patch(sc3, 39, reinterpret_cast<void*>(resize1Table), sResize1);
     }
-    IDXGISwapChain1* sc1 = nullptr;
-    if (SUCCEEDED(sc->QueryInterface(IID_PPV_ARGS(&sc1)))) {
-        hook::create("Present1", hook::vfunc(sc1, 22), present1, &oPresent1);
-        patch(sc1, 22, reinterpret_cast<void*>(present1Table), sPresent1);
-        sc1->Release();
-    }
-    IDXGISwapChain3* sc3 = nullptr;
-    if (SUCCEEDED(sc->QueryInterface(IID_PPV_ARGS(&sc3)))) {
-        hook::create("ResizeBuffers1", hook::vfunc(sc3, 39), resize1, &oResize1);
-        patch(sc3, 39, reinterpret_cast<void*>(resize1Table), sResize1);
-        sc3->Release();
-    }
-    hookQueue();
+    if (sc1) sc1->Release();
+    if (sc3) sc3->Release();
     sc->Release();
     dc->Release();
     dev->Release();

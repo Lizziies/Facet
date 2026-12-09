@@ -42,7 +42,7 @@ Box boxOf(const Pill& p) {
 }
 
 // the bar at the top: what to do, and the way back to the menu
-bool toolbar(float alpha, ImVec2& a, ImVec2& b) {
+bool toolbar(float alpha, ImVec2& doneA, ImVec2& doneB) {
     float sc = ui::scale();
     const char* text = i18n::tr("Drag the displays where you want them. Right-click puts one back.");
     const char* done = "Done";
@@ -50,8 +50,10 @@ bool toolbar(float alpha, ImVec2& a, ImVec2& b) {
     ImVec2 button = theme::buttonSize(i18n::tr(done));
     ImVec2 pad{16.f * sc, 10.f * sc};
     float w = std::round(pad.x + t.x + 14.f * sc + button.x + pad.x), h = std::round(button.y + pad.y * 2.f);
-    a = {std::floor((ImGui::GetIO().DisplaySize.x - w) * 0.5f), std::floor(24.f * sc)};
-    b = {a.x + w, a.y + h};
+    ImVec2 a{std::floor((ImGui::GetIO().DisplaySize.x - w) * 0.5f), std::floor(24.f * sc)};
+    ImVec2 b{a.x + w, a.y + h};
+    doneA = {b.x - pad.x - button.x, a.y + pad.y};
+    doneB = {doneA.x + button.x, doneA.y + button.y};
     ImGui::SetNextWindowPos(a);
     ImGui::SetNextWindowSize({w, h});
     ImGui::PushStyleVar(ImGuiStyleVar_Alpha, alpha);
@@ -64,7 +66,7 @@ bool toolbar(float alpha, ImVec2& a, ImVec2& b) {
         d->AddRectFilled(a, b, theme::panel(0.96f), 10.f * sc);
         d->AddRect(a, b, theme::line(1.f), 10.f * sc, 0, 1.f);
         d->AddText(theme::regular(), 13.5f * sc, {a.x + pad.x, std::round(a.y + (h - t.y) * 0.5f)}, theme::text(0.9f), text);
-        ImGui::SetCursorScreenPos({b.x - pad.x - button.x, a.y + pad.y});
+        ImGui::SetCursorScreenPos(doneA);
         pressed = theme::button(done);
     }
     ImGui::End();
@@ -103,6 +105,7 @@ void edit(bool on) { open = on; }
 void frame() {
     bool now = open;
     if (now != wasOpen) {
+        if (!now && dragging >= 0 && dragging < int(pills.size())) pills[size_t(dragging)].saved();
         wasOpen = now;
         dragging = -1;
     }
@@ -111,26 +114,26 @@ void frame() {
         return;
     }
     auto& io = ImGui::GetIO();
+    ImVec2 screen = io.DisplaySize;
+    if (screen.x <= 0.f || screen.y <= 0.f) return;
     float sc = ui::scale();
     shown = std::min(1.f, shown + io.DeltaTime / 0.15f);
     float alpha = shown * shown * (3.f - 2.f * shown);
     ImDrawList* d = ImGui::GetBackgroundDrawList();
-    ImVec2 screen = io.DisplaySize, mid{std::floor(screen.x * 0.5f), std::floor(screen.y * 0.5f)};
+    ImVec2 mid{std::floor(screen.x * 0.5f), std::floor(screen.y * 0.5f)};
     d->AddRectFilled({0.f, 0.f}, screen, IM_COL32(0, 0, 0, int(60.f * alpha)));
     d->AddRectFilled({mid.x, 0.f}, {mid.x + 1.f, screen.y}, theme::line(0.8f * alpha));
     d->AddRectFilled({0.f, mid.y}, {screen.x, mid.y + 1.f}, theme::line(0.8f * alpha));
 
-    ImVec2 barA, barB;
-    if (toolbar(alpha, barA, barB)) {
-        open = false;
-        return;
-    }
+    ImVec2 doneA, doneB;
+    bool closeRequested = toolbar(alpha, doneA, doneB);
     ImVec2 m = io.MousePos;
-    bool overBar = inside(m, barA, barB);
+    // only the Done button blocks pill clicks so a pill placed near the top centre can never get trapped
+    bool overDone = inside(m, doneA, doneB);
     float grow = 5.f * sc, snapAt = 8.f * sc;
 
     int hovered = -1;
-    for (int i = int(pills.size()) - 1; i >= 0 && !overBar; i--) {
+    for (int i = int(pills.size()) - 1; i >= 0 && !overDone && !closeRequested; i--) {
         if (!pills[size_t(i)].usable()) continue;
         Box box = boxOf(pills[size_t(i)]);
         if (inside(m, {box.at.x - grow, box.at.y - grow}, {box.at.x + box.size.x + grow, box.at.y + box.size.y + grow})) {
@@ -138,12 +141,12 @@ void frame() {
             break;
         }
     }
-    if (dragging < 0 && hovered >= 0 && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
+    if (!closeRequested && dragging < 0 && hovered >= 0 && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
         dragging = hovered;
         Box box = boxOf(pills[size_t(hovered)]);
         grab = {m.x - box.at.x, m.y - box.at.y};
     }
-    if (dragging < 0 && hovered >= 0 && ImGui::IsMouseClicked(ImGuiMouseButton_Right)) {
+    if (!closeRequested && dragging < 0 && hovered >= 0 && ImGui::IsMouseClicked(ImGuiMouseButton_Right)) {
         Pill& p = pills[size_t(hovered)];
         p.place->x = -1.f;
         p.place->y = -1.f;
@@ -166,7 +169,7 @@ void frame() {
         ImVec2 at = keepOnScreen({centre.x - box.size.x * 0.5f, centre.y - box.size.y * 0.5f}, box.size);
         p.place->x = (at.x + box.size.x * 0.5f) / screen.x;
         p.place->y = (at.y + box.size.y * 0.5f) / screen.y;
-        if (!ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
+        if (!ImGui::IsMouseDown(ImGuiMouseButton_Left) || closeRequested) {
             dragging = -1;
             p.saved();
         }
@@ -189,9 +192,11 @@ void frame() {
         std::string label = on ? std::string(i18n::tr(p.name)) : i18n::fmt("{} (off)", i18n::tr(p.name));
         float size = 12.5f * sc;
         ImVec2 t = theme::regular()->CalcTextSizeA(size, FLT_MAX, 0.f, label.c_str());
+        float lx = std::clamp((a.x + b.x - t.x) * 0.5f, 4.f * sc, std::max(4.f * sc, screen.x - t.x - 4.f * sc));
         float ly = a.y - t.y - 4.f * sc < 0.f ? b.y + 4.f * sc : a.y - t.y - 4.f * sc;
-        d->AddText(theme::regular(), size, {std::round((a.x + b.x - t.x) * 0.5f), std::round(ly)}, hot ? theme::text(alpha) : theme::muted(alpha), label.c_str());
+        d->AddText(theme::regular(), size, {std::round(lx), std::round(ly)}, hot ? theme::text(alpha) : theme::muted(alpha), label.c_str());
     }
+    if (closeRequested) open = false;
 }
 
 void dim(ImDrawList* d, int from, float opacity) {

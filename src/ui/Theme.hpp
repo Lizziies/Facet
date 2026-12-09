@@ -8,6 +8,8 @@
 namespace theme {
 
 void load(float scale);
+// decodes the embedded hero banner on Facet's boot thread so the first menu open does not stall rendering
+void preloadHero();
 
 struct Swatch {
     const char* name;

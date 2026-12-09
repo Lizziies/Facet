@@ -22,6 +22,8 @@ struct Game {
     size_t modules = 0;
     // the module list could not be read this time; clients are stale and facet only reflects the mutex
     bool unknown = false;
+    // process could not be inspected due to missing elevation (ERROR_ACCESS_DENIED)
+    bool accessDenied = false;
 };
 
 enum class Result { ok, missing, noAccess, noMemory, writeFailed, threadFailed, timeout, rejected };

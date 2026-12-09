@@ -4,7 +4,7 @@
 
 namespace client {
 
-void start(HMODULE self);
+bool start(HMODULE self);
 void requestUnload();
 bool unloadWaiting();
 bool unloading();

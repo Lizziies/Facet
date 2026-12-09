@@ -80,10 +80,10 @@ uintptr_t attack(void* mode, void* actor, uintptr_t a, uintptr_t b) {
 
 // The shape is moved far below the world: the crosshair, collision and the placement check of the next crystal no
 // longer find it, and the renderer culls it with its box. The invisible flag hides it where culling doesn't.
-void apply(Hidden& h) {
-    uintptr_t shape = at(h.ref, shapeComponent, "AABBShapeComponent");
+void apply(Hidden& h, uintptr_t shape) {
     uintptr_t flags = at(h.ref, flagComponent, "ActorDataFlagComponent");
     int bit = sigs::offset("flag.invisible");
+    int flagStride = sigs::offset("ActorDataFlagComponent");
     if (shape) {
         float box[6];
         std::memcpy(box, h.shape.data(), sizeof(box));
@@ -91,9 +91,9 @@ void apply(Hidden& h) {
         float away[6] = {x, -4096.f, z, x, -4096.f, z};
         mem::write(shape, away);
     }
-    if (flags && bit >= 0) {
-        uint8_t byte = mem::get<uint8_t>(flags + bit / 8);
-        mem::write<uint8_t>(flags + bit / 8, uint8_t(byte | (1u << (bit % 8))));
+    if (flags && bit >= 0 && bit / 8 < flagStride) {
+        uint8_t byte = 0;
+        if (mem::read(flags + bit / 8, byte)) mem::write<uint8_t>(flags + bit / 8, uint8_t(byte | (1u << (bit % 8))));
     }
     if (!h.logged) {
         h.logged = true;
@@ -101,37 +101,56 @@ void apply(Hidden& h) {
     }
 }
 
-void restore(const Hidden& h) {
-    uintptr_t shape = at(h.ref, shapeComponent, "AABBShapeComponent");
+void restore(const Hidden& h, uintptr_t shape) {
     uintptr_t flags = at(h.ref, flagComponent, "ActorDataFlagComponent");
     int bit = sigs::offset("flag.invisible");
+    int flagStride = sigs::offset("ActorDataFlagComponent");
     if (shape) mem::write(shape, h.shape);
-    if (flags && bit >= 0 && !h.hadFlag) {
-        uint8_t byte = mem::get<uint8_t>(flags + bit / 8);
-        mem::write<uint8_t>(flags + bit / 8, uint8_t(byte & ~(1u << (bit % 8))));
+    if (flags && bit >= 0 && bit / 8 < flagStride && !h.hadFlag) {
+        uint8_t byte = 0;
+        if (mem::read(flags + bit / 8, byte)) mem::write<uint8_t>(flags + bit / 8, uint8_t(byte & ~(1u << (bit % 8))));
     }
 }
 
 void playerTick(uintptr_t player) {
     Ref self = refOf(player);
     localRegistry = self.registry;
-    std::scoped_lock g(hiddenLock);
-    bool all = putBackAll.exchange(false);
-    if (hidden.empty()) return;
+    std::vector<Hidden> work;
+    bool all = false;
+    {
+        std::scoped_lock g(hiddenLock);
+        all = putBackAll.exchange(false);
+        if (hidden.empty()) return;
+        work.swap(hidden);
+    }
+    // all ECS/memory/log calls run outside hiddenLock so a fault never leaves the lock held
     ULONGLONG now = GetTickCount64();
-    std::erase_if(hidden, [&](Hidden& h) {
+    std::erase_if(work, [&](Hidden& h) {
         // another world's registry may already be freed, so nothing is written there
         if (!self.registry || h.ref.registry != self.registry) return true;
         // gone from the registry (or its id reused under a new version): the server removed it, nothing to undo
-        if (!at(h.ref, shapeComponent, "AABBShapeComponent")) return true;
+        uintptr_t shape = at(h.ref, shapeComponent, "AABBShapeComponent");
+        if (!shape) return true;
         if (all || now >= h.until) {
-            restore(h);
+            restore(h, shape);
             if (!all) logger::info("crystal optimizer: crystal {:x} still there after the wait, put back", h.ref.id);
             return true;
         }
-        apply(h);
+        apply(h, shape);
         return false;
     });
+    if (!work.empty() && !closing) {
+        std::scoped_lock g(hiddenLock);
+        for (auto& h : work) {
+            bool dup = false;
+            for (auto& cur : hidden)
+                if (cur.ref == h.ref) {
+                    dup = true;
+                    break;
+                }
+            if (!dup) hidden.push_back(h);
+        }
+    }
 }
 
 }
@@ -180,25 +199,38 @@ bool center(const Ref& e, float out[3]) {
     return std::isfinite(out[0]) && std::isfinite(out[1]) && std::isfinite(out[2]);
 }
 
-void hide(const Ref& e, int ms) {
+bool hide(const Ref& e, int ms) {
     uintptr_t local = localRegistry;
-    if (closing || !world::hooked() || !local || e.registry != local) return;
-    std::scoped_lock g(hiddenLock);
+    if (closing || !world::hooked() || !local || e.registry != local) return false;
+    if (sigs::offset("AABBShapeComponent") != int(Hidden{}.shape.size())) return false;
     ULONGLONG until = GetTickCount64() + ULONGLONG(ms);
-    for (auto& h : hidden)
-        if (h.ref == e) {
-            h.until = until;
-            return;
-        }
+    {
+        std::scoped_lock g(hiddenLock);
+        for (auto& h : hidden)
+            if (h.ref == e) {
+                h.until = until;
+                return false;
+            }
+    }
     uintptr_t shape = at(e, shapeComponent, "AABBShapeComponent");
-    if (!shape) return;
+    if (!shape) return false;
     Hidden h{e, until};
-    if (!mem::readBytes(shape, h.shape.data(), h.shape.size())) return;
+    if (!mem::readBytes(shape, h.shape.data(), h.shape.size())) return false;
     uintptr_t flags = at(e, flagComponent, "ActorDataFlagComponent");
     int bit = sigs::offset("flag.invisible");
-    h.hadFlag = flags && bit >= 0 && (mem::get<uint8_t>(flags + bit / 8) >> (bit % 8) & 1);
-    apply(h);
+    int flagStride = sigs::offset("ActorDataFlagComponent");
+    uint8_t byte = 0;
+    h.hadFlag = flags && bit >= 0 && bit / 8 < flagStride && mem::read(flags + bit / 8, byte) && ((byte >> (bit % 8)) & 1);
+    apply(h, shape);
+    std::scoped_lock g(hiddenLock);
+    if (closing) return false;
+    for (auto& cur : hidden)
+        if (cur.ref == e) {
+            cur.until = until;
+            return false;
+        }
     hidden.push_back(h);
+    return true;
 }
 
 void unhideAll() { putBackAll = true; }

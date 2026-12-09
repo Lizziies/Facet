@@ -6,15 +6,18 @@
 #include "ui/Hud.hpp"
 #include "ui/Ui.hpp"
 
-
 #include <array>
 #include <atomic>
+#include <cstddef>
+#include <mutex>
 #include <utility>
 
 namespace input {
 
+static std::mutex installLock;
+static bool installed = false;
 static HWND target = nullptr;
-static WNDPROC original = nullptr;
+static std::atomic<WNDPROC> original{nullptr};
 static std::array<std::atomic<bool>, 256> keys{};
 static std::atomic<int> openKey{VK_RSHIFT};
 static std::atomic<void (*)(int)> keyCallback{nullptr};
@@ -49,7 +52,10 @@ static int resolveVk(WPARAM wp, LPARAM lp) {
     int vk = int(wp);
     UINT scan = (lp >> 16) & 0xFF;
     bool extended = (lp >> 24) & 1;
-    if (vk == VK_SHIFT) return int(MapVirtualKeyW(scan, MAPVK_VSC_TO_VK_EX));
+    if (vk == VK_SHIFT) {
+        int ex = int(MapVirtualKeyW(scan, MAPVK_VSC_TO_VK_EX));
+        return ex ? ex : vk;
+    }
     if (vk == VK_CONTROL) return extended ? VK_RCONTROL : VK_LCONTROL;
     if (vk == VK_MENU) return extended ? VK_RMENU : VK_LMENU;
     return vk;
@@ -57,9 +63,11 @@ static int resolveVk(WPARAM wp, LPARAM lp) {
 
 static bool isMouse(UINT msg) { return (msg >= WM_MOUSEFIRST && msg <= WM_MOUSELAST) || msg == WM_INPUT || (msg >= 0x0240 && msg <= 0x0253); }
 static bool isKey(UINT msg) { return msg >= WM_KEYFIRST && msg <= WM_KEYLAST; }
+static bool isKeyTransition(UINT msg) { return msg == WM_KEYDOWN || msg == WM_KEYUP || msg == WM_SYSKEYDOWN || msg == WM_SYSKEYUP; }
 
 // key releases that belong to a press the game never saw are kept from it too
-static std::array<bool, 256> eaten{};
+static std::array<bool, 256> eatenByFacet{};
+static std::array<bool, 256> eatenByUi{};
 
 static void raw(LPARAM lp) {
     UINT size = 0;
@@ -67,6 +75,7 @@ static void raw(LPARAM lp) {
     if (!size || size > 1024) return;
     alignas(8) BYTE buf[1024];
     if (GetRawInputData(reinterpret_cast<HRAWINPUT>(lp), RID_INPUT, buf, &size, sizeof(RAWINPUTHEADER)) != size) return;
+    if (size < offsetof(RAWINPUT, data.mouse) + sizeof(RAWMOUSE)) return;
     auto* in = reinterpret_cast<RAWINPUT*>(buf);
     if (in->header.dwType != RIM_TYPEMOUSE) return;
     auto& m = in->data.mouse;
@@ -82,30 +91,40 @@ static void raw(LPARAM lp) {
 
 static bool process(HWND w, UINT msg, WPARAM wp, LPARAM lp, LRESULT& result) {
     if (client::unloading()) return false;
-    if (isKey(msg)) {
+    bool keepReleaseFromGame = false;
+    if (isKeyTransition(msg)) {
         bool isDown = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
         bool repeat = isDown && ((lp >> 30) & 1);
         int vk = resolveVk(wp, lp);
-        keys[vk & 0xFF] = isDown;
+        int idx = vk & 0xFF;
+        keys[idx] = isDown;
         if (vk != int(wp)) keys[wp & 0xFF] = isDown;
         // the keys themselves are read in poll(); here the game is only kept from seeing them
-        if (isDown && !repeat && (vk == openKey || keyCallback.load() || (vk == VK_ESCAPE && ui::menuOpen()))) {
-            eaten[vk & 0xFF] = true;
+        bool openActive = vk == openKey && (ui::menuOpen() ? !ui::typing() : gameMouse());
+        bool facetKey = openActive || keyCallback.load() != nullptr || (vk == VK_ESCAPE && ui::menuOpen());
+        if (isDown && ((!repeat && facetKey) || (repeat && eatenByFacet[idx]))) {
+            eatenByFacet[idx] = true;
             return true;
         }
-        if (!isDown && eaten[vk & 0xFF]) {
-            eaten[vk & 0xFF] = false;
+        if (!isDown && eatenByFacet[idx]) {
+            eatenByFacet[idx] = false;
             return true;
+        }
+        if (!isDown && eatenByUi[idx]) {
+            eatenByUi[idx] = false;
+            keepReleaseFromGame = true;
         }
     }
     if (msg == WM_INPUT && ui::capturing()) raw(lp);
     if (msg == WM_KILLFOCUS) {
         for (auto& k : keys) k = false;
-        eaten.fill(false);
+        eatenByFacet.fill(false);
+        eatenByUi.fill(false);
     }
     bool take = ui::wndProc(w, msg, wp, lp);
+    if (keepReleaseFromGame) return true;
     if (take && (isMouse(msg) || isKey(msg))) {
-        if (isKey(msg) && (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN)) eaten[resolveVk(wp, lp) & 0xFF] = true;
+        if (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN) eatenByUi[resolveVk(wp, lp) & 0xFF] = true;
         result = msg == WM_INPUT ? DefWindowProcW(w, msg, wp, lp) : 0;
         return true;
     }
@@ -114,26 +133,40 @@ static bool process(HWND w, UINT msg, WPARAM wp, LPARAM lp, LRESULT& result) {
 
 static LRESULT CALLBACK proc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
     hook::Active active;
-    if (client::unloading()) return CallWindowProcW(original, w, msg, wp, lp);
+    WNDPROC next = original.load(std::memory_order_acquire);
+    if (!next) return DefWindowProcW(w, msg, wp, lp);
+    if (client::unloading()) return CallWindowProcW(next, w, msg, wp, lp);
     if ((msg == WM_RBUTTONDOWN || msg == WM_RBUTTONDBLCLK) && holdingUse()) return 0;
     // mouse input only matters to Facet while the menu is open; otherwise the game gets it without a detour
-    if ((msg == WM_INPUT || (msg >= WM_MOUSEFIRST && msg <= WM_MOUSELAST)) && !ui::capturing()) return CallWindowProcW(original, w, msg, wp, lp);
+    if ((msg == WM_INPUT || (msg >= WM_MOUSEFIRST && msg <= WM_MOUSELAST)) && !ui::capturing()) return CallWindowProcW(next, w, msg, wp, lp);
     LRESULT result = 0;
     bool handled = false;
     guard::call("wndproc", [&] {
         Ours ours;
         handled = process(w, msg, wp, lp, result);
     });
-    return handled ? result : CallWindowProcW(original, w, msg, wp, lp);
+    return handled ? result : CallWindowProcW(next, w, msg, wp, lp);
 }
 
+static std::mutex clipLock;
 static RECT lastClip{};
 static bool haveClip = false;
 
 static BOOL WINAPI clipCursor(const RECT* r) {
     hook::Active active;
-    haveClip = r != nullptr;
-    if (r) lastClip = *r;
+    RECT copy{};
+    bool hasRect = false;
+    if (r) {
+        guard::call("clipCursor", [&] {
+            copy = *r;
+            hasRect = true;
+        });
+    }
+    {
+        std::scoped_lock g(clipLock);
+        haveClip = hasRect;
+        if (hasRect) lastClip = copy;
+    }
     return oClipCursor(ui::menuOpen() ? nullptr : r);
 }
 
@@ -148,7 +181,7 @@ static POINT unpack(uint64_t v) { return {LONG(int32_t(uint32_t(v))), LONG(int32
 
 static BOOL WINAPI setCursorPos(int x, int y) {
     hook::Active active;
-    if (!ui::menuOpen()) return oSetCursorPos(x, y);
+    if (!blocking()) return oSetCursorPos(x, y);
     if (isParked) parked = pack({x, y});
     return TRUE;
 }
@@ -175,22 +208,28 @@ static SHORT WINAPI getKeyState(int vk) {
 static UINT WINAPI getRawInputData(HRAWINPUT h, UINT cmd, LPVOID data, PUINT size, UINT header) {
     hook::Active active;
     UINT r = oGetRawInputData(h, cmd, data, size, header);
-    if (!data || r == UINT(-1) || cmd != RID_INPUT) return r;
-    auto* in = static_cast<RAWINPUT*>(data);
-    if (!blocking()) {
-        if (in->header.dwType == RIM_TYPEMOUSE && oursDepth == 0 && holdingUse()) in->data.mouse.usButtonFlags &= ~RI_MOUSE_RIGHT_BUTTON_DOWN;
-        return r;
-    }
-    if (in->header.dwType == RIM_TYPEMOUSE) {
-        in->data.mouse.lLastX = in->data.mouse.lLastY = 0;
-        in->data.mouse.usButtonFlags &= RI_MOUSE_LEFT_BUTTON_UP | RI_MOUSE_RIGHT_BUTTON_UP | RI_MOUSE_MIDDLE_BUTTON_UP |
-                                        RI_MOUSE_BUTTON_4_UP | RI_MOUSE_BUTTON_5_UP;
-        in->data.mouse.usButtonData = 0;
-    } else if (in->header.dwType == RIM_TYPEKEYBOARD) {
-        in->data.keyboard.VKey = 0xFF;
-        in->data.keyboard.MakeCode = 0;
-        in->data.keyboard.Flags |= RI_KEY_BREAK;
-    }
+    if (!data || r == UINT(-1) || r < sizeof(RAWINPUTHEADER) || cmd != RID_INPUT) return r;
+    bool block = blocking();
+    bool hold = !block && oursDepth == 0 && holdingUse();
+    if (!block && !hold) return r;
+    guard::call("rawInput", [&] {
+        auto* in = static_cast<RAWINPUT*>(data);
+        if (!block) {
+            if (in->header.dwType == RIM_TYPEMOUSE && r >= offsetof(RAWINPUT, data.mouse) + sizeof(RAWMOUSE))
+                in->data.mouse.usButtonFlags &= ~RI_MOUSE_RIGHT_BUTTON_DOWN;
+            return;
+        }
+        if (in->header.dwType == RIM_TYPEMOUSE && r >= offsetof(RAWINPUT, data.mouse) + sizeof(RAWMOUSE)) {
+            in->data.mouse.lLastX = in->data.mouse.lLastY = 0;
+            in->data.mouse.usButtonFlags &= RI_MOUSE_LEFT_BUTTON_UP | RI_MOUSE_RIGHT_BUTTON_UP | RI_MOUSE_MIDDLE_BUTTON_UP |
+                                            RI_MOUSE_BUTTON_4_UP | RI_MOUSE_BUTTON_5_UP;
+            in->data.mouse.usButtonData = 0;
+        } else if (in->header.dwType == RIM_TYPEKEYBOARD && r >= offsetof(RAWINPUT, data.keyboard) + sizeof(RAWKEYBOARD)) {
+            in->data.keyboard.VKey = 0xFF;
+            in->data.keyboard.MakeCode = 0;
+            in->data.keyboard.Flags |= RI_KEY_BREAK;
+        }
+    });
     return r;
 }
 
@@ -213,32 +252,61 @@ static BOOL WINAPI peekMessage(LPMSG m, HWND w, UINT lo, UINT hi, UINT remove) {
 }
 
 bool install(HWND window) {
+    std::scoped_lock g(installLock);
+    if (client::unloading() || installed || !window) return false;
     target = window;
-    original = reinterpret_cast<WNDPROC>(SetWindowLongPtrW(window, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(proc)));
-    if (!original) {
+    // pre-populate original before subclassing so a concurrent message on the window thread always sees a valid proc
+    auto current = reinterpret_cast<WNDPROC>(GetWindowLongPtrW(window, GWLP_WNDPROC));
+    original.store(current, std::memory_order_release);
+    auto prev = reinterpret_cast<WNDPROC>(SetWindowLongPtrW(window, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(proc)));
+    if (!prev) {
+        original.store(nullptr, std::memory_order_release);
+        target = nullptr;
         logger::error("window hook failed: {}", GetLastError());
         return false;
     }
-    hook::create("ClipCursor", hook::exported(L"user32.dll", "ClipCursor"), clipCursor, &oClipCursor);
-    hook::create("SetCursorPos", hook::exported(L"user32.dll", "SetCursorPos"), setCursorPos, &oSetCursorPos);
-    hook::create("GetCursorPos", hook::exported(L"user32.dll", "GetCursorPos"), getCursorPos, &oGetCursorPos);
-    hook::create("GetAsyncKeyState", hook::exported(L"user32.dll", "GetAsyncKeyState"), getAsyncKeyState, &oGetAsyncKeyState);
-    hook::create("GetKeyState", hook::exported(L"user32.dll", "GetKeyState"), getKeyState, &oGetKeyState);
-    hook::create("GetRawInputData", hook::exported(L"user32.dll", "GetRawInputData"), getRawInputData, &oGetRawInputData);
+    original.store(prev, std::memory_order_release);
+    hook::install("ClipCursor", hook::exported(L"user32.dll", "ClipCursor"), clipCursor, &oClipCursor);
+    hook::install("SetCursorPos", hook::exported(L"user32.dll", "SetCursorPos"), setCursorPos, &oSetCursorPos);
+    hook::install("GetCursorPos", hook::exported(L"user32.dll", "GetCursorPos"), getCursorPos, &oGetCursorPos);
+    hook::install("GetAsyncKeyState", hook::exported(L"user32.dll", "GetAsyncKeyState"), getAsyncKeyState, &oGetAsyncKeyState);
+    hook::install("GetKeyState", hook::exported(L"user32.dll", "GetKeyState"), getKeyState, &oGetKeyState);
+    hook::install("GetRawInputData", hook::exported(L"user32.dll", "GetRawInputData"), getRawInputData, &oGetRawInputData);
     // GetMessageW stays alone: a game thread waits inside it and would return into the unloaded dll after Ctrl+End
-    hook::create("PeekMessageW", hook::exported(L"user32.dll", "PeekMessageW"), peekMessage, &oPeekMessage);
-    hook::enableAll();
+    hook::install("PeekMessageW", hook::exported(L"user32.dll", "PeekMessageW"), peekMessage, &oPeekMessage);
+    installed = true;
     return true;
 }
 
 bool uninstall() {
-    if (!target || !original || !IsWindow(target)) return true;
-    if (reinterpret_cast<WNDPROC>(GetWindowLongPtrW(target, GWLP_WNDPROC)) != proc) {
-        // someone subclassed the window after us; taking ours out would cut them off too
-        return false;
+    HWND w = nullptr;
+    WNDPROC orig = nullptr;
+    {
+        std::scoped_lock g(installLock);
+        if (!installed) return true;
+        w = target;
+        orig = original.load(std::memory_order_acquire);
+        if (!w || !orig || !IsWindow(w)) {
+            installed = false;
+            return true;
+        }
+        if (reinterpret_cast<WNDPROC>(GetWindowLongPtrW(w, GWLP_WNDPROC)) != proc) {
+            // someone subclassed the window after us; taking ours out would cut them off too
+            return false;
+        }
+        SetWindowLongPtrW(w, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(orig));
+        installed = false;
     }
-    SetWindowLongPtrW(target, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(original));
-    if (oClipCursor && haveClip) oClipCursor(&lastClip);
+    RECT clip{};
+    bool restoreClip = false;
+    {
+        std::scoped_lock g(clipLock);
+        if (haveClip && lastClip.right > lastClip.left && lastClip.bottom > lastClip.top) {
+            clip = lastClip;
+            restoreClip = true;
+        }
+    }
+    if (oClipCursor && restoreClip) oClipCursor(&clip);
     return true;
 }
 
@@ -250,6 +318,20 @@ void freeCursor() {
     bool got = oGetCursorPos(&p) != FALSE;
     parked = pack(p);
     isParked = got;
+    {
+        std::scoped_lock g(clipLock);
+        if (!haveClip) {
+            RECT cur{};
+            if (GetClipCursor(&cur) && cur.right > cur.left && cur.bottom > cur.top) {
+                int vw = GetSystemMetrics(SM_CXVIRTUALSCREEN);
+                int vh = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+                if (cur.right - cur.left < vw || cur.bottom - cur.top < vh) {
+                    lastClip = cur;
+                    haveClip = true;
+                }
+            }
+        }
+    }
     oClipCursor(nullptr);
 }
 
@@ -259,7 +341,16 @@ void returnCursor() {
         POINT p = unpack(parked);
         oSetCursorPos(p.x, p.y);
     }
-    if (haveClip) oClipCursor(&lastClip);
+    RECT clip{};
+    bool restoreClip = false;
+    {
+        std::scoped_lock g(clipLock);
+        if (haveClip && lastClip.right > lastClip.left && lastClip.bottom > lastClip.top) {
+            clip = lastClip;
+            restoreClip = true;
+        }
+    }
+    if (restoreClip) oClipCursor(&clip);
 }
 
 // In game the cursor is hidden and the camera follows the mouse. On the pause screen, in chat, the inventory or
@@ -313,23 +404,32 @@ bool gameScreen() {
 
 void poll() {
     static std::array<bool, 256> was{};
+    static bool wasCapturing = false;
     if (!gameInFront()) {
         inGame = false;
         was.fill(false);
+        wasCapturing = false;
         return;
     }
     inGame = gameHasMouse();
     if (inGame || ui::menuOpen()) mouseSeenAt = GetTickCount64();
     Ours ours;
     std::array<bool, 256> now{};
+    auto cb = keyCallback.load();
     // each key is a call into the kernel; only the key picker needs all of them
-    if (keyCallback.load()) {
+    if (cb) {
         for (int vk = 0x08; vk < 0xFF; vk++) now[vk] = (GetAsyncKeyState(vk) & 0x8000) != 0;
+        if (!wasCapturing) {
+            wasCapturing = true;
+            was = now;
+            return;
+        }
     } else {
+        wasCapturing = false;
         for (int vk : {int(openKey), VK_ESCAPE, VK_END, VK_LCONTROL, VK_RCONTROL}) now[vk & 0xFF] = (GetAsyncKeyState(vk) & 0x8000) != 0;
     }
     auto pressed = [&](int vk) { return now[vk & 0xFF] && !was[vk & 0xFF]; };
-    if (auto cb = keyCallback.load()) {
+    if (cb) {
         for (int vk = 0x08; vk < 0xFF; vk++) {
             // generic modifier codes come along with their left/right ones, which are the useful ones
             if (vk == VK_SHIFT || vk == VK_CONTROL || vk == VK_MENU || !pressed(vk)) continue;
@@ -337,9 +437,11 @@ void poll() {
             break;
         }
     } else if (pressed(openKey)) {
-        if (ui::menuOpen()) ui::toggleMenu(false);
-        else if (gameHasMouse()) ui::toggleMenu(true);
-        else {
+        if (ui::menuOpen()) {
+            if (!ui::typing()) ui::toggleMenu(false);
+        } else if (gameHasMouse()) {
+            ui::toggleMenu(true);
+        } else {
             static bool told = false;
             if (!std::exchange(told, true)) logger::info("menu key ignored while the game shows its cursor");
         }
@@ -353,8 +455,28 @@ void poll() {
     was = now;
 }
 
+static bool disallowedMenuKey(int vk) {
+    if (vk < 0x08 || vk >= 0xFF) return true;
+    switch (vk) {
+    case VK_END:
+    case VK_ESCAPE:
+    case VK_RETURN:
+    case VK_BACK:
+    case VK_TAB:
+    case VK_F3:
+    case VK_LWIN:
+    case VK_RWIN:
+    case VK_LCONTROL:
+    case VK_RCONTROL:
+    case 'L':
+    case 'C':
+    case 'F': return true;
+    default: return false;
+    }
+}
+
 int menuKey() { return openKey; }
-void setMenuKey(int vk) { openKey = vk >= 0x08 && vk < 0xFF ? vk : VK_RSHIFT; }
+void setMenuKey(int vk) { openKey = disallowedMenuKey(vk) ? VK_RSHIFT : vk; }
 void captureKey(void (*done)(int)) { keyCallback = done; }
 bool capturingKey() { return keyCallback.load() != nullptr; }
 

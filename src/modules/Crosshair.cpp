@@ -6,6 +6,7 @@
 #include "game/Gui.hpp"
 #include "game/Memory.hpp"
 #include "game/World.hpp"
+#include "hook/Dx.hpp"
 #include "hook/Hook.hpp"
 #include "hook/Input.hpp"
 #include "sig/Sigs.hpp"
@@ -82,9 +83,12 @@ void render(void* self, void* ctx, void* client, void* control, int pass, void* 
         guard::call("crosshair", [&] { x->seen({}); });
         return;
     }
-    replacing = uintptr_t(ctx);
+    struct Scope {
+        uintptr_t prev;
+        explicit Scope(uintptr_t next) : prev(replacing) { replacing = next; }
+        ~Scope() { replacing = prev; }
+    } scope{uintptr_t(ctx)};
     originalRender(self, ctx, client, control, pass, clip);
-    replacing = 0;
 }
 
 void draw(void* self, void* screen, void* texture, const Rect* rect, void* material) {
@@ -114,26 +118,74 @@ void install() {
     if (renderHooked) logger::info("crosshair hook installed");
 }
 
-// Inverts what lies under the crosshair like the game's own: src * (1 - dst) + dst * (1 - src). The context keeps
-// its own reference while the state is bound, and the reset callback after the shape binds ImGui's state again.
+// Cached per-device GPU resources (blend state for invert mode + active PNG crosshair texture), released on device reset/unload.
+ID3D11Device* gpuDevice = nullptr;
+ID3D11BlendState* invertState = nullptr;
+ID3D11ShaderResourceView* picSrv = nullptr;
+const img::Image* picSrvSource = nullptr;
+
+void releaseGpu() {
+    if (invertState) invertState->Release();
+    if (picSrv) picSrv->Release();
+    invertState = nullptr;
+    picSrv = nullptr;
+    picSrvSource = nullptr;
+    gpuDevice = nullptr;
+}
+
+void ensureGpuDevice(ID3D11Device* dev) {
+    if (dev != gpuDevice) {
+        releaseGpu();
+        gpuDevice = dev;
+    }
+}
+
+ImTextureID pictureTexture(const img::Image* pic) {
+    if (!pic || pic->width <= 0 || pic->height <= 0 || pic->rgba.size() < size_t(pic->width) * size_t(pic->height) * 4) return 0;
+    ID3D11Device* dev = ui::device();
+    if (!dev) return 0;
+    ensureGpuDevice(dev);
+    if (picSrv && picSrvSource == pic) return ImTextureID(reinterpret_cast<uintptr_t>(picSrv));
+    if (picSrv) {
+        picSrv->Release();
+        picSrv = nullptr;
+    }
+    picSrvSource = pic;
+    D3D11_TEXTURE2D_DESC d{};
+    d.Width = UINT(pic->width), d.Height = UINT(pic->height), d.MipLevels = 1, d.ArraySize = 1;
+    d.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    d.SampleDesc.Count = 1;
+    d.Usage = D3D11_USAGE_IMMUTABLE;
+    d.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+    D3D11_SUBRESOURCE_DATA init{pic->rgba.data(), UINT(pic->width) * 4, 0};
+    ID3D11Texture2D* tex = nullptr;
+    if (FAILED(dev->CreateTexture2D(&d, &init, &tex))) return 0;
+    dev->CreateShaderResourceView(tex, nullptr, &picSrv);
+    tex->Release();
+    return ImTextureID(reinterpret_cast<uintptr_t>(picSrv));
+}
+
+// Inverts what lies under the crosshair like the game's own: src * (1 - dst) + dst * (1 - src). Cached once per
+// D3D11 device so invert mode never creates/destroys a blend state on every frame.
 void invertOn(const ImDrawList*, const ImDrawCmd*) {
     auto* rs = static_cast<ImGui_ImplDX11_RenderState*>(ImGui::GetPlatformIO().Renderer_RenderState);
-    if (!rs) return;
-    D3D11_BLEND_DESC desc{};
-    auto& rt = desc.RenderTarget[0];
-    rt.BlendEnable = TRUE;
-    rt.SrcBlend = D3D11_BLEND_INV_DEST_COLOR;
-    rt.DestBlend = D3D11_BLEND_INV_SRC_COLOR;
-    rt.BlendOp = D3D11_BLEND_OP_ADD;
-    rt.SrcBlendAlpha = D3D11_BLEND_ZERO;
-    rt.DestBlendAlpha = D3D11_BLEND_ONE;
-    rt.BlendOpAlpha = D3D11_BLEND_OP_ADD;
-    rt.RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
-    ID3D11BlendState* state = nullptr;
-    if (FAILED(rs->Device->CreateBlendState(&desc, &state))) return;
+    if (!rs || !rs->Device || !rs->DeviceContext) return;
+    ensureGpuDevice(rs->Device);
+    if (!invertState) {
+        D3D11_BLEND_DESC desc{};
+        auto& rt = desc.RenderTarget[0];
+        rt.BlendEnable = TRUE;
+        rt.SrcBlend = D3D11_BLEND_INV_DEST_COLOR;
+        rt.DestBlend = D3D11_BLEND_INV_SRC_COLOR;
+        rt.BlendOp = D3D11_BLEND_OP_ADD;
+        rt.SrcBlendAlpha = D3D11_BLEND_ZERO;
+        rt.DestBlendAlpha = D3D11_BLEND_ONE;
+        rt.BlendOpAlpha = D3D11_BLEND_OP_ADD;
+        rt.RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
+        if (FAILED(rs->Device->CreateBlendState(&desc, &invertState))) return;
+    }
     const float factor[4]{};
-    rs->DeviceContext->OMSetBlendState(state, factor, 0xFFFFFFFF);
-    state->Release();
+    rs->DeviceContext->OMSetBlendState(invertState, factor, 0xFFFFFFFF);
 }
 
 ImVec4 rgbOf(unsigned rgb) {
@@ -340,7 +392,7 @@ void drawGrid(const Pen& pen, const Style& st, const Frame& f, bool exact) {
     float half = cs * float(cells) * 0.5f, edge = f.outline ? std::max(1.f, std::round(float(st.outlineWidth) * f.k)) : 0.f;
     ImVec2 origin{f.centre.x - half, f.centre.y - half};
     if (exact) origin = {std::floor(origin.x), std::floor(origin.y)};
-    ImU32 black = theme::rgba(0x000000, f.alpha * 0.9f);
+    ImU32 black = f.black ? f.black : theme::rgba(0x000000, f.alpha * 0.9f);
     pixels(pen, origin, cs, cells, cells, edge, f.dark, [&](int x, int y) { return uint32_t(st.grid[size_t(y * cells + x)] - '0'); },
            [&](uint32_t v) { return v == 2 ? f.second : v == 3 ? black : f.color; });
 }
@@ -350,8 +402,21 @@ void drawPicture(const Pen& pen, const Style& st, const Frame& f, const img::Ima
     float px = st.imageScale * f.k * (1.f + f.spread * 0.05f);
     if (exact && px >= 1.f) px = std::round(px);
     float edge = f.outline ? std::max(1.f, std::round(float(st.outlineWidth) * f.k)) : 0.f;
-    ImVec2 origin{f.centre.x - float(pic->width) * px * 0.5f, f.centre.y - float(pic->height) * px * 0.5f};
+    float w = float(pic->width) * px, h = float(pic->height) * px;
+    ImVec2 origin{f.centre.x - w * 0.5f, f.centre.y - h * 0.5f};
     if (exact) origin = {std::floor(origin.x), std::floor(origin.y)};
+    if (edge <= 0.f) {
+        if (ImTextureID tex = pictureTexture(pic)) {
+            if (!st.tint && pen.sin == 0.f && pen.cos == 1.f) {
+                theme::pixelImage(pen.d, tex, origin, {origin.x + w, origin.y + h}, f.alpha);
+                return;
+            }
+            ImU32 col = st.tint ? f.color : theme::rgba(0xFFFFFF, f.alpha * ImGui::GetStyle().Alpha);
+            pen.d->AddImageQuad(tex, pen.at(origin), pen.at({origin.x + w, origin.y}), pen.at({origin.x + w, origin.y + h}),
+                                pen.at({origin.x, origin.y + h}), {0.f, 0.f}, {1.f, 0.f}, {1.f, 1.f}, {0.f, 1.f}, col);
+            return;
+        }
+    }
     ImVec4 tint = st.tint ? ImGui::ColorConvertU32ToFloat4(f.color) : ImVec4(1.f, 1.f, 1.f, f.alpha * ImGui::GetStyle().Alpha);
     pixels(pen, origin, px, pic->width, pic->height, edge, f.dark, [&](int x, int y) { return texel(*pic, x, y); },
            [&](uint32_t c) {
@@ -399,15 +464,20 @@ void crispShape(ImDrawList* d, const Style& st, const Frame& f, const img::Image
         break;
     }
     default: {
+        bool hasDot = st.shape == Crosshair::CrossDot || (st.centerDot && !dotless(st.shape));
+        bool skipCenterForInvert = st.invert && gap == 0.f && hasDot && dot > t;
+        bool skipDotForInvert = st.invert && gap == 0.f && hasDot && dot <= t;
         Boxes boxes;
         boxes.add(x - gap - len, y, x - gap, y + t);
         boxes.add(x + t + gap, y, x + t + gap + len, y + t);
         boxes.add(x, y + t + gap, x + t, y + t + gap + len);
         if (st.shape != Crosshair::Tee) boxes.add(x, y - gap - len, x + t, y - gap);
-        if (gap == 0.f) boxes.add(x, y, x + t, y + t);
+        if (gap == 0.f && !skipCenterForInvert) boxes.add(x, y, x + t, y + t);
         if (e > 0.f) fill(d, boxes.grown(e), boxes, f.dark);
         fill(d, boxes, {}, f.color);
-        if (st.shape == Crosshair::CrossDot) disc(d, mid, dot, gap > 0.f ? e : 0.f, f.color, f.dark);
+        if (st.shape == Crosshair::CrossDot && !skipDotForInvert) disc(d, mid, dot, gap > 0.f ? e : 0.f, f.color, f.dark);
+        if (st.centerDot && !dotless(st.shape) && !skipDotForInvert) disc(d, mid, dot, gap > 0.f ? e : 0.f, f.color, f.dark);
+        return;
     }
     }
     if (st.centerDot && !dotless(st.shape)) disc(d, mid, dot, e, f.color, f.dark);
@@ -576,7 +646,8 @@ std::string exportCode(const std::string& grid) {
 bool importCode(std::string_view code, std::string& grid) {
     while (!code.empty() && std::isspace(static_cast<unsigned char>(code.back()))) code.remove_suffix(1);
     while (!code.empty() && std::isspace(static_cast<unsigned char>(code.front()))) code.remove_prefix(1);
-    if (!code.starts_with(codePrefix) || code.size() > codePrefix.size() + size_t(cells * cells)) return false;
+    if (!code.starts_with(codePrefix) || code.size() <= codePrefix.size() || code.size() > codePrefix.size() + size_t(cells * cells))
+        return false;
     std::string g;
     for (char c : code.substr(codePrefix.size())) {
         int v = c >= '0' && c <= '9' ? c - '0' : c >= 'A' && c <= 'F' ? c - 'A' + 10 : c >= 'a' && c <= 'f' ? c - 'a' + 10 : -1;
@@ -676,6 +747,7 @@ Crosshair::Crosshair()
     style_.imageScale = real("imageScale", d.imageScale, 0.25f, 6.f);
     style_.tint = flag("tint", d.tint);
     world::onTick([this](uintptr_t player) { tick(player); });
+    dx::onDeviceLost(releaseGpu);
     install();
     owner = this;
 }
@@ -684,6 +756,15 @@ Crosshair::~Crosshair() { owner = nullptr; }
 
 bool Crosshair::available() const { return renderHooked; }
 
+bool Crosshair::draws() const { return fresh_.load(std::memory_order_relaxed) || misses_ <= 2; }
+
+void Crosshair::onDisable() {
+    fresh_.store(false, std::memory_order_relaxed);
+    entity_.store(false, std::memory_order_relaxed);
+    misses_ = 3;
+    target_ = 0.f;
+}
+
 void Crosshair::seen(ImVec2 centre) {
     x_ = centre.x;
     y_ = centre.y;
@@ -691,7 +772,7 @@ void Crosshair::seen(ImVec2 centre) {
 }
 
 void Crosshair::tick(uintptr_t player) {
-    if (!enabled()) return;
+    if (!enabled() || !style_.target) return;
     bool entity = world::hitType(player) == 1;
     if (entity && !loggedTarget_) {
         logger::info("crosshair: first entity under the crosshair");
@@ -787,6 +868,7 @@ Crosshair::Frame Crosshair::frame(ImVec2 centre, float k, float target) const {
     f.color = shade(base, f.alpha);
     f.second = theme::rgba(palette[st.second].rgb, f.alpha);
     f.dark = theme::rgba(palette[st.outlineColor].rgb, f.alpha * 0.9f);
+    f.black = theme::rgba(0x000000, f.alpha * 0.9f);
     f.outline = st.outline;
     return f;
 }
@@ -809,14 +891,14 @@ void Crosshair::paint(ImDrawList* d, const Frame& f) {
         int grey = int((1.f - f.aim) * f.alpha * ImGui::GetStyle().Alpha * 255.f + 0.5f);
         Frame flat = f;
         flat.outline = false;
-        flat.color = flat.second = IM_COL32(grey, grey, grey, 255);
+        flat.color = flat.second = flat.black = IM_COL32(grey, grey, grey, 255);
         d->AddCallback(invertOn, nullptr);
         drawShape(d, style_, flat, pic);
         d->AddCallback(reset, nullptr);
     }
     if (f.aim > 0.f) {
         Frame hit = f;
-        hit.color = hit.second = theme::rgba(palette[style_.targetColor].rgb, f.alpha * f.aim);
+        hit.color = hit.second = hit.black = theme::rgba(palette[style_.targetColor].rgb, f.alpha * f.aim);
         hit.dark = theme::rgba(palette[style_.outlineColor].rgb, f.alpha * 0.9f * f.aim);
         drawShape(d, style_, hit, pic);
     }
@@ -1097,8 +1179,12 @@ void Crosshair::saveGrid() {
         if (!std::filesystem::exists(folder() / next, ec)) name = next;
     }
     std::string png = img::encodePng(img);
+    if (name.empty() || png.empty()) {
+        status_ = i18n::tr("Could not save the crosshair.");
+        return;
+    }
     std::ofstream out(folder() / name, std::ios::binary);
-    if (name.empty() || png.empty() || !out.write(png.data(), std::streamsize(png.size()))) {
+    if (!out.write(png.data(), std::streamsize(png.size()))) {
         status_ = i18n::tr("Could not save the crosshair.");
         return;
     }

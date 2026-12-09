@@ -1,7 +1,9 @@
 #include "Scanner.hpp"
+#include "game/Memory.hpp"
 
 #include <windows.h>
 
+#include <algorithm>
 #include <cctype>
 #include <cstring>
 
@@ -39,12 +41,29 @@ std::optional<Pattern> parse(const std::string& text) {
 
 std::vector<Region> codeRegions(uintptr_t base) {
     std::vector<Region> out;
-    auto* dos = reinterpret_cast<IMAGE_DOS_HEADER*>(base);
-    auto* nt = reinterpret_cast<IMAGE_NT_HEADERS*>(base + dos->e_lfanew);
-    auto* sec = IMAGE_FIRST_SECTION(nt);
-    for (WORD i = 0; i < nt->FileHeader.NumberOfSections; i++, sec++) {
-        if (sec->Characteristics & IMAGE_SCN_MEM_EXECUTE)
-            out.push_back({base + sec->VirtualAddress, sec->Misc.VirtualSize});
+    if (!base) return out;
+    IMAGE_DOS_HEADER dos{};
+    if (!mem::read(base, dos) || dos.e_magic != IMAGE_DOS_SIGNATURE || dos.e_lfanew <= 0 || dos.e_lfanew >= 0x10000) return out;
+    IMAGE_NT_HEADERS nt{};
+    if (!mem::read(base + uintptr_t(dos.e_lfanew), nt) || nt.Signature != IMAGE_NT_SIGNATURE) return out;
+    uintptr_t imageEnd = base + nt.OptionalHeader.SizeOfImage;
+    auto* ntPtr = reinterpret_cast<IMAGE_NT_HEADERS*>(base + uintptr_t(dos.e_lfanew));
+    auto* sec = IMAGE_FIRST_SECTION(ntPtr);
+    for (WORD i = 0; i < nt.FileHeader.NumberOfSections; i++, sec++) {
+        if (!(sec->Characteristics & IMAGE_SCN_MEM_EXECUTE)) continue;
+        uintptr_t start = base + sec->VirtualAddress;
+        size_t size = sec->Misc.VirtualSize ? size_t(sec->Misc.VirtualSize) : size_t(sec->SizeOfRawData);
+        if (start >= imageEnd || size == 0) continue;
+        uintptr_t end = std::min(imageEnd, start + size);
+        for (uintptr_t cur = start; cur < end;) {
+            MEMORY_BASIC_INFORMATION mbi{};
+            if (!VirtualQuery(reinterpret_cast<void*>(cur), &mbi, sizeof(mbi)) || mbi.RegionSize == 0) break;
+            uintptr_t segEnd = std::min(end, reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize);
+            if (segEnd <= cur) break;
+            if (mbi.State == MEM_COMMIT && !(mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)))
+                out.push_back({cur, size_t(segEnd - cur)});
+            cur = segEnd;
+        }
     }
     return out;
 }
@@ -52,8 +71,10 @@ std::vector<Region> codeRegions(uintptr_t base) {
 std::vector<uintptr_t> find(const Pattern& p, const std::vector<Region>& regions, size_t limit) {
     std::vector<uintptr_t> hits;
     size_t n = p.bytes.size();
+    if (n == 0 || limit == 0) return hits;
     // a pattern may start with wildcards, for a prologue another client could have hooked already
     size_t lead = firstKnown(p);
+    if (lead >= n) return hits;
     uint8_t first = p.bytes[lead];
 
     for (auto& r : regions) {
@@ -84,7 +105,7 @@ std::vector<uintptr_t> find(const Pattern& p, const std::vector<Region>& regions
 
 uintptr_t resolveRip(uintptr_t at, int offset, int length) {
     int32_t rel = 0;
-    std::memcpy(&rel, reinterpret_cast<void*>(at + offset), sizeof(rel));
+    if (!mem::read(at + offset, rel)) return 0;
     return at + length + rel;
 }
 

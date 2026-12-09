@@ -24,7 +24,7 @@ bool isCrystal(const Ref& e);
 bool center(const Ref& e, float out[3]);
 // end crystals the player struck that the game still holds: they are moved out of sight and reach on this
 // client only until the server removes them, or put back when it doesn't; game thread only (attack listeners)
-void hide(const Ref& e, int ms);
+bool hide(const Ref& e, int ms);
 // any thread: the crystals are put back in the next player tick
 void unhideAll();
 int hiddenCount();

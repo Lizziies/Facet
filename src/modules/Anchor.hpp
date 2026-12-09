@@ -12,7 +12,7 @@ class AnchorCharge : public Module {
 public:
     AnchorCharge();
     bool available() const override;
-    bool draws() const override { return true; }
+    bool draws() const override;
     void onFrame(ImDrawList* draw) override;
     void drawSettings() override;
     void onDisable() override;

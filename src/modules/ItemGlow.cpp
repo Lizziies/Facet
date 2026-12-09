@@ -87,11 +87,17 @@ bool looksLikeId(const std::string& s) {
     return std::all_of(s.begin(), s.end(), [](char c) { return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == ':' || c == '.'; });
 }
 
+int offItemName = -1;
+int offStack = -1;
+int offStackItem = -1;
+int offControlPos = -1;
+int offControlSize = -1;
+
 // The item's full name sits in a HashedString at Item+0x120 (hash, then the string at +0x128); the game compares
 // it there when it checks a slot. If an update moves it, the first identifier-shaped string in the item is used.
 int classify(uintptr_t item) {
     std::string s;
-    int at = sigs::offset("item.name");
+    int at = offItemName;
     if (at >= 0 && readString(item + at, s) && s.find(':') != std::string::npos && looksLikeId(s)) return kindOfName(s);
     for (int o = 0; o < 0x400; o += 8)
         if (readString(item + o, s) && s.starts_with("minecraft:") && looksLikeId(s)) return kindOfName(s);
@@ -100,14 +106,20 @@ int classify(uintptr_t item) {
 
 int kindOf(uintptr_t item) {
     uint64_t tag[2]{};
-    int name = sigs::offset("item.name");
+    int name = offItemName;
     if (!mem::read(item, tag[0]) || (name >= 8 && !mem::read(item + name - 8, tag[1]))) return -1;
-    std::scoped_lock g(cacheLock);
-    auto it = kindCache.find(item);
-    if (it != kindCache.end() && it->second.tag[0] == tag[0] && it->second.tag[1] == tag[1]) return it->second.kind;
+    {
+        std::scoped_lock g(cacheLock);
+        auto it = kindCache.find(item);
+        if (it != kindCache.end() && it->second.tag[0] == tag[0] && it->second.tag[1] == tag[1]) return it->second.kind;
+    }
+    // classify() reads game memory, so it must run outside cacheLock
     int k = classify(item);
-    if (kindCache.size() > 4096) kindCache.clear();
-    kindCache[item] = {{tag[0], tag[1]}, k};
+    {
+        std::scoped_lock g(cacheLock);
+        if (kindCache.size() > 4096) kindCache.clear();
+        kindCache[item] = {{tag[0], tag[1]}, k};
+    }
     return k;
 }
 
@@ -131,18 +143,15 @@ void noteTotem(const slots::Seen& seen) {
 void collect(uintptr_t self, uintptr_t ctx, uintptr_t control) {
     ItemGlow* glow = owner.load();
     // the icons for the menu preview are taken even with the module off
-    if (!glow) return;
-    int stack = sigs::offset("itemRenderer.stack"), itemAt = sigs::offset("stack.item");
-    int pos = sigs::offset("control.pos"), size = sigs::offset("control.size");
-    if (stack < 0 || itemAt < 0 || pos < 0 || size < 0) return;
-    uintptr_t item = mem::pointer(mem::pointer(self + stack + itemAt));
+    if (!glow || offStack < 0 || offStackItem < 0 || offControlPos < 0 || offControlSize < 0) return;
+    uintptr_t item = mem::pointer(mem::pointer(self + offStack + offStackItem));
     if (!item) return;
     int kind = kindOf(item);
     if (kind < 0) return;
     float s = gui::scale(ctx);
     if (s <= 0.f) return;
-    float x = mem::get<float>(control + pos), y = mem::get<float>(control + pos + 4);
-    float w = mem::get<float>(control + size), h = mem::get<float>(control + size + 4);
+    float x = mem::get<float>(control + offControlPos), y = mem::get<float>(control + offControlPos + 4);
+    float w = mem::get<float>(control + offControlSize), h = mem::get<float>(control + offControlSize + 4);
     if (!(w > 0.f && h > 0.f && w < 200.f && h < 200.f)) return;
     icons::seen(kind, x * s, y * s, w * s, h * s);
     lastScale = s;
@@ -188,6 +197,11 @@ ItemGlow::ItemGlow()
     sparkle_ = config::read(s, "sparkle", false);
     icons::Kind list[KindCount];
     for (int k = 0; k < KindCount; k++) list[k] = {kinds[k].key, kinds[k].vanilla};
+    offItemName = sigs::offset("item.name");
+    offStack = sigs::offset("itemRenderer.stack");
+    offStackItem = sigs::offset("stack.item");
+    offControlPos = sigs::offset("control.pos");
+    offControlSize = sigs::offset("control.size");
     icons::install(list, KindCount);
     install();
     owner = this;
@@ -197,11 +211,24 @@ ItemGlow::~ItemGlow() { owner = nullptr; }
 
 bool ItemGlow::available() const { return hooked; }
 
+bool ItemGlow::draws() const { return hasSlots_.load(std::memory_order_relaxed); }
+
+void ItemGlow::onDisable() {
+    std::scoped_lock g(lock_);
+    pending_.clear();
+    shown_.clear();
+    emptyFrames_ = 0;
+    hasSlots_.store(false, std::memory_order_relaxed);
+}
+
 void ItemGlow::add(const Slot& s) {
     std::scoped_lock g(lock_);
     for (auto& p : pending_)
         if (std::fabs(p.x - s.x) < 0.5f && std::fabs(p.y - s.y) < 0.5f) return;
-    if (pending_.size() < 256) pending_.push_back(s);
+    if (pending_.size() < 256) {
+        pending_.push_back(s);
+        hasSlots_.store(true, std::memory_order_relaxed);
+    }
 }
 
 void ItemGlow::save() {
@@ -223,6 +250,7 @@ void ItemGlow::onFrame(ImDrawList* draw) {
             pending_.clear();
             emptyFrames_ = 0;
         }
+        hasSlots_.store(!shown_.empty() || !pending_.empty(), std::memory_order_relaxed);
     }
     if (shown_.empty()) return;
     float t = float(GetTickCount64() % 100000) / 1000.f;

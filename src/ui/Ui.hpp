@@ -19,6 +19,8 @@ bool drewLastFrame();
 bool menuOpen();
 // the menu takes mouse and keyboard; false again the moment it starts closing
 bool capturing();
+// true while an ImGui text input field is focused
+bool typing();
 void toggleMenu(bool open);
 
 // window thread: messages are queued and handed to ImGui on the render thread
@@ -26,6 +28,9 @@ bool wndProc(HWND window, UINT msg, WPARAM wp, LPARAM lp);
 void mouseButton(int button, bool down);
 void mouseWheel(float notches);
 
+// vertices of the last overlay frame, for tools/bench
+int lastVertices();
 float scale();
+ID3D11Device* device();
 
 }

@@ -1,4 +1,5 @@
 #include <windows.h>
+#include "FacetVersion.h"
 
 1 RCDATA "../loader/fonts/InstrumentSerif-Italic.ttf"
 2 RCDATA "../loader/fonts/BricolageGrotesque-Regular.ttf"
@@ -17,9 +18,9 @@ BEGIN
         BLOCK "040904B0"
         BEGIN
             VALUE "FileDescription", "Facet"
-            VALUE "FileVersion", FACET_VERSION
+            VALUE "FileVersion", FACET_VERSION_STR
             VALUE "ProductName", "Facet"
-            VALUE "ProductVersion", FACET_VERSION
+            VALUE "ProductVersion", FACET_VERSION_STR
             VALUE "OriginalFilename", "Facet.dll"
         END
     END

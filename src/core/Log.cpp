@@ -29,6 +29,10 @@ void write(std::string_view level, std::string_view msg) {
     thread_local bool writing = false;
     if (writing) return;
     writing = true;
+    struct Reset {
+        bool& f;
+        ~Reset() { f = false; }
+    } reset{writing};
     auto now = std::chrono::floor<std::chrono::milliseconds>(std::chrono::system_clock::now());
     auto line = std::format("[{:%H:%M:%S}] [{}] {}\n", now, level, msg);
     {
@@ -39,7 +43,6 @@ void write(std::string_view level, std::string_view msg) {
         }
     }
     OutputDebugStringA(line.c_str());
-    writing = false;
 }
 
 std::string narrow(std::wstring_view w) {

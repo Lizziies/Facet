@@ -19,25 +19,38 @@ inline std::atomic<uint32_t> frameStamp{1};
 
 inline void nextFrame() { frameStamp.fetch_add(1, std::memory_order_relaxed); }
 
+inline bool readable(uintptr_t address, size_t size) {
+    return size > 0 && address >= 0x10000 && address < 0x7FFFFFFF0000 && size <= 0x7FFFFFFF0000 - address;
+}
+
 // Most writes go to the game's own heap objects, which are writable anyway. Asking once per page and frame is
-// one syscall instead of two VirtualProtect calls (each flushing the TLB) for every single write.
+// one syscall instead of VirtualProtect calls, and checks every 4 KB page touched by [address, address + size).
 inline bool writable(uintptr_t address, size_t size) {
+    if (!readable(address, size)) return false;
     struct Entry {
         uintptr_t page;
         uint32_t stamp;
         bool ok;
     };
     thread_local Entry cache[8]{};
-    uintptr_t page = address & ~uintptr_t(0xFFF);
-    if (((address + size - 1) & ~uintptr_t(0xFFF)) != page) return false;
+    uintptr_t first = address & ~uintptr_t(0xFFF);
+    uintptr_t last = (address + size - 1) & ~uintptr_t(0xFFF);
     uint32_t now = frameStamp.load(std::memory_order_relaxed);
-    Entry& e = cache[(page >> 12) & 7];
-    if (e.page == page && e.stamp == now) return e.ok;
-    MEMORY_BASIC_INFORMATION mbi{};
-    bool ok = VirtualQuery(reinterpret_cast<void*>(page), &mbi, sizeof(mbi)) && mbi.State == MEM_COMMIT &&
-              (mbi.Protect & (PAGE_READWRITE | PAGE_EXECUTE_READWRITE)) && !(mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS));
-    e = {page, now, ok};
-    return ok;
+    for (uintptr_t page = first;; page += 0x1000) {
+        Entry& e = cache[(page >> 12) & 7];
+        bool ok = false;
+        if (e.page == page && e.stamp == now) {
+            ok = e.ok;
+        } else {
+            MEMORY_BASIC_INFORMATION mbi{};
+            ok = VirtualQuery(reinterpret_cast<void*>(page), &mbi, sizeof(mbi)) && mbi.State == MEM_COMMIT &&
+                 (mbi.Protect & (PAGE_READWRITE | PAGE_EXECUTE_READWRITE)) && !(mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS));
+            e = {page, now, ok};
+        }
+        if (!ok) return false;
+        if (page == last) break;
+    }
+    return true;
 }
 
 // set while a guarded read runs, so the fault net does not report an address that was only being tried
@@ -78,8 +91,6 @@ inline bool readFast(uintptr_t address, void* out, size_t size) {
 #endif
 }
 
-inline bool readable(uintptr_t address, size_t size) { return address >= 0x10000 && address < 0x7FFFFFFF0000 && size < 0x7FFFFFFF0000 - address; }
-
 template <class T>
 bool read(uintptr_t address, T& out) {
     if (!readable(address, sizeof(T))) return false;
@@ -103,34 +114,37 @@ inline uintptr_t pointer(uintptr_t address) { return get<uintptr_t>(address, 0);
 // a page that was writable when it was asked about can be gone a moment later, when another thread frees it
 inline bool copyGuarded(void* to, const void* from, size_t size) {
 #ifdef _MSC_VER
+    bool ok = true;
+    probing++;
     __try {
         std::memcpy(to, from, size);
-        return true;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return false;
+        ok = false;
     }
+    probing--;
+    return ok;
 #else
+    if (!guard::trapping()) return false;
     struct Copy {
         void* to;
         const void* from;
         size_t size;
     } c{to, from, size};
-    return !guard::attempt([](void* p) {
+    probing++;
+    bool ok = !guard::attempt([](void* p) {
         auto* c = static_cast<Copy*>(p);
         std::memcpy(c->to, c->from, c->size);
     }, &c);
+    probing--;
+    return ok;
 #endif
 }
 
 template <class T>
 bool write(uintptr_t address, const T& value) {
-    if (address < 0x10000) return false;
-    if (writable(address, sizeof(T))) return copyGuarded(reinterpret_cast<void*>(address), &value, sizeof(T));
-    DWORD old = 0;
-    if (!VirtualProtect(reinterpret_cast<void*>(address), sizeof(T), PAGE_EXECUTE_READWRITE, &old)) return false;
-    bool ok = copyGuarded(reinterpret_cast<void*>(address), &value, sizeof(T));
-    VirtualProtect(reinterpret_cast<void*>(address), sizeof(T), old, &old);
-    return ok;
+    // never force PAGE_EXECUTE_READWRITE on non-writable memory; game heap objects are already writable
+    if (!writable(address, sizeof(T))) return false;
+    return copyGuarded(reinterpret_cast<void*>(address), &value, sizeof(T));
 }
 
 }

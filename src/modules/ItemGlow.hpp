@@ -23,7 +23,8 @@ public:
     ItemGlow();
     ~ItemGlow() override;
     bool available() const override;
-    bool draws() const override { return true; }
+    bool draws() const override;
+    void onDisable() override;
     void onFrame(ImDrawList* draw) override;
     void drawSettings() override;
 
@@ -45,6 +46,7 @@ private:
 
     std::mutex lock_;
     std::vector<Slot> pending_, shown_;
+    std::atomic<bool> hasSlots_{false};
     int emptyFrames_ = 0;
 };
 

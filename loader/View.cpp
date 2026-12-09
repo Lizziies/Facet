@@ -38,6 +38,8 @@ float pictureAspect = 2.f;
 float sc = 1.f;
 float now = 0.f;
 bool settingsOpen = false;
+ULONGLONG closeAt = 0;
+int seenInjections = 0;
 
 constexpr unsigned bg = 0x141215, raised = 0x1F1C21, edge = 0x2A272D, ink = 0xEDEAEE, muted = 0x8F8992;
 constexpr unsigned pink = 0xF28DB2, good = 0x7FCFA2, amber = 0xE3B873, bad = 0xEE7F8C;
@@ -245,8 +247,10 @@ void updateCard(ImDrawList* d, const update::Status& u) {
         text(d, mono, 11.5f, {a.x + 12.f * sc, a.y + 10.f * sc}, rgba(pink), "◆");
         text(d, strong, 11.5f, {a.x + 26.f * sc, a.y + 10.f * sc}, rgba(ink, 0.95f), title);
         float mid = (a.x + b.x) * 0.5f;
-        if (pillButton("upd-go", {a.x + 12.f * sc, a.y + 31.f * sc}, {mid - 4.f * sc, b.y - 9.f * sc}, tr("Update"), true))
+        if (pillButton("upd-go", {a.x + 12.f * sc, a.y + 31.f * sc}, {mid - 4.f * sc, b.y - 9.f * sc}, tr("Update"), true)) {
+            closeAt = 0;
             update::begin();
+        }
         if (pillButton("upd-later", {mid + 4.f * sc, a.y + 31.f * sc}, {b.x - 12.f * sc, b.y - 9.f * sc}, tr("Later"), false))
             update::dismiss();
     } else if (u.state == State::downloading) {
@@ -286,8 +290,10 @@ void updateCard(ImDrawList* d, const update::Status& u) {
         }
         if (ImGui::IsItemClicked()) openLogs();
         float mid = (a.x + b.x) * 0.5f;
-        if (pillButton("upd-retry", {a.x + 12.f * sc, a.y + 31.f * sc}, {mid - 4.f * sc, b.y - 9.f * sc}, tr("Retry"), false))
+        if (pillButton("upd-retry", {a.x + 12.f * sc, a.y + 31.f * sc}, {mid - 4.f * sc, b.y - 9.f * sc}, tr("Retry"), false)) {
+            closeAt = 0;
             update::begin();
+        }
         if (pillButton("upd-dismiss", {mid + 4.f * sc, a.y + 31.f * sc}, {b.x - 12.f * sc, b.y - 9.f * sc}, tr("Later"), false))
             update::dismiss();
     }
@@ -413,9 +419,6 @@ void settingsPanel(ImDrawList* d, Settings& settings) {
     text(d, body, 11.f, {(width - 22.f) * sc - rm.x, la.y}, rgba(muted), right);
 }
 
-ULONGLONG closeAt = 0;
-int seenInjections = 0;
-
 }
 
 void loadFonts() {
@@ -451,7 +454,10 @@ bool hitsControl(float x, float y) {
 }
 int baseWidth() { return int(width); }
 int baseHeight() { return int(height); }
-bool closeDue() { return closeAt && !update::pending() && GetTickCount64() >= closeAt; }
+bool closeDue() {
+    auto state = update::status().state;
+    return closeAt && !update::pending() && state != update::State::failed && GetTickCount64() >= closeAt;
+}
 
 void tick(const Settings& settings) {
     int count = worker::status().injections;

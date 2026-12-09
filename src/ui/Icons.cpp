@@ -207,11 +207,17 @@ void draw(ImDrawList* d, std::string_view id, ImVec2 at, float size, float alpha
         if (art.id != id) continue;
         float px = size / 16.f;
         for (int y = 0; y < 16; y++) {
-            for (int x = 0; x < 16; x++) {
-                char c = art.rows[size_t(y)][size_t(x)];
-                if (c == '.') continue;
-                ImVec2 a{at.x + float(x) * px, at.y + float(y) * px};
-                d->AddRectFilled(a, {a.x + px, a.y + px}, theme::rgba(colorOf(c), alpha));
+            const auto& row = art.rows[size_t(y)];
+            for (int x = 0; x < 16;) {
+                char c = row[size_t(x)];
+                int end = x + 1;
+                while (end < 16 && row[size_t(end)] == c) end++;
+                if (c != '.') {
+                    ImVec2 a{at.x + float(x) * px, at.y + float(y) * px};
+                    ImVec2 b{at.x + float(end) * px, a.y + px};
+                    d->AddRectFilled(a, b, theme::rgba(colorOf(c), alpha));
+                }
+                x = end;
             }
         }
         return;

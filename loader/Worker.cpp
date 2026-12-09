@@ -45,6 +45,7 @@ void run() {
         guard.unlock();
         auto game = inject::scan();
         guard.lock();
+        if (quit) break;
 
         bool known = !game || !game->unknown;
         // a restarted game can get the old pid back
@@ -81,16 +82,16 @@ void run() {
         if (!wanted) waitSince = {};
         else if (waitSince == clock_::time_point{}) waitSince = now;
         std::string pending = game ? game->pending : "";
-        bool settled = pid && known && !current.facet && now - windowSince >= settle;
+        bool accessDenied = game && game->accessDenied;
+        bool settled = pid && (known || accessDenied) && !current.facet && (accessDenied || now - windowSince >= settle);
         auto left = patience - (now - std::max(windowSince, waitSince));
-        bool calm = now - modulesSince >= quiet && pending.empty();
+        bool calm = accessDenied || (now - modulesSince >= quiet && pending.empty());
         bool ready = settled && (calm || left <= clock_::duration::zero());
         bool waiting = wanted && settled && !ready && !pending.empty();
         current.waitFor = waiting ? pending : "";
         current.waitLeft = waiting ? int(std::chrono::ceil<std::chrono::seconds>(left).count()) : 0;
         if (wanted && ready) {
             armed = false;
-            autoDone = pid;
             current.error.clear();
             current.aclFailed = false;
             current.versionMismatch = false;
@@ -99,6 +100,7 @@ void run() {
             if (!matched) {
                 loaderlog::error("inject blocked: Facet.dll version does not match loader");
                 guard.lock();
+                autoDone = pid;
                 current.phase = Phase::failed;
                 current.versionMismatch = true;
                 current.error = "Facet.dll version does not match the loader.";
@@ -107,6 +109,7 @@ void run() {
                 if (updatePending || quit) {
                     current.phase = Phase::idle;
                 } else {
+                    autoDone = pid;
                     current.phase = Phase::injecting;
                     guard.unlock();
                     DWORD acl = inject::grant(dllPath);
@@ -129,6 +132,7 @@ void run() {
             current.phase = Phase::idle;
         }
 
+        if (quit) break;
         wake.wait_for(guard, std::chrono::milliseconds(500));
     }
 }

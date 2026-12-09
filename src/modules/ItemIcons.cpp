@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstring>
 #include <fstream>
@@ -40,16 +41,40 @@ struct Icon {
     std::vector<uint8_t> pixels;
 };
 
-std::mutex lock;
+struct Preload {
+    std::vector<uint8_t> rgba;
+    int w = 0, h = 0;
+    bool captured = false;
+    bool clean = false;
+};
+
+struct DiskWrite {
+    int kind = -1;
+    int w = 0, h = 0;
+    std::vector<uint8_t> rgba;
+};
+
+// Render-thread state (list, loaded) is never accessed under a lock held across COM or disk I/O.
+// Short-lived locks only guard cross-thread handoff buffers (spotted rects, published SRVs, disk write queue).
+std::mutex spottedLock;
 std::array<Rect, maxKinds> spotted{};
+
+std::mutex viewLock;
+std::array<ID3D11ShaderResourceView*, maxKinds> publishedViews{};
+std::array<bool, maxKinds> publishedCaptured{};
+
+std::mutex diskLock;
+std::vector<DiskWrite> diskQueue;
+
 std::array<Icon, maxKinds> list{};
+std::array<Preload, maxKinds> preloaded{};
 std::vector<std::string> names;
 std::vector<std::string> vanillas;
 bool loaded = false;
 
-// Until an icon came off the screen cleanly it is tried every few seconds; after that a pack swap only needs to show
-// up eventually. Each try is a copy and a readback in the middle of the game's frame.
-constexpr ULONGLONG retryMs = 4000, refreshMs = 30000;
+// Until an icon came off the screen cleanly it is tried occasionally; once clean, a pack swap only needs to show
+// up eventually. Each try is a copy and a readback without blocking the GPU.
+constexpr ULONGLONG retryMs = 4000, softRetryMs = 15000, refreshMs = 30000;
 
 std::filesystem::path fileOf(int kind) { return paths::root() / L"icons" / (names[size_t(kind)] + ".rgba"); }
 
@@ -160,21 +185,45 @@ ID3D11ShaderResourceView* upload(ID3D11Device* dev, const std::vector<uint8_t>& 
     return view;
 }
 
-void store(int kind, const std::vector<uint8_t>& rgba, int w, int h) {
+void queueStore(int kind, const std::vector<uint8_t>& rgba, int w, int h) {
+    std::scoped_lock g(diskLock);
+    for (auto& item : diskQueue) {
+        if (item.kind == kind) {
+            item.w = w;
+            item.h = h;
+            item.rgba = rgba;
+            return;
+        }
+    }
+    diskQueue.push_back({kind, w, h, rgba});
+}
+
+void writeStore(const DiskWrite& item) {
+    if (item.kind < 0 || size_t(item.kind) >= names.size()) return;
+    auto path = fileOf(item.kind);
     std::error_code ec;
-    std::filesystem::create_directories(fileOf(kind).parent_path(), ec);
-    std::ofstream out(fileOf(kind), std::ios::binary);
-    uint32_t size[2] = {uint32_t(w), uint32_t(h)};
+    std::filesystem::create_directories(path.parent_path(), ec);
+    auto tmp = path;
+    tmp += L".tmp";
+    std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
+    uint32_t size[2] = {uint32_t(item.w), uint32_t(item.h)};
     out.write(reinterpret_cast<const char*>(size), sizeof(size));
-    out.write(reinterpret_cast<const char*>(rgba.data()), std::streamsize(rgba.size()));
+    out.write(reinterpret_cast<const char*>(item.rgba.data()), std::streamsize(item.rgba.size()));
+    out.close();
+    if (out) std::filesystem::rename(tmp, path, ec);
+    if (!out || ec) std::filesystem::remove(tmp, ec);
 }
 
 // The game folder is the one Minecraft.Windows.exe runs from; its vanilla pack holds plain PNG and TGA files.
 std::filesystem::path vanillaRoot() {
-    wchar_t exe[MAX_PATH]{};
-    DWORD n = GetModuleFileNameW(nullptr, exe, MAX_PATH);
-    if (!n || n >= MAX_PATH) return {};
-    return std::filesystem::path(exe).parent_path() / L"data" / L"resource_packs" / L"vanilla";
+    std::vector<wchar_t> exe(512, L'\0');
+    for (;;) {
+        DWORD n = GetModuleFileNameW(nullptr, exe.data(), DWORD(exe.size()));
+        if (!n) return {};
+        if (n < exe.size() - 1 || exe.size() >= 32768)
+            return std::filesystem::path(exe.data(), exe.data() + n).parent_path() / L"data" / L"resource_packs" / L"vanilla";
+        exe.resize(exe.size() * 2, L'\0');
+    }
 }
 
 bool readVanilla(int kind, std::vector<uint8_t>& rgba, int& w, int& h) {
@@ -206,25 +255,46 @@ bool readVanilla(int kind, std::vector<uint8_t>& rgba, int& w, int& h) {
     return false;
 }
 
-void restore(ID3D11Device* dev) {
-    loaded = true;
+// Runs once on Facet's boot thread in install(), so the render thread never reads icon files from disk.
+void preloadFromDisk() {
     for (int k = 0; k < int(names.size()); k++) {
-        Icon& icon = list[size_t(k)];
+        Preload p;
         std::ifstream in(fileOf(k), std::ios::binary);
         uint32_t size[2]{};
         if (in.read(reinterpret_cast<char*>(size), sizeof(size)) && size[0] && size[1] && size[0] <= 256 && size[1] <= 256) {
             std::vector<uint8_t> rgba(size_t(size[0]) * size[1] * 4);
             if (in.read(reinterpret_cast<char*>(rgba.data()), std::streamsize(rgba.size()))) {
-                icon.view = upload(dev, rgba, int(size[0]), int(size[1]));
-                icon.clean = rgba[3] == 0;
-                icon.captured = icon.view != nullptr;
-                if (icon.captured) icon.pixels = std::move(rgba);
+                p.w = int(size[0]);
+                p.h = int(size[1]);
+                p.clean = rgba[3] == 0;
+                p.captured = true;
+                p.rgba = std::move(rgba);
             }
         }
-        if (icon.view) continue;
-        std::vector<uint8_t> rgba;
-        int w = 0, h = 0;
-        if (readVanilla(k, rgba, w, h)) icon.view = upload(dev, rgba, w, h);
+        if (p.rgba.empty()) readVanilla(k, p.rgba, p.w, p.h);
+        preloaded[size_t(k)] = std::move(p);
+    }
+}
+
+void publish(int kind, ID3D11ShaderResourceView* view, bool captured) {
+    std::scoped_lock g(viewLock);
+    publishedViews[size_t(kind)] = view;
+    publishedCaptured[size_t(kind)] = captured;
+}
+
+void restore(ID3D11Device* dev) {
+    loaded = true;
+    for (int k = 0; k < int(names.size()); k++) {
+        Icon& icon = list[size_t(k)];
+        const Preload& p = preloaded[size_t(k)];
+        if (p.rgba.empty() || p.w <= 0 || p.h <= 0) continue;
+        icon.view = upload(dev, p.rgba, p.w, p.h);
+        if (icon.view && p.captured) {
+            icon.clean = p.clean;
+            icon.captured = true;
+            icon.pixels = p.rgba;
+        }
+        publish(k, icon.view, icon.captured);
     }
 }
 
@@ -235,6 +305,11 @@ void drop(T*& p) {
 }
 
 void releaseAll() {
+    {
+        std::scoped_lock g(viewLock);
+        publishedViews.fill(nullptr);
+        publishedCaptured.fill(false);
+    }
     for (auto& i : list) {
         drop(i.view);
         drop(i.shot.staging);
@@ -264,56 +339,69 @@ void collect(ID3D11Device* dev, ID3D11DeviceContext* ctx, int kind) {
             for (size_t i = 3; i < rgba.size(); i += 4) solid += rgba[i] != 0;
             ok = solid >= 12;
         }
-        // a new texture and the file only when the pixels changed: both used to happen on every refresh and
-        // stalled the frame for up to 20 ms
-        if (ok && (flat || !icon.clean || !icon.captured) && rgba != icon.pixels)
+        // Only replace an existing icon with a clean (flat-background) capture, never endlessly churning on
+        // translucent hotbar slots where the moving world changes the pixels every frame.
+        bool upgrade = flat ? (!icon.clean || rgba != icon.pixels) : !icon.captured;
+        if (ok && upgrade) {
             if (auto* view = upload(dev, rgba, s.w, s.h)) {
-                drop(icon.view);
+                ID3D11ShaderResourceView* old = icon.view;
                 icon.view = view;
                 icon.clean = flat;
                 icon.captured = true;
-                store(kind, rgba, s.w, s.h);
+                publish(kind, icon.view, true);
+                drop(old);
+                // keep preloaded in sync in case the D3D11 device rebuilds mid-session
+                preloaded[size_t(kind)] = {rgba, s.w, s.h, true, flat};
+                queueStore(kind, rgba, s.w, s.h);
                 icon.pixels = std::move(rgba);
             }
+        }
     }
     s.pending = false;
 }
 
-void shoot(ID3D11Device* dev, ID3D11DeviceContext* ctx, ID3D11Resource* back, int kind, Rect r) {
+bool shoot(ID3D11Device* dev, ID3D11DeviceContext* ctx, ID3D11Resource* back, int kind, Rect r) {
     ID3D11Texture2D* tex = nullptr;
-    if (FAILED(back->QueryInterface(IID_PPV_ARGS(&tex)))) return;
+    if (FAILED(back->QueryInterface(IID_PPV_ARGS(&tex)))) return false;
     D3D11_TEXTURE2D_DESC bd{};
     tex->GetDesc(&bd);
     tex->Release();
     int x0 = std::max(0, r.x), y0 = std::max(0, r.y);
     int x1 = std::min(int(bd.Width), r.x + r.w), y1 = std::min(int(bd.Height), r.y + r.h);
-    if (x1 - x0 < 8 || y1 - y0 < 8 || bd.SampleDesc.Count != 1) return;
+    int w = x1 - x0, h = y1 - y0;
+    if (w < 8 || h < 8 || w > 256 || h > 256 || bd.SampleDesc.Count != 1) return false;
     Shot& s = list[size_t(kind)].shot;
-    if (s.staging && (s.w != x1 - x0 || s.h != y1 - y0 || s.format != bd.Format)) drop(s.staging);
+    if (s.staging && (s.w != w || s.h != h || s.format != bd.Format)) drop(s.staging);
     if (!s.staging) {
         D3D11_TEXTURE2D_DESC d{};
-        d.Width = UINT(x1 - x0), d.Height = UINT(y1 - y0), d.MipLevels = 1, d.ArraySize = 1;
+        d.Width = UINT(w), d.Height = UINT(h), d.MipLevels = 1, d.ArraySize = 1;
         d.Format = bd.Format;
         d.SampleDesc.Count = 1;
         d.Usage = D3D11_USAGE_STAGING;
         d.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
-        if (FAILED(dev->CreateTexture2D(&d, nullptr, &s.staging))) return;
+        if (FAILED(dev->CreateTexture2D(&d, nullptr, &s.staging))) return false;
     }
     D3D11_BOX box{UINT(x0), UINT(y0), 0, UINT(x1), UINT(y1), 1};
     ctx->CopySubresourceRegion(s.staging, 0, 0, 0, 0, back, 0, &box);
     s.format = bd.Format;
-    s.w = x1 - x0, s.h = y1 - y0, s.age = 0;
+    s.w = w, s.h = h, s.age = 0;
     s.pending = true;
     list[size_t(kind)].taken = GetTickCount64();
+    return true;
 }
 
 void frame(ID3D11Device* dev, ID3D11DeviceContext* ctx, ID3D11Resource* back) {
-    std::scoped_lock g(lock);
     if (!dev) {
         releaseAll();
         return;
     }
     if (!loaded) restore(dev);
+    std::array<Rect, maxKinds> localSpotted{};
+    {
+        std::scoped_lock g(spottedLock);
+        localSpotted = spotted;
+        spotted.fill({});
+    }
     ULONGLONG now = GetTickCount64();
     bool shot = false;
     for (int k = 0; k < int(names.size()); k++) {
@@ -322,44 +410,52 @@ void frame(ID3D11Device* dev, ID3D11DeviceContext* ctx, ID3D11Resource* back) {
             collect(dev, ctx, k);
             continue;
         }
-        Rect r = spotted[size_t(k)];
-        ULONGLONG wait = icon.clean && icon.captured ? refreshMs : retryMs;
+        Rect r = localSpotted[size_t(k)];
+        ULONGLONG wait = icon.clean && icon.captured ? refreshMs : icon.captured ? softRetryMs : retryMs;
         if (shot || !r.w || (icon.taken && now - icon.taken < wait)) continue;
-        shoot(dev, ctx, back, k, r);
-        shot = true;
+        shot = shoot(dev, ctx, back, k, r);
     }
-    spotted.fill({});
 }
 
 }
 
 void install(const Kind* kinds, int count) {
-    std::scoped_lock g(lock);
     names.clear();
     vanillas.clear();
     for (int i = 0; i < std::min(count, maxKinds); i++) {
         names.emplace_back(kinds[i].key);
         vanillas.emplace_back(kinds[i].vanilla ? kinds[i].vanilla : "");
     }
+    preloadFromDisk();
     dx::onImage(frame);
 }
 
 void seen(int kind, float x, float y, float w, float h) {
     if (kind < 0 || kind >= maxKinds) return;
-    std::scoped_lock g(lock);
+    std::scoped_lock g(spottedLock);
     spotted[size_t(kind)] = {int(std::lround(x)), int(std::lround(y)), int(std::lround(w)), int(std::lround(h))};
+}
+
+void flushDisk() {
+    std::vector<DiskWrite> todo;
+    {
+        std::scoped_lock g(diskLock);
+        if (diskQueue.empty()) return;
+        todo.swap(diskQueue);
+    }
+    for (const auto& item : todo) writeStore(item);
 }
 
 ImTextureID texture(int kind) {
     if (kind < 0 || kind >= maxKinds) return 0;
-    std::scoped_lock g(lock);
-    return ImTextureID(reinterpret_cast<uintptr_t>(list[size_t(kind)].view));
+    std::scoped_lock g(viewLock);
+    return ImTextureID(reinterpret_cast<uintptr_t>(publishedViews[size_t(kind)]));
 }
 
 bool fromPack(int kind) {
     if (kind < 0 || kind >= maxKinds) return false;
-    std::scoped_lock g(lock);
-    return list[size_t(kind)].captured;
+    std::scoped_lock g(viewLock);
+    return publishedCaptured[size_t(kind)];
 }
 
 }

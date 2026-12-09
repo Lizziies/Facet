@@ -1,4 +1,5 @@
 #include <windows.h>
+#include "FacetVersion.h"
 
 1 ICON "facet.ico"
 2 RCDATA "fonts/BricolageGrotesque-Regular.ttf"
@@ -19,9 +20,9 @@ BEGIN
         BLOCK "040704B0"
         BEGIN
             VALUE "FileDescription", "Facet Loader"
-            VALUE "FileVersion", FACET_VERSION
+            VALUE "FileVersion", FACET_VERSION_STR
             VALUE "ProductName", "Facet"
-            VALUE "ProductVersion", FACET_VERSION
+            VALUE "ProductVersion", FACET_VERSION_STR
             VALUE "OriginalFilename", "FacetLoader.exe"
         END
     END

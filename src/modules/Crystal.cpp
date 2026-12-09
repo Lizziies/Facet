@@ -21,8 +21,7 @@ CrystalOptimizer::CrystalOptimizer()
     warning_ = "Some servers count crystal optimizers as an advantage. Only use it where the rules allow it.";
     game::onAttack([this](const game::Ref& e) {
         if (!enabled() || !game::isCrystal(e)) return;
-        game::hide(e, wait_);
-        hits_++;
+        if (game::hide(e, wait_)) hits_++;
     });
 }
 
@@ -52,7 +51,7 @@ CrystalTempo::CrystalTempo()
     old_ = {std::clamp(config::read(s, "x", 0.02f), 0.f, 1.f), std::clamp(config::read(s, "y", 0.46f), 0.f, 1.f)};
     place_.load(s);
     game::onAttack([this](const game::Ref& e) {
-        if (game::isCrystal(e)) hit();
+        if (enabled() && game::isCrystal(e)) hit();
     });
     hud::add({"Crystal CPS", &place_, [this] { return available(); }, [this] { return enabled(); }, [] { return ui::scale(); },
               [this](float) { return measure({9, 12, 340}); }, [this](ImVec2 size) { return spot(size); },
@@ -67,7 +66,10 @@ bool CrystalTempo::available() const { return game::attackHooked(); }
 
 void CrystalTempo::hit() {
     std::scoped_lock g(lock_);
-    times_.push_back(GetTickCount64() / 1000.0);
+    double t = GetTickCount64() / 1000.0;
+    times_.push_back(t);
+    while (!times_.empty() && t - times_.front() > 1.0) times_.pop_front();
+    best_ = std::max(best_, int(times_.size()));
     total_++;
 }
 

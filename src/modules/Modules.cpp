@@ -34,12 +34,12 @@ std::vector<Module*>& all() { return list; }
 
 void frame(ImDrawList* draw) {
     for (auto* m : list)
-        if (m->enabled()) m->onFrame(draw);
+        if (m->enabled() && m->available()) m->onFrame(draw);
 }
 
 bool anyDraws() {
     for (auto* m : list)
-        if (m->enabled() && m->draws()) return true;
+        if (m->enabled() && m->available() && m->draws()) return true;
     return false;
 }
 

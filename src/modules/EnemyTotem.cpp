@@ -67,11 +67,22 @@ ImVec2 EnemyTotem::spot(ImVec2 size) const {
 
 bool EnemyTotem::available() const { return world::hooked() && equip::usable(); }
 
+bool EnemyTotem::draws() const { return fade_ > 0.f || current().state >= 0; }
+
+void EnemyTotem::onDisable() {
+    snap_.store(0, std::memory_order_release);
+    seen_.store(0, std::memory_order_release);
+    fade_ = 0.f;
+    flash_ = 0.f;
+    shown_ = -1;
+    shownTarget_ = 0;
+}
+
 void EnemyTotem::tick(uintptr_t player) {
     if (!enabled()) return;
     game::Ref self = equip::refOf(player);
     if (!equip::ready(self)) {
-        state_ = -1;
+        snap_.store(0, std::memory_order_release);
         return;
     }
     game::Ref target = equip::targetPlayer(player);
@@ -88,12 +99,17 @@ void EnemyTotem::tick(uintptr_t player) {
         logged_ = true;
         logger::info("enemy totem: first player read, offhand {}", state ? "totem" : "no totem");
     }
-    target_ = target.id;
-    state_ = state;
-    seen_ = GetTickCount64();
+    uint64_t packed = (uint64_t(target.id) << 32) | uint32_t(state + 1);
+    snap_.store(packed, std::memory_order_release);
+    seen_.store(GetTickCount64(), std::memory_order_release);
 }
 
-int EnemyTotem::current() const { return GetTickCount64() - seen_.load() > staleMs ? -1 : state_.load(); }
+EnemyTotem::Snap EnemyTotem::current() const {
+    ULONGLONG last = seen_.load(std::memory_order_acquire);
+    if (!last || GetTickCount64() - last > staleMs) return {-1, 0};
+    uint64_t packed = snap_.load(std::memory_order_acquire);
+    return {int(uint32_t(packed)) - 1, uint32_t(packed >> 32)};
+}
 
 ImVec2 EnemyTotem::measure(float k, bool totem) const {
     float text = 15.f * k;
@@ -118,8 +134,9 @@ void EnemyTotem::paint(ImDrawList* draw, ImVec2 p, float k, bool totem, float al
 }
 
 void EnemyTotem::onFrame(ImDrawList* draw) {
-    int state = current();
-    uint32_t target = target_;
+    Snap now = current();
+    int state = now.state;
+    uint32_t target = now.target;
     float dt = ImGui::GetIO().DeltaTime;
     fade_ = approach(fade_, state >= 0 ? 1.f : 0.f, dt / 0.12f);
     // the same player losing the totem is the moment that matters, so the pill flashes once
@@ -129,7 +146,13 @@ void EnemyTotem::onFrame(ImDrawList* draw) {
         shownTarget_ = target;
     }
     flash_ = approach(flash_, 0.f, dt / 0.6f);
-    if (fade_ <= 0.f || shown_ < 0) return;
+    if (fade_ <= 0.f || shown_ < 0) {
+        if (state < 0) {
+            shown_ = -1;
+            shownTarget_ = 0;
+        }
+        return;
+    }
     float k = scale();
     ImVec2 size = measure(k, shown_ == 1);
     int from = draw->VtxBuffer.Size;
@@ -181,7 +204,7 @@ void EnemyTotem::drawSettings() {
         saved();
     }
     ImGui::Spacing();
-    int state = current();
+    int state = current().state;
     theme::stat("Enemy offhand", state < 0 ? i18n::tr("nobody near") : i18n::tr(label(state == 1)), state == 1 ? theme::accent(1.f) : 0);
 }
 
@@ -223,19 +246,37 @@ ImVec2 OffhandWarning::measure(float k) const {
 
 bool OffhandWarning::available() const { return world::hooked() && equip::usable(); }
 
+bool OffhandWarning::active() const {
+    ULONGLONG last = seen_.load(std::memory_order_acquire);
+    return warn_.load(std::memory_order_acquire) && last && GetTickCount64() - last <= staleMs;
+}
+
+bool OffhandWarning::draws() const { return fade_ > 0.f || active() || (totemIn_.load(std::memory_order_relaxed) && !slot_.known()); }
+
+void OffhandWarning::onDisable() {
+    warn_.store(false, std::memory_order_release);
+    totemIn_.store(false, std::memory_order_release);
+    seen_.store(0, std::memory_order_release);
+    hadTotem_ = false;
+    fade_ = 0.f;
+}
+
 void OffhandWarning::tick(uintptr_t player) {
     if (!enabled()) return;
     game::Ref self = equip::refOf(player);
     equip::Hand h = equip::ready(self) ? equip::offhand(self) : equip::Hand::Unknown;
+    ULONGLONG now = GetTickCount64();
     if (h == equip::Hand::Unknown) {
-        warn_ = false;
+        warn_.store(false, std::memory_order_release);
+        totemIn_.store(false, std::memory_order_release);
+        seen_.store(now, std::memory_order_release);
         return;
     }
-    ULONGLONG now = GetTickCount64();
-    totemIn_ = h == equip::Hand::Totem;
+    totemIn_.store(h == equip::Hand::Totem, std::memory_order_release);
     if (h == equip::Hand::Totem) {
         hadTotem_ = true;
-        warn_ = false;
+        warn_.store(false, std::memory_order_release);
+        seen_.store(now, std::memory_order_release);
         return;
     }
     if (hadTotem_) {
@@ -243,7 +284,8 @@ void OffhandWarning::tick(uintptr_t player) {
         since_ = now;
     }
     bool recent = since_.load() && now - since_.load() < warnMs;
-    warn_ = always_ || recent;
+    warn_.store(always_ || recent, std::memory_order_release);
+    seen_.store(now, std::memory_order_release);
 }
 
 void OffhandWarning::paint(ImDrawList* draw, ImVec2 p, float k, float alpha, float pulse) const {
@@ -264,12 +306,17 @@ void OffhandWarning::paint(ImDrawList* draw, ImVec2 p, float k, float alpha, flo
 void OffhandWarning::learnSlot() {
     float s = slots::guiScale();
     if (!totemIn_ || s <= 0.f) return;
+    ULONGLONG now = GetTickCount64();
+    if (slot_.known() && now - learnedAt_ < 2000) return;
+    learnedAt_ = now;
     auto& io = ImGui::GetIO();
     float mid = io.DisplaySize.x * 0.5f, bottom = io.DisplaySize.y;
     for (auto& t : slots::recentTotems()) {
         float cx = t.x + t.w * 0.5f, cy = t.y + t.h * 0.5f;
         if (std::fabs(cx - mid) < 91.f * s + t.w * 0.5f || bottom - cy > 48.f * s) continue;
         Slot found{(t.x - mid) / s, (t.y - bottom) / s, t.w / s, t.h / s};
+        if (!(found.w > 4.f && found.w < 64.f && found.h > 4.f && found.h < 64.f && std::fabs(found.x) < 400.f && found.y < 0.f && found.y > -200.f))
+            continue;
         if (std::fabs(found.x - slot_.x) < 0.5f && std::fabs(found.y - slot_.y) < 0.5f && std::fabs(found.w - slot_.w) < 0.5f) return;
         if (!slot_.known()) logger::info("offhand warning: offhand slot found");
         slot_ = found;
@@ -301,7 +348,7 @@ void OffhandWarning::paintSlot(ImDrawList* draw, float alpha, float pulse) const
 void OffhandWarning::onFrame(ImDrawList* draw) {
     learnSlot();
     float dt = ImGui::GetIO().DeltaTime;
-    fade_ = approach(fade_, warn_ ? 1.f : 0.f, dt / 0.15f);
+    fade_ = approach(fade_, active() ? 1.f : 0.f, dt / 0.15f);
     if (fade_ <= 0.f) return;
     float k = scale();
     float pulse = 0.5f + 0.5f * std::sin(float(ImGui::GetTime()) * 6.f);

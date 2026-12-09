@@ -21,6 +21,8 @@ struct Kind {
 void install(const Kind* kinds, int count);
 // render thread, from the slot hook: where an item of this kind is on screen right now, in pixels
 void seen(int kind, float x, float y, float w, float h);
+// called from Facet's background thread to write newly captured icons to disk without stalling Present
+void flushDisk();
 // the copy from the screen, else the game's own texture, else 0
 ImTextureID texture(int kind);
 // true once the icon came from the screen, so from the active pack

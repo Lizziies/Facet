@@ -28,6 +28,9 @@ struct Hand {
     bool ok() const { return now >= 0; }
 };
 
+Hand cachedMain{};
+Hand cachedOff{};
+
 Hand handAt(const char* name) {
     int now = sigs::offset(name);
     return now < 0 ? Hand{} : Hand{now, now + 4};
@@ -58,8 +61,8 @@ void raise(uintptr_t renderer, Hand h) {
 void tick(uintptr_t renderer) {
     hook::Active active;
     if (!self || !self->enabled()) return original(renderer);
-    Hand main = self->mainHand() ? handAt("equip.main") : Hand{};
-    Hand off = self->offhand() ? handAt("equip.offhand") : Hand{};
+    Hand main = self->mainHand() ? cachedMain : Hand{};
+    Hand off = self->offhand() ? cachedOff : Hand{};
     bool lowMain = false, lowOff = false;
     guard::call("instant switch", [&] {
         lowMain = main.ok() && lower(renderer, main);
@@ -84,7 +87,9 @@ InstantSwitch::InstantSwitch()
     main_ = setting("mainHand", true);
     off_ = setting("offhand", true);
     uintptr_t fn = sigs::address("ItemInHandRenderer::tick");
-    if (!fn || sigs::offset("equip.main") < 0 || sigs::offset("equip.offhand") < 0) {
+    cachedMain = handAt("equip.main");
+    cachedOff = handAt("equip.offhand");
+    if (!fn || !cachedMain.ok() || !cachedOff.ok()) {
         logger::warn("instant switch: signature or arm height offsets not found, the module stays grey");
         return;
     }

@@ -10,7 +10,7 @@ if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
 endif()
 
 if(NOT DEFINED FACET_VERSION)
-    set(FACET_VERSION "0.3.2")
+    set(FACET_VERSION "0.3.4")
 endif()
 if(NOT DEFINED FACET_REPO_OWNER)
     set(FACET_REPO_OWNER "Lizziies")
@@ -20,6 +20,9 @@ if(NOT DEFINED FACET_REPO_NAME)
 endif()
 string(REGEX REPLACE "[-+].*$" "" FACET_VERSION_CORE "${FACET_VERSION}")
 string(REPLACE "." "," FACET_VERSION_RC "${FACET_VERSION_CORE},0")
+set(FACET_VERSION_H ${CMAKE_CURRENT_BINARY_DIR}/FacetVersion.h)
+file(CONFIGURE OUTPUT ${FACET_VERSION_H} CONTENT
+    "#pragma once\n#define FACET_VERSION_STR \"${FACET_VERSION}\"\n#define FACET_VERSION_RC ${FACET_VERSION_RC}\n")
 
 # sigs.json goes into the dll as bytes, so a missing or broken override file never leaves Facet without signatures
 set(SIGS_JSON ${CMAKE_CURRENT_SOURCE_DIR}/sigs/sigs.json)
@@ -43,21 +46,21 @@ set(IMGUI_SOURCES
 
 add_library(Facet SHARED ${SOURCES} src/Facet.rc ${SIGS_CPP} ${MINHOOK_SOURCES} ${MINIZ_SOURCES} ${IMGUI_SOURCES})
 set_source_files_properties(src/Facet.rc PROPERTIES OBJECT_DEPENDS
-    "${CMAKE_CURRENT_SOURCE_DIR}/loader/fonts/InstrumentSerif-Italic.ttf;${CMAKE_CURRENT_SOURCE_DIR}/loader/fonts/BricolageGrotesque-Regular.ttf;${CMAKE_CURRENT_SOURCE_DIR}/loader/fonts/BricolageGrotesque-SemiBold.ttf;${CMAKE_CURRENT_SOURCE_DIR}/loader/fonts/JetBrainsMono-Regular.ttf;${CMAKE_CURRENT_SOURCE_DIR}/loader/hero.png")
+    "${FACET_VERSION_H};${CMAKE_CURRENT_SOURCE_DIR}/loader/fonts/InstrumentSerif-Italic.ttf;${CMAKE_CURRENT_SOURCE_DIR}/loader/fonts/BricolageGrotesque-Regular.ttf;${CMAKE_CURRENT_SOURCE_DIR}/loader/fonts/BricolageGrotesque-SemiBold.ttf;${CMAKE_CURRENT_SOURCE_DIR}/loader/fonts/JetBrainsMono-Regular.ttf;${CMAKE_CURRENT_SOURCE_DIR}/loader/hero.png")
 set_target_properties(Facet PROPERTIES PREFIX "")
-target_include_directories(Facet PRIVATE src lib/minhook/include lib/imgui lib/imgui/backends lib/json lib/miniz lib/stb)
-target_compile_definitions(Facet PRIVATE FACET_VERSION="${FACET_VERSION}" FACET_VERSION_RC=${FACET_VERSION_RC} WIN32_LEAN_AND_MEAN NOMINMAX UNICODE _UNICODE IMGUI_DEFINE_MATH_OPERATORS MINIZ_NO_STDIO MINIZ_NO_TIME)
+target_include_directories(Facet PRIVATE src ${CMAKE_CURRENT_BINARY_DIR} lib/minhook/include lib/imgui lib/imgui/backends lib/json lib/miniz lib/stb)
+target_compile_definitions(Facet PRIVATE FACET_VERSION="${FACET_VERSION}" WIN32_LEAN_AND_MEAN NOMINMAX UNICODE _UNICODE IMGUI_DEFINE_MATH_OPERATORS MINIZ_NO_STDIO MINIZ_NO_TIME)
 target_link_libraries(Facet PRIVATE d3d11 d3d12 dxgi d3dcompiler dwmapi imm32 version shell32 ole32 user32)
 
 add_executable(FacetLoader WIN32
     loader/Main.cpp loader/View.cpp loader/Worker.cpp loader/Inject.cpp loader/Image.cpp loader/Lang.cpp loader/Log.cpp loader/Update.cpp loader/Loader.rc
     ${IMGUI_SOURCES})
-target_include_directories(FacetLoader PRIVATE lib/imgui lib/imgui/backends lib/json)
+target_include_directories(FacetLoader PRIVATE ${CMAKE_CURRENT_BINARY_DIR} lib/imgui lib/imgui/backends lib/json)
 target_compile_definitions(FacetLoader PRIVATE UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN _WIN32_WINNT=0x0A00 IMGUI_DEFINE_MATH_OPERATORS
-    FACET_VERSION="${FACET_VERSION}" FACET_VERSION_RC=${FACET_VERSION_RC}
+    FACET_VERSION="${FACET_VERSION}"
     FACET_REPO_OWNER="${FACET_REPO_OWNER}" FACET_REPO_NAME="${FACET_REPO_NAME}")
 set_source_files_properties(loader/Loader.rc PROPERTIES OBJECT_DEPENDS
-    "${CMAKE_CURRENT_SOURCE_DIR}/loader/facet.ico;${CMAKE_CURRENT_SOURCE_DIR}/loader/Loader.manifest;${CMAKE_CURRENT_SOURCE_DIR}/loader/hero.png")
+    "${FACET_VERSION_H};${CMAKE_CURRENT_SOURCE_DIR}/loader/facet.ico;${CMAKE_CURRENT_SOURCE_DIR}/loader/Loader.manifest;${CMAKE_CURRENT_SOURCE_DIR}/loader/hero.png;${CMAKE_CURRENT_SOURCE_DIR}/loader/fonts/BricolageGrotesque-Regular.ttf;${CMAKE_CURRENT_SOURCE_DIR}/loader/fonts/BricolageGrotesque-SemiBold.ttf;${CMAKE_CURRENT_SOURCE_DIR}/loader/fonts/InstrumentSerif-Italic.ttf;${CMAKE_CURRENT_SOURCE_DIR}/loader/fonts/JetBrainsMono-Regular.ttf")
 target_link_libraries(FacetLoader PRIVATE advapi32 bcrypt user32 windowscodecs d3d11 dxgi d3dcompiler dwmapi imm32 version shell32 ole32 winhttp)
 
 if(MSVC)

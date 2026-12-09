@@ -25,6 +25,8 @@
 #include <cstring>
 #include <filesystem>
 #include <format>
+#include <mutex>
+#include <optional>
 #include <string_view>
 #include <utility>
 #include <vector>
@@ -39,8 +41,7 @@ namespace {
 
 ImFont* fontRegular = nullptr;
 ImFont* fontBold = nullptr;
-// the loader's fonts, embedded in Facet.rc, for the welcome card
-ImFont* fontSerif = nullptr;
+// the loader's fonts, embedded in Facet.rc, for the menu and welcome card
 ImFont* fontBrand = nullptr;
 ImFont* fontBrandBold = nullptr;
 ImFont* fontMono = nullptr;
@@ -163,7 +164,8 @@ std::string keyName(int vk) {
 // OderSo: menu L, zoom C, freelook F, player list Tab, F3; Facet never takes those
 const char* keyConflict(int vk) {
     static constexpr int oderSo[] = {'L', 'C', 'F', VK_TAB, VK_F3};
-    static constexpr int game[] = {'W', 'A', 'S', 'D', 'E', 'Q', 'T', VK_SPACE, VK_LSHIFT, VK_LCONTROL, VK_ESCAPE, VK_OEM_2, VK_F1, VK_F5, VK_F11};
+    static constexpr int game[] = {'W', 'A', 'S', 'D', 'E', 'Q', 'T', VK_SPACE, VK_LSHIFT, VK_LCONTROL, VK_RCONTROL,
+                                   VK_LWIN, VK_RWIN, VK_ESCAPE, VK_RETURN, VK_BACK, VK_OEM_2, VK_F1, VK_F5, VK_F11};
     if (std::ranges::find(oderSo, vk) != std::end(oderSo)) return "OderSo already uses this key.";
     // the poll checks the menu key before Ctrl+End, so End as menu key would make unloading impossible
     if (vk == VK_END) return "Ctrl+End unloads Facet, so End can't open the menu.";
@@ -195,15 +197,29 @@ int category = 0;
 char search[64]{};
 
 ImTextureData* hero = nullptr;
+bool heroTried = false;
+std::mutex heroLock;
+std::optional<img::Image> decodedHero;
+bool heroDecoded = false;
 
-void loadHero() {
-    if (hero) return;
+std::optional<img::Image> decodeHeroResource() {
     HMODULE self = client::module();
     HRSRC r = FindResourceW(self, MAKEINTRESOURCEW(5), RT_RCDATA);
     HGLOBAL g = r ? LoadResource(self, r) : nullptr;
     auto* data = g ? static_cast<const uint8_t*>(LockResource(g)) : nullptr;
-    if (!data) return;
-    auto image = img::decode({data, size_t(SizeofResource(self, r))});
+    if (!data) return std::nullopt;
+    return img::decode({data, size_t(SizeofResource(self, r))});
+}
+
+void loadHero() {
+    if (hero || heroTried) return;
+    heroTried = true;
+    std::optional<img::Image> image;
+    {
+        std::scoped_lock g(heroLock);
+        if (heroDecoded) image = std::move(decodedHero);
+    }
+    if (!image) image = decodeHeroResource();
     if (!image) return;
     hero = IM_NEW(ImTextureData)();
     hero->Create(ImTextureFormat_RGBA32, image->width, image->height);
@@ -278,7 +294,7 @@ void heroBlock(ImDrawList* d, ImVec2 a, ImVec2 b, float rounding) {
     float lh = 27.f * sc;
     float lw = logo::width(lh);
     ImVec2 at = snap({(a.x + b.x - lw) * 0.5f, b.y - lh - 18.f * sc});
-    logo::draw(d, at, lh, 1.f, true);
+    logo::draw(d, at, lh, ImGui::GetStyle().Alpha, true);
     float vs = 11.f * sc;
     ImVec2 vt = measure(fontMono, vs, FACET_VERSION);
     textAt(d, fontMono, vs, snap({b.x - vt.x - 12.f * sc, a.y + 11.f * sc}), rgba(dim, 1.f), FACET_VERSION);
@@ -345,7 +361,8 @@ void sidebar(ImVec2 p, ImVec2 q, float rounding) {
     bool ok = st.total && st.found == st.total;
     float ly = ia.y - 16.f * sc - lineH * 3.f;
     monoLine(d, snap({x0 + 12.f * sc, ly}), "minecraft", st.game.empty() ? "?" : st.game, rgba(soft, 1.f));
-    monoLine(d, snap({x0 + 12.f * sc, ly + lineH}), "signatures", std::format("{} / {}", st.found, st.total), ok ? rgba(soft, 1.f) : amber(1.f));
+    monoLine(d, snap({x0 + 12.f * sc, ly + lineH}), i18n::tr("signatures"), std::format("{} / {}", st.found, st.total),
+             ok ? rgba(soft, 1.f) : amber(1.f));
     std::string key = keyName(input::menuKey());
     std::ranges::transform(key, key.begin(), [](char c) { return char(c >= 'A' && c <= 'Z' ? c + 32 : c); });
     monoLine(d, snap({x0 + 12.f * sc, ly + lineH * 2.f}), key, i18n::tr("menu"), rgba(soft, 1.f));
@@ -398,19 +415,21 @@ void card(Module* m, int index, ImVec2 a, ImVec2 b) {
     ImU32 border = picked ? accent(1.f) : m->enabled() ? accent(0.45f) : rgba(hairline, 1.f);
     d->AddRect(a, b, border, r, 0, picked ? 2.f * sc : 1.f);
 
-    float pad = 12.f * sc, px = std::max(1.f, std::round(26.f * sc / 16.f)) * 16.f, box = std::round(px + 8.f * sc);
+    float pad = 12.f * sc, px = std::round(24.f * sc), box = std::round(px + 8.f * sc);
     ImVec2 ia = snap({a.x + pad, a.y + pad});
     d->AddRectFilled(ia, ia + ImVec2{box, box}, rgba(iconBox, 1.f), 8.f * sc);
     icons::draw(d, m->icon(), snap({ia.x + (box - px) * 0.5f, ia.y + (box - px) * 0.5f}), px, usable ? 1.f : 0.45f);
 
-    float tx = ia.x + box + 10.f * sc, tw = b.x - pad - tx;
+    float fh = 28.f * sc;
+    ImVec2 fa{a.x + pad, b.y - pad - fh};
+    float tx = ia.x + box + 10.f * sc, tw = std::max(1.f, b.x - pad - tx);
+    d->PushClipRect({tx, a.y + pad * 0.5f}, {b.x - pad, std::max(a.y + pad, fa.y - 6.f * sc)}, true);
     textAt(d, fontBold, strong * sc, snap({tx, ia.y - 1.f * sc}), text(usable ? 1.f : 0.55f), m->title());
     float bs = 12.5f * sc;
     const char* blurb = usable ? i18n::tr(m->blurb().c_str()) : i18n::tr("Not available on this Minecraft version.");
     d->AddText(fontRegular, bs, snap({tx, ia.y + strong * sc + 4.f * sc}), muted(usable ? 1.f : 0.7f), blurb, nullptr, tw);
+    d->PopClipRect();
 
-    float fh = 28.f * sc;
-    ImVec2 fa{a.x + pad, b.y - pad - fh};
     ImGui::SetCursorScreenPos(fa);
     ImGui::SetNextItemAllowOverlap();
     if (ImGui::InvisibleButton("gear", {fh, fh})) selected = picked ? noPanel : index;
@@ -482,6 +501,20 @@ void rowLabel(const char* label, float height) {
 
 namespace {
 
+bool rawButton(const char* id, const char* shown) {
+    float sc = s();
+    ImVec2 box = buttonSize(shown);
+    ImVec2 p = snap(ImGui::GetCursorScreenPos());
+    bool pressed = ImGui::InvisibleButton(id, box);
+    bool hovered = ImGui::IsItemHovered(), held = ImGui::IsItemActive();
+    ImDrawList* d = ImGui::GetWindowDrawList();
+    float r = 8.f * sc;
+    d->AddRectFilled(p, p + box, rgba(held ? chipHeld : hovered ? chipHover : chip, 1.f), r);
+    d->AddRect(p, p + box, rgba(hovered ? edge : hairline, 1.f), r, 0, 1.f);
+    textAt(d, fontRegular, note * sc, snap({p.x + 14.f * sc, p.y + 7.f * sc}), text(hovered ? 1.f : 0.9f), shown);
+    return pressed;
+}
+
 bool buttonRow(const char* label, const char* action) {
     float width = ImGui::GetContentRegionAvail().x;
     ImVec2 p = ImGui::GetCursorScreenPos();
@@ -489,6 +522,15 @@ bool buttonRow(const char* label, const char* action) {
     rowLabel(label, box.y);
     ImGui::SetCursorScreenPos({p.x + width - box.x, p.y});
     return button(action);
+}
+
+bool rawButtonRow(const char* id, const char* label, const char* shown) {
+    float width = ImGui::GetContentRegionAvail().x;
+    ImVec2 p = ImGui::GetCursorScreenPos();
+    ImVec2 box = buttonSize(shown);
+    rowLabel(label, box.y);
+    ImGui::SetCursorScreenPos({p.x + width - box.x, p.y});
+    return rawButton(id, shown);
 }
 
 // each language keeps its own name, so these two have no German entry
@@ -523,7 +565,7 @@ void infoPage() {
     ImGui::Spacing();
     bool waiting = input::capturingKey();
     std::string key = waiting ? i18n::tr("Press a key …") : keyName(input::menuKey());
-    if (buttonRow("Menu key", key.c_str()) && !waiting) {
+    if (rawButtonRow("##menuKey", "Menu key", key.c_str()) && !waiting) {
         keyMessage = nullptr;
         input::captureKey(onKey);
     }
@@ -595,7 +637,7 @@ void moduleGrid(ImVec2 a, ImVec2 b) {
         ImVec2 o = ImGui::GetCursorScreenPos();
         float width = b.x - a.x - 8.f * sc, gap = 10.f * sc;
         int cols = selected == noPanel ? 3 : 2;
-        float cw = std::floor((width - gap * float(cols - 1)) / float(cols)), ch = std::round(108.f * sc);
+        float cw = std::floor((width - gap * float(cols - 1)) / float(cols)), ch = std::round(116.f * sc);
         float y = o.y;
         bool any = false;
         for (int c = 1; c < 4; c++) {
@@ -637,7 +679,7 @@ void topBar(ImVec2 a, ImVec2 b) {
 
     auto& list = modules::all();
     int on = 0;
-    for (auto* m : list) on += m->enabled();
+    for (auto* m : list) on += m->enabled() && m->available();
     std::string count = i18n::fmt("{} of {} on", on, list.size());
     float size = 12.f * sc;
     ImVec2 t = measure(fontMono, size, count);
@@ -648,22 +690,26 @@ void topBar(ImVec2 a, ImVec2 b) {
 
 }
 
+void preloadHero() {
+    auto image = decodeHeroResource();
+    std::scoped_lock g(heroLock);
+    decodedHero = std::move(image);
+    heroDecoded = true;
+}
+
 void load(float scale) {
     auto& io = ImGui::GetIO();
     if (!fontRegular) {
-        fontRegular = loadFont({L"segoeui.ttf", L"arial.ttf"});
-        fontBold = loadFont({L"seguisb.ttf", L"segoeuib.ttf", L"arialbd.ttf"});
-        if (!fontRegular) fontRegular = io.Fonts->AddFontDefaultVector();
-        if (!fontBold) fontBold = fontRegular;
-        io.FontDefault = fontRegular;
-        fontSerif = embeddedFont(1);
+        // load embedded fonts first so we never waste startup I/O parsing Segoe UI from disk unless needed
         fontBrand = embeddedFont(2);
         fontBrandBold = embeddedFont(3);
         fontMono = embeddedFont(4);
-        // the menu speaks in the loader's typefaces, Segoe UI only stands in if a resource is missing
-        if (fontBrand) fontRegular = io.FontDefault = fontBrand;
-        if (fontBrandBold) fontBold = fontBrandBold;
+        fontRegular = fontBrand ? fontBrand : loadFont({L"segoeui.ttf", L"arial.ttf"});
+        fontBold = fontBrandBold ? fontBrandBold : loadFont({L"seguisb.ttf", L"segoeuib.ttf", L"arialbd.ttf"});
+        if (!fontRegular) fontRegular = io.Fonts->AddFontDefaultVector();
+        if (!fontBold) fontBold = fontRegular;
         if (!fontMono) fontMono = fontRegular;
+        io.FontDefault = fontRegular;
     }
     ImGuiStyle style;
     style.WindowPadding = {10.f, 8.f};
@@ -825,7 +871,7 @@ bool slider(const char* label, int* value, int min, int max, const char* format)
     bool changed = false;
     float knobR = 7.f * sc;
     float left = a.x + knobR, right = a.x + width - knobR;
-    if (ImGui::IsItemActive()) {
+    if (ImGui::IsItemActive() && right > left) {
         float t = std::clamp((ImGui::GetIO().MousePos.x - left) / (right - left), 0.f, 1.f);
         int step = max - min > 400 ? 10 : 1;
         int v = min + int(std::round(t * float(max - min) / float(step))) * step;
@@ -867,9 +913,12 @@ bool sliderf(const char* label, float* value, float min, float max, float step, 
     float before = *value;
     if (ImGui::IsItemHovered() && ImGui::IsMouseDoubleClicked(0)) {
         *value = reset;
+        ImGui::ClearActiveID();
     } else if (ImGui::IsItemActive()) {
-        float t = std::clamp((ImGui::GetIO().MousePos.x - left) / (right - left), 0.f, 1.f);
-        *value = std::clamp(min + std::round(t * (max - min) / step) * step, min, max);
+        if (right > left) {
+            float t = std::clamp((ImGui::GetIO().MousePos.x - left) / (right - left), 0.f, 1.f);
+            *value = std::clamp(min + std::round(t * (max - min) / step) * step, min, max);
+        }
         fadeAsked = true;
     }
     float t = (*value - min) / std::max(step, max - min);
@@ -943,7 +992,7 @@ void notice(const char* message) {
 void pixelImage(ImDrawList* d, ImTextureID texture, ImVec2 a, ImVec2 b, float alpha) {
     auto& io = ImGui::GetPlatformIO();
     if (io.DrawCallback_SetSamplerNearest) d->AddCallback(io.DrawCallback_SetSamplerNearest, nullptr);
-    d->AddImage(texture, a, b, {0, 0}, {1, 1}, IM_COL32(255, 255, 255, int(255.f * std::clamp(alpha, 0.f, 1.f))));
+    d->AddImage(texture, a, b, {0, 0}, {1, 1}, rgba(0xFFFFFF, alpha));
     if (io.DrawCallback_SetSamplerLinear) d->AddCallback(io.DrawCallback_SetSamplerLinear, nullptr);
 }
 
@@ -993,16 +1042,26 @@ void welcome(float alpha, float left) {
     if (left > 0.f) d->AddRectFilled({x0, b.y - 3.f * sc}, {x0 + (x1 - x0) * left, b.y - 1.f * sc}, accent(alpha), 1.f * sc);
 }
 
-void menu(float alpha) {
+void menu(float openAlpha) {
     float sc = s();
     auto& io = ImGui::GetIO();
     fade = fadeAsked ? std::max(0.18f, fade - io.DeltaTime / 0.15f) : std::min(1.f, fade + io.DeltaTime / 0.15f);
     fadeAsked = false;
-    alpha *= fade;
+    float alpha = openAlpha * fade;
     auto& list = modules::all();
     if (selected >= int(list.size())) selected = noPanel;
-    ImVec2 size{std::round(1180.f * sc), std::round(640.f * sc)};
-    ImVec2 pos = snap({(io.DisplaySize.x - size.x) * 0.5f, (io.DisplaySize.y - size.y) * 0.5f + (1.f - alpha) * 16.f * sc});
+    static int prevSelected = noPanel;
+    if (prevSelected == infoPanel && selected != infoPanel) {
+        input::captureKey(nullptr);
+        pickedKey.store(-1);
+        keyMessage = nullptr;
+    }
+    prevSelected = selected;
+    float maxW = std::max(320.f, io.DisplaySize.x - 24.f * sc);
+    float maxH = std::max(240.f, io.DisplaySize.y - 24.f * sc);
+    ImVec2 size{std::min(std::round(1180.f * sc), maxW), std::min(std::round(640.f * sc), maxH)};
+    // position slide uses openAlpha only so fading the menu during slider drags never shifts the window
+    ImVec2 pos = snap({(io.DisplaySize.x - size.x) * 0.5f, (io.DisplaySize.y - size.y) * 0.5f + (1.f - openAlpha) * 16.f * sc});
     ImGui::PushStyleVar(ImGuiStyleVar_Alpha, alpha);
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, {0.f, 0.f});
     ImGui::SetNextWindowPos(pos, ImGuiCond_Always);
@@ -1014,7 +1073,8 @@ void menu(float alpha) {
     if (shown) {
         ImDrawList* d = ImGui::GetWindowDrawList();
         ImVec2 p = ImGui::GetWindowPos(), q = p + size;
-        float rounding = 12.f * sc, sideW = std::round(212.f * sc);
+        float fit = std::min(1.f, size.x / std::max(1.f, 1180.f * sc));
+        float rounding = 12.f * sc, sideW = std::round(212.f * sc * fit);
         d->AddRectFilled(p, q, panel(1.f), rounding);
         sidebar(p, {p.x + sideW, q.y}, rounding);
         d->AddRect(p, q, line(1.f), rounding, 0, 1.f);
@@ -1023,7 +1083,7 @@ void menu(float alpha) {
         topBar({left, p.y}, {right, top});
         float gridRight = right;
         if (selected != noPanel) {
-            float panelW = std::round(440.f * sc);
+            float panelW = std::round(440.f * sc * fit);
             gridRight = right - panelW - 16.f * sc;
             sidePanel(snap({right - panelW, top}), snap({right, q.y - 20.f * sc}));
         }
@@ -1034,6 +1094,7 @@ void menu(float alpha) {
 }
 
 void unload() {
+    heroTried = false;
     if (!hero) return;
     ImGui::UnregisterUserTexture(hero);
     IM_DELETE(hero);
@@ -1088,6 +1149,7 @@ static const i18n::Entry german[] = {
     {"{} of {} found", "{} von {} gefunden"},
     {"{} of {} found (from {})", "{} von {} gefunden (Stand {})"},
     {"Signatures", "Signaturen"},
+    {"signatures", "Signaturen"},
     {"Input", "Eingabe"},
     {"GameInput, blocked in the menu", "GameInput, im Menü gesperrt"},
     {"Window messages", "Fenster-Nachrichten"},

@@ -1,4 +1,5 @@
 #include "Anchor.hpp"
+#include "core/Client.hpp"
 #include "core/Lang.hpp"
 #include "core/Log.hpp"
 #include "game/Equipment.hpp"
@@ -88,10 +89,18 @@ bool AnchorCharge::stray(uintptr_t player, uintptr_t block, int charge) const {
 
 bool AnchorCharge::available() const { return world::blocksReadable(); }
 
-void AnchorCharge::onDisable() { input::holdUse(false); }
+bool AnchorCharge::draws() const { return fade_ > 0.f || current() >= 0; }
+
+void AnchorCharge::onDisable() {
+    input::holdUse(false);
+    charge_ = -1;
+    seen_ = 0;
+    close_ = false;
+    fade_ = 0.f;
+}
 
 void AnchorCharge::tick(uintptr_t player) {
-    if (!enabled()) return;
+    if (!enabled() || client::unloading()) return;
     int id = sigs::offset("state.anchorCharge");
     world::BlockPos pos;
     uintptr_t block = id >= 0 ? world::targetBlock(player, pos) : 0;
@@ -198,7 +207,7 @@ void AnchorCharge::drawSettings() {
         settings()["blast"] = blast;
         saved();
     }
-    if (warn_) theme::hint("The edge turns red when a charged anchor would hit you hard. Not in the Nether, where anchors don't explode.");
+    if (warn_) theme::hint("The edge turns red when a charged anchor is within blast range.");
     bool guard = guard_;
     bool guardable = world::blocksReadable();
     if (theme::toggleRow("Glowstone only on anchors", guard, guardable)) {
@@ -248,8 +257,8 @@ static const i18n::Entry german[] = {
     {"Warn when I'm too close", "Warnen, wenn ich zu nah bin"},
     {"Too close below", "Zu nah unter"},
     {"%d blocks", "%d Blöcke"},
-    {"The edge turns red when a charged anchor would hit you hard. Not in the Nether, where anchors don't explode.",
-     "Der Rand wird rot, wenn ein geladener Anker dich hart treffen würde. Nicht im Nether, dort explodieren Anker nicht."},
+    {"The edge turns red when a charged anchor is within blast range.",
+     "Der Rand wird rot, wenn ein geladener Anker in Explosionsreichweite ist."},
     {"Too close", "Zu nah"},
     {"Glowstone only on anchors", "Glowstone nur auf Anker"},
     {"With glowstone in hand, the right mouse button does nothing unless you aim at an anchor, as if you "

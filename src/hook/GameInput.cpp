@@ -1,6 +1,8 @@
 #include "GameInput.hpp"
 #include "Hook.hpp"
 #include "Input.hpp"
+#include "core/Client.hpp"
+#include "core/Guard.hpp"
 #include "core/Log.hpp"
 #include "ui/Ui.hpp"
 
@@ -87,6 +89,7 @@ struct Nest {
 ULONG release(void* o) { return reinterpret_cast<RefFn>(hook::vfunc(o, 2))(o); }
 
 const Known* knownOf(void* self) {
+    if (!self) return nullptr;
     void** vt = *static_cast<void***>(self);
     int n = knownCount.load(std::memory_order_acquire);
     for (int i = 0; i < n; i++)
@@ -97,17 +100,28 @@ const Known* knownOf(void* self) {
 std::mutex keyLock;
 std::bitset<256> stale;
 bool keysBlocked = false;
+std::atomic<bool> keyFilterActive{false};
+std::atomic<int> cachedMenuVk{0};
+std::atomic<UINT> cachedMenuScan{0};
 
 // The menu key belongs to Facet: Right Shift is also a sneak key, and the game reads it here before Facet's
 // poll has opened the menu. Matched by scan code as well, in case the reading carries the generic VK_SHIFT.
 bool menuKey(const KeyState& k) {
     int vk = input::menuKey();
     if (k.virtualKey == vk) return true;
-    UINT scan = MapVirtualKeyW(UINT(vk), MAPVK_VK_TO_VSC_EX);
+    UINT scan = cachedMenuScan.load(std::memory_order_relaxed);
+    if (cachedMenuVk.load(std::memory_order_relaxed) != vk) {
+        scan = MapVirtualKeyW(UINT(vk), MAPVK_VK_TO_VSC_EX);
+        cachedMenuScan.store(scan, std::memory_order_relaxed);
+        cachedMenuVk.store(vk, std::memory_order_relaxed);
+    }
     return scan && k.scanCode == scan;
 }
 
 uint32_t dropMenuKey(KeyState* keys, uint32_t n) {
+    // leave the menu key alone on game screens / chat and while typing in an overlay text field
+    bool eatMenuKey = ui::menuOpen() ? !ui::typing() : input::gameMouse();
+    if (!eatMenuKey) return n;
     uint32_t w = 0;
     for (uint32_t i = 0; i < n; i++)
         if (!menuKey(keys[i])) keys[w++] = keys[i];
@@ -119,6 +133,7 @@ uint32_t filter(KeyState* keys, uint32_t n) {
     std::scoped_lock g(keyLock);
     if (ui::capturing()) {
         keysBlocked = true;
+        keyFilterActive.store(true, std::memory_order_release);
         return 0;
     }
     n = dropMenuKey(keys, n);
@@ -129,7 +144,10 @@ uint32_t filter(KeyState* keys, uint32_t n) {
         stale = present;
     }
     stale &= present;
-    if (stale.none()) return n;
+    if (stale.none()) {
+        keyFilterActive.store(false, std::memory_order_release);
+        return n;
+    }
     uint32_t w = 0;
     for (uint32_t i = 0; i < n; i++)
         if (!stale[keys[i].virtualKey]) keys[w++] = keys[i];
@@ -138,25 +156,40 @@ uint32_t filter(KeyState* keys, uint32_t n) {
 
 uint32_t onKeys(int slot, void* self, uint32_t max, KeyState* out) {
     auto original = reinterpret_cast<KeysFn>(originals[slot]);
-    if (depth || !out) return original(self, max, out);
+    if (depth || !out || !self) return original(self, max, out);
     Nest nest;
-    KeyState keys[maxKeys];
-    uint32_t n = std::min<uint32_t>(original(self, maxKeys, keys), maxKeys);
-    n = std::min(filter(keys, n), max);
-    std::memcpy(out, keys, n * sizeof(KeyState));
-    return n;
+    uint32_t result = 0;
+    bool ok = guard::call("gameinput keys", [&] {
+        KeyState keys[maxKeys];
+        uint32_t n = std::min<uint32_t>(original(self, maxKeys, keys), maxKeys);
+        n = std::min(filter(keys, n), max);
+        std::memcpy(out, keys, n * sizeof(KeyState));
+        result = n;
+    });
+    return ok ? result : 0;
 }
 
 uint32_t onCount(int slot, void* self) {
     auto original = reinterpret_cast<CountFn>(originals[slot]);
-    if (depth) return original(self);
-    const Known* k = knownOf(self);
-    if (!k) return original(self);
+    if (depth || !self) return original(self);
+    if (!ui::capturing() && !keyFilterActive.load(std::memory_order_acquire)) {
+        uint32_t rawCount = original(self);
+        if (rawCount == 0) return 0;
+    }
     Nest nest;
-    KeyState keys[maxKeys];
-    auto read = reinterpret_cast<KeysFn>(hook::vfunc(self, k->layout->keys));
-    uint32_t n = std::min<uint32_t>(read(self, maxKeys, keys), maxKeys);
-    return filter(keys, n);
+    uint32_t result = 0;
+    bool ok = guard::call("gameinput count", [&] {
+        const Known* k = knownOf(self);
+        if (!k) {
+            result = original(self);
+            return;
+        }
+        KeyState keys[maxKeys];
+        auto read = reinterpret_cast<KeysFn>(hook::vfunc(self, k->layout->keys));
+        uint32_t n = std::min<uint32_t>(read(self, maxKeys, keys), maxKeys);
+        result = filter(keys, n);
+    });
+    return ok ? result : 0;
 }
 
 std::mutex mouseLock;
@@ -207,54 +240,84 @@ Track& trackOf(void* device) {
 // GameInputMouseButtons: left 1, right 2, middle 4
 constexpr uint32_t rightButton = 2;
 
+bool hasOffsetLocked() {
+    for (auto& t : tracks)
+        for (int i = 0; t.primed && i < 4; i++)
+            if (t.shown[i] != t.raw[i]) return true;
+    return false;
+}
+
 bool onMouse(int slot, void* self, uint8_t* state) {
     auto original = reinterpret_cast<MouseFn>(originals[slot]);
     bool blocked = ui::capturing();
     bool hold = !blocked && !depth && input::holdingUse();
-    if (depth || (!blocked && !hold && !adjusting.load(std::memory_order_acquire))) return original(self, state);
+    if (depth || !self || (!blocked && !hold && !adjusting.load(std::memory_order_acquire))) return original(self, state);
     Nest nest;
     bool ok = original(self, state);
     if (!ok || !state) return ok;
-    if (hold) *reinterpret_cast<uint32_t*>(state) &= ~rightButton;
-    if (!blocked && !adjusting.load(std::memory_order_acquire)) return ok;
-    const Known* k = knownOf(self);
-    if (!k) return ok;
-    void* device = deviceOf(self, k);
-    // on the game's own screens the mouse does not turn the camera, so the menu's share can go there unseen
-    bool settle = !blocked && offset() && input::gameScreen();
-    std::scoped_lock g(mouseLock);
-    if (blocked) adjusting = true;
-    Track& t = trackOf(device);
-    auto* buttons = reinterpret_cast<uint32_t*>(state);
-    int64_t* v[4] = {reinterpret_cast<int64_t*>(state + 8), reinterpret_cast<int64_t*>(state + 16),
-                     reinterpret_cast<int64_t*>(state + k->layout->wheel), reinterpret_cast<int64_t*>(state + k->layout->wheel + 8)};
-    if (!t.primed) {
-        t.primed = true;
-        for (int i = 0; i < 4; i++) t.shown[i] = t.raw[i] = *v[i];
-    }
-    for (int i = 0; i < 4; i++) {
-        int64_t delta = *v[i] - t.raw[i];
-        t.raw[i] = *v[i];
-        if (!blocked) t.shown[i] += delta;
-        if (settle) t.shown[i] = t.raw[i];
-        *v[i] = t.shown[i];
-    }
-    if (blocked) {
-        t.blockedBefore = true;
-        *buttons = 0;
-        return ok;
-    }
-    if (t.blockedBefore) {
-        t.blockedBefore = false;
-        t.staleButtons = *buttons;
-    }
-    t.staleButtons &= *buttons;
-    *buttons &= ~t.staleButtons;
-    if (settled()) {
-        // fresh tracks next time, primed at the reading the menu opens on, so that moment shows no jump
-        for (auto& each : tracks) each = Track{};
-        adjusting = false;
-    }
+    guard::call("gameinput mouse", [&] {
+        if (hold) *reinterpret_cast<uint32_t*>(state) &= ~rightButton;
+        if (!blocked && !adjusting.load(std::memory_order_acquire)) return;
+        const Known* k = knownOf(self);
+        if (!k) return;
+        void* device = deviceOf(self, k);
+        // read caller memory before taking mouseLock so a fault never skips unlocking
+        uint32_t curButtons = *reinterpret_cast<uint32_t*>(state);
+        int64_t curV[4] = {
+            *reinterpret_cast<int64_t*>(state + 8),
+            *reinterpret_cast<int64_t*>(state + 16),
+            *reinterpret_cast<int64_t*>(state + k->layout->wheel),
+            *reinterpret_cast<int64_t*>(state + k->layout->wheel + 8),
+        };
+        // on the game's own screens the mouse does not turn the camera, so the menu's share can go there unseen
+        bool screenReady = !blocked && input::gameScreen();
+        uint32_t outButtons = curButtons;
+        int64_t outV[4]{};
+        {
+            std::scoped_lock g(mouseLock);
+            if (blocked) adjusting = true;
+            bool settle = screenReady && hasOffsetLocked();
+            if (settle) {
+                for (auto& each : tracks) each = Track{};
+                adjusting = false;
+                for (int i = 0; i < 4; i++) outV[i] = curV[i];
+                outButtons = curButtons;
+            } else {
+                Track& t = trackOf(device);
+                if (!t.primed) {
+                    t.primed = true;
+                    for (int i = 0; i < 4; i++) t.shown[i] = t.raw[i] = curV[i];
+                }
+                for (int i = 0; i < 4; i++) {
+                    int64_t delta = curV[i] - t.raw[i];
+                    t.raw[i] = curV[i];
+                    if (!blocked) t.shown[i] += delta;
+                    outV[i] = t.shown[i];
+                }
+                if (blocked) {
+                    t.blockedBefore = true;
+                    outButtons = 0;
+                } else {
+                    if (t.blockedBefore) {
+                        t.blockedBefore = false;
+                        t.staleButtons = curButtons;
+                    }
+                    t.staleButtons &= curButtons;
+                    outButtons = curButtons & ~t.staleButtons;
+                    if (settled()) {
+                        // fresh tracks next time, primed at the reading the menu opens on, so that moment shows no jump
+                        for (auto& each : tracks) each = Track{};
+                        adjusting = false;
+                    }
+                }
+            }
+        }
+        *reinterpret_cast<uint32_t*>(state) = outButtons;
+        *reinterpret_cast<int64_t*>(state + 8) = outV[0];
+        *reinterpret_cast<int64_t*>(state + 16) = outV[1];
+        *reinterpret_cast<int64_t*>(state + k->layout->wheel) = outV[2];
+        *reinterpret_cast<int64_t*>(state + k->layout->wheel + 8) = outV[3];
+    });
     return ok;
 }
 
@@ -293,30 +356,35 @@ bool hookOnce(void* target, Role role, const char* api) {
     int slot = hookCount;
     static const char* names[] = {"GetKeyCount", "GetKeyState", "GetMouseState"};
     std::string name = std::string("GameInput ") + api + " " + names[role];
-    if (!hook::create(name.c_str(), target, detours[role * maxHooks + slot], &originals[slot])) return false;
+    if (!hook::install(name.c_str(), target, detours[role * maxHooks + slot], &originals[slot])) return false;
     targets[slot] = target;
     hookCount++;
     return true;
 }
 
 bool study(void* gi, unsigned kind, const Api& api) {
-    void* reading = nullptr;
-    auto current = reinterpret_cast<CurrentFn>(hook::vfunc(gi, currentReadingSlot));
-    if (FAILED(current(gi, kind, nullptr, &reading)) || !reading) return false;
-    void** vt = *static_cast<void***>(reading);
-    bool fresh = true;
-    int n = knownCount.load();
-    for (int i = 0; i < n; i++)
-        if (known[i].vtable == vt) fresh = false;
-    bool ok = true;
-    if (fresh && n < int(known.size())) {
-        known[n] = {vt, api.layout};
-        knownCount.store(n + 1, std::memory_order_release);
-        const Layout& l = *api.layout;
-        ok = hookOnce(vt[l.count], RoleCount, api.name) && hookOnce(vt[l.keys], RoleKeys, api.name) &&
-             hookOnce(vt[l.mouse], RoleMouse, api.name);
-    }
-    release(reading);
+    bool ok = false;
+    guard::call("gameinput study", [&] {
+        void* reading = nullptr;
+        auto current = reinterpret_cast<CurrentFn>(hook::vfunc(gi, currentReadingSlot));
+        if (FAILED(current(gi, kind, nullptr, &reading)) || !reading) return;
+        void** vt = *static_cast<void***>(reading);
+        bool fresh = true;
+        int n = knownCount.load();
+        for (int i = 0; i < n; i++)
+            if (known[i].vtable == vt) fresh = false;
+        ok = true;
+        if (fresh && n < int(known.size())) {
+            const Layout& l = *api.layout;
+            known[n] = {vt, api.layout};
+            knownCount.store(n + 1, std::memory_order_release);
+            bool a = hookOnce(vt[l.count], RoleCount, api.name);
+            bool b = hookOnce(vt[l.keys], RoleKeys, api.name);
+            bool c = hookOnce(vt[l.mouse], RoleMouse, api.name);
+            ok = a && b && c;
+        }
+        release(reading);
+    });
     return ok;
 }
 
@@ -326,27 +394,31 @@ HMODULE runtime() {
 }
 
 bool attach() {
+    if (client::unloading()) return false;
     HMODULE m = runtime();
     if (!m) return false;
-    auto init = reinterpret_cast<InitFn>(GetProcAddress(m, "GameInputInitialize"));
-    auto create = reinterpret_cast<CreateFn>(GetProcAddress(m, "GameInputCreate"));
-    void* root = nullptr;
-    if (!init && (!create || FAILED(create(&root)) || !root)) return false;
-    bool keyboard = false, mouse = false;
-    for (auto& api : apis) {
-        void* gi = nullptr;
-        if (init) init(api.iid, &gi);
-        else reinterpret_cast<QueryFn>(hook::vfunc(root, 0))(root, api.iid, &gi);
-        if (!gi) continue;
-        keyboard |= study(gi, kindKeyboard, api);
-        mouse |= study(gi, kindMouse, api);
-        release(gi);
-    }
-    if (root) release(root);
-    if (!keyboard || !mouse) return false;
-    hook::enableAll();
-    logger::info("gameinput: {} hooks, the menu blocks keyboard and mouse", hookCount);
-    return true;
+    bool attached = false;
+    guard::call("gameinput attach", [&] {
+        auto init = reinterpret_cast<InitFn>(GetProcAddress(m, "GameInputInitialize"));
+        auto create = reinterpret_cast<CreateFn>(GetProcAddress(m, "GameInputCreate"));
+        void* root = nullptr;
+        if (!init && (!create || FAILED(create(&root)) || !root)) return;
+        bool keyboard = false, mouse = false;
+        for (auto& api : apis) {
+            void* gi = nullptr;
+            if (init) init(api.iid, &gi);
+            else reinterpret_cast<QueryFn>(hook::vfunc(root, 0))(root, api.iid, &gi);
+            if (!gi) continue;
+            keyboard |= study(gi, kindKeyboard, api);
+            mouse |= study(gi, kindMouse, api);
+            release(gi);
+        }
+        if (root) release(root);
+        if (!keyboard || !mouse) return;
+        logger::info("gameinput: {} hooks, the menu blocks keyboard and mouse", hookCount);
+        attached = true;
+    });
+    return attached;
 }
 
 }
@@ -372,10 +444,7 @@ bool active() { return phase == Phase::Hooked; }
 
 bool offset() {
     std::scoped_lock g(mouseLock);
-    for (auto& t : tracks)
-        for (int i = 0; t.primed && i < 4; i++)
-            if (t.shown[i] != t.raw[i]) return true;
-    return false;
+    return hasOffsetLocked();
 }
 
 }

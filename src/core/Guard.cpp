@@ -4,6 +4,7 @@
 
 #include <windows.h>
 
+#include <algorithm>
 #include <atomic>
 #include <format>
 
@@ -11,8 +12,10 @@ namespace guard {
 
 static thread_local bool failed = false;
 static PVOID netHandle = nullptr;
-static HMODULE self = nullptr;
+static uintptr_t selfBase = 0;
+static uintptr_t selfEnd = 0;
 static std::atomic<int> faults{0};
+static std::atomic<int> netFaults{0};
 
 void report(const char* where, const char* what) {
     failed = true;
@@ -20,6 +23,10 @@ void report(const char* where, const char* what) {
 }
 
 #ifdef _MSC_VER
+static thread_local int guardedDepth = 0;
+
+bool trapping() { return true; }
+
 static int filter(unsigned code, const char* where) {
     report(where, std::format("exception 0x{:08X}", code).c_str());
     return EXCEPTION_EXECUTE_HANDLER;
@@ -30,11 +37,13 @@ bool run(const char* where, void (*fn)(void*), void* ctx) {
     bool outer = failed;
     failed = false;
     bool ok = true;
+    guardedDepth++;
     __try {
         fn(ctx);
     } __except (filter(GetExceptionCode(), where)) {
         ok = false;
     }
+    guardedDepth--;
     ok = ok && !failed;
     failed = outer;
     return ok;
@@ -52,6 +61,7 @@ struct Trap {
 
 static DWORD slot = TLS_OUT_OF_INDEXES;
 static PVOID trapHandle = nullptr;
+static std::atomic<int> activeTraps{0};
 
 [[noreturn]] static void escape(Trap* t) { __builtin_longjmp(t->buf, 1); }
 
@@ -92,19 +102,32 @@ static void installTrap() {
 static void removeTrap() {
     if (trapHandle) RemoveVectoredExceptionHandler(trapHandle);
     trapHandle = nullptr;
+    if (slot != TLS_OUT_OF_INDEXES && activeTraps.load() == 0) {
+        TlsFree(slot);
+        slot = TLS_OUT_OF_INDEXES;
+    }
 }
 
 __attribute__((noinline)) DWORD attempt(void (*fn)(void*), void* ctx) {
-    if (!trapHandle) {
+    if (!trapHandle || slot == TLS_OUT_OF_INDEXES) {
         fn(ctx);
         return 0;
     }
+    struct ActiveScope {
+        ActiveScope() { activeTraps.fetch_add(1, std::memory_order_relaxed); }
+        ~ActiveScope() { activeTraps.fetch_sub(1, std::memory_order_relaxed); }
+    } active;
     Trap t{};
     t.prev = static_cast<Trap*>(TlsGetValue(slot));
     if (__builtin_setjmp(t.buf)) return t.code ? t.code : 1;
+    struct Restore {
+        Trap* prev;
+        ~Restore() {
+            if (slot != TLS_OUT_OF_INDEXES) TlsSetValue(slot, prev);
+        }
+    } restore{t.prev};
     TlsSetValue(slot, &t);
     fn(ctx);
-    TlsSetValue(slot, t.prev);
     return 0;
 }
 
@@ -121,20 +144,22 @@ bool run(const char* where, void (*fn)(void*), void* ctx) {
 }
 #endif
 
-static std::string callers(uintptr_t sp) {
-    auto base = reinterpret_cast<uintptr_t>(self);
-    auto* dos = reinterpret_cast<IMAGE_DOS_HEADER*>(base);
-    auto* nt = reinterpret_cast<IMAGE_NT_HEADERS*>(base + dos->e_lfanew);
-    uintptr_t end = base + nt->OptionalHeader.SizeOfImage;
-    auto top = reinterpret_cast<uintptr_t>(reinterpret_cast<NT_TIB*>(NtCurrentTeb())->StackBase);
-    std::string out;
+static int collectCallers(uintptr_t sp, uintptr_t (&offsets)[8]) {
+    if (!selfBase || selfEnd <= selfBase) return 0;
+    auto* tib = reinterpret_cast<NT_TIB*>(NtCurrentTeb());
+    auto low = reinterpret_cast<uintptr_t>(tib->StackLimit);
+    auto top = reinterpret_cast<uintptr_t>(tib->StackBase);
+    if (sp < low || sp >= top) return 0;
     int found = 0;
-    for (uintptr_t p = sp & ~uintptr_t(7); p + 8 <= top && p < sp + 0x4000 && found < 8; p += 8) {
+    uintptr_t p = sp & ~uintptr_t(7);
+    if (p < low) p += 8;
+    uintptr_t limit = std::min(top, p + 0x4000);
+    for (; p + sizeof(uintptr_t) <= limit && found < 8; p += sizeof(uintptr_t)) {
         uintptr_t v = *reinterpret_cast<uintptr_t*>(p);
-        if (v <= base + 0x1000 || v >= end) continue;
-        out += std::format("{}facet+0x{:X}", found++ ? " " : "", v - base);
+        if (v <= selfBase + 0x1000 || v >= selfEnd) continue;
+        offsets[found++] = v - selfBase;
     }
-    return out;
+    return found;
 }
 
 // Only logs. Faults that start in Facet's code are written down so a test log shows where; the game's own
@@ -142,24 +167,45 @@ static std::string callers(uintptr_t sp) {
 static LONG CALLBACK net(EXCEPTION_POINTERS* info) {
     thread_local bool handling = false;
     auto code = info->ExceptionRecord->ExceptionCode;
-    if (handling || mem::probing || (code != EXCEPTION_ACCESS_VIOLATION && code != EXCEPTION_ILLEGAL_INSTRUCTION))
+    if (handling || mem::probing || netFaults.load(std::memory_order_relaxed) >= 8 ||
+        (code != EXCEPTION_ACCESS_VIOLATION && code != EXCEPTION_ILLEGAL_INSTRUCTION))
         return EXCEPTION_CONTINUE_SEARCH;
+#ifdef _MSC_VER
+    if (guardedDepth > 0) return EXCEPTION_CONTINUE_SEARCH;
+#endif
     handling = true;
+    struct Reset {
+        bool& f;
+        ~Reset() { f = false; }
+    } reset{handling};
     auto at = reinterpret_cast<uintptr_t>(info->ExceptionRecord->ExceptionAddress);
-    HMODULE owner = nullptr;
-    GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                       reinterpret_cast<LPCWSTR>(at), &owner);
-    std::string trail = callers(info->ContextRecord->Rsp);
-    if ((owner == self || !trail.empty()) && faults++ < 8)
-        logger::error("fault 0x{:08X} at 0x{:X} ({}), called from {}", unsigned(code), at, owner == self ? "facet" : "game",
+    bool inSelf = selfBase && at >= selfBase && at < selfEnd;
+    uintptr_t offsets[8]{};
+    int count = collectCallers(info->ContextRecord->Rsp, offsets);
+    if ((inSelf || count > 0) && netFaults.fetch_add(1, std::memory_order_relaxed) < 8) {
+        std::string trail;
+        for (int i = 0; i < count; i++) trail += std::format("{}facet+0x{:X}", i ? " " : "", offsets[i]);
+        logger::error("fault 0x{:08X} at 0x{:X} ({}), called from {}", unsigned(code), at, inSelf ? "facet" : "game",
                       trail.empty() ? "-" : trail);
-    handling = false;
+    }
     return EXCEPTION_CONTINUE_SEARCH;
 }
 
 void installNet() {
-    GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                       reinterpret_cast<LPCWSTR>(&installNet), &self);
+    HMODULE self = nullptr;
+    if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                           reinterpret_cast<LPCWSTR>(&installNet), &self) &&
+        self) {
+        auto base = reinterpret_cast<uintptr_t>(self);
+        auto* dos = reinterpret_cast<IMAGE_DOS_HEADER*>(base);
+        if (dos->e_magic == IMAGE_DOS_SIGNATURE && dos->e_lfanew > 0 && dos->e_lfanew < 0x10000) {
+            auto* nt = reinterpret_cast<IMAGE_NT_HEADERS*>(base + dos->e_lfanew);
+            if (nt->Signature == IMAGE_NT_SIGNATURE) {
+                selfBase = base;
+                selfEnd = base + nt->OptionalHeader.SizeOfImage;
+            }
+        }
+    }
     netHandle = AddVectoredExceptionHandler(1, net);
 #ifndef _MSC_VER
     // registered after the net and first in line, so a fault inside a guarded call is taken back before it is logged

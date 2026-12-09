@@ -77,7 +77,7 @@ int slotStride(uintptr_t container, int at, int count) {
 }
 
 // Validate the two hand slots against the local player's armor slots, which may include a fifth body slot.
-bool learnSlots(uintptr_t component) {
+bool learnSlots(uintptr_t component, Items& out) {
     int handAt = sigs::offset("equipment.hand"), armorAt = sigs::offset("equipment.armor");
     if (handAt < 0 || armorAt < 0) return false;
     uintptr_t hand = mem::pointer(component + handAt);
@@ -95,14 +95,14 @@ bool learnSlots(uintptr_t component) {
     if (found < 0) return false;
     if (found != want) logger::info("equipment: hand slots found at +0x{:X} instead of +0x{:X}", found, want);
     logger::info("equipment: item stack is 0x{:X} bytes", stride);
-    items.at = found;
-    items.stride = stride;
+    out.at = found;
+    out.stride = stride;
     return true;
 }
 
 // The component holds one unique_ptr<SimpleContainer> per equipment group (hand, armor, body), so its size moves
 // when Mojang adds a group. A wrong size lands on another entity's component, which is why it is checked here.
-bool learn(const game::Ref& player) {
+bool learn(const game::Ref& player, Items& out) {
     auto l = ecs::layout();
     if (!l.ok()) return false;
     uintptr_t pool = ecs::pool(l, player.registry, equipmentComponent);
@@ -112,9 +112,9 @@ bool learn(const game::Ref& player) {
         if (size <= 0 || std::find(tried, tried + count, size) != tried + count) continue;
         tried[count++] = size;
         uintptr_t component = ecs::component(l, pool, player.id, size);
-        if (component && learnSlots(component)) {
+        if (component && learnSlots(component, out)) {
             if (size != want) logger::info("equipment: component is {} bytes, not {}", size, want);
-            items.component = size;
+            out.component = size;
             return true;
         }
     }
@@ -137,14 +137,19 @@ std::string itemId(uintptr_t item) {
     uintptr_t s = item + at;
     uint64_t hash = 0;
     if (!mem::read(s - 8, hash)) return {};
-    std::scoped_lock g(nameLock);
-    if (auto it = names.find(item); it != names.end() && it->second.hash == hash) return it->second.id;
+    {
+        std::scoped_lock g(nameLock);
+        if (auto it = names.find(item); it != names.end() && it->second.hash == hash) return it->second.id;
+    }
     size_t size = mem::get<size_t>(s + 0x10, 0), cap = mem::get<size_t>(s + 0x18, 0);
     if (size == 0 || size > 96 || cap < size) return {};
     std::string name(size, '\0');
     if (!mem::readBytes(cap >= 16 ? mem::pointer(s) : s, name.data(), size)) return {};
-    if (names.size() > 4096) names.clear();
-    names[item] = {hash, name};
+    {
+        std::scoped_lock g(nameLock);
+        if (names.size() > 4096) names.clear();
+        names[item] = {hash, name};
+    }
     return name;
 }
 
@@ -179,7 +184,8 @@ std::vector<Player> playersNear(const game::Ref& self, float range) {
     int typeStride = sigs::offset("ActorTypeComponent"), shapeStride = sigs::offset("AABBShapeComponent"), player = sigs::offset("type.player");
     uintptr_t b = mem::pointer(pool + packed), e = mem::pointer(pool + packed + 8);
     if (!pool || !shapes || player < 0 || !b || e < b || (e - b) / 4 > 8192) return out;
-    std::vector<uint32_t> ids((e - b) / 4);
+    thread_local std::vector<uint32_t> ids;
+    ids.resize((e - b) / 4);
     if (ids.empty() || !mem::readBytes(b, ids.data(), ids.size() * 4)) return out;
     // the pools and strides are looked up once: this runs every tick over every actor the client knows
     for (uint32_t id : ids) {
@@ -198,12 +204,33 @@ std::vector<Player> playersNear(const game::Ref& self, float range) {
 
 bool ready(const game::Ref& self) {
     if (broken || !self.registry) return false;
-    std::scoped_lock g(itemsLock);
-    if (items.at >= 0) return true;
-    if (learn(self)) return true;
-    if (--attemptsLeft > 0) return false;
-    broken = true;
-    logger::warn("equipment: hand slots not found, enemy totem and offhand warning stay grey");
+    {
+        std::scoped_lock g(itemsLock);
+        if (items.at >= 0) return true;
+    }
+    // learn() touches game memory and logs, so it runs without holding itemsLock
+    Items found;
+    if (learn(self, found)) {
+        std::scoped_lock g(itemsLock);
+        if (items.at < 0) items = found;
+        return true;
+    }
+    bool failedNow = false;
+    {
+        std::scoped_lock g(itemsLock);
+        if (items.at >= 0) return true;
+        // multiple modules query ready() in the same tick; count at most one attempt per tick
+        static ULONGLONG lastAttempt = 0;
+        ULONGLONG now = GetTickCount64();
+        if (now - lastAttempt >= 25) {
+            lastAttempt = now;
+            if (--attemptsLeft <= 0) {
+                broken = true;
+                failedNow = true;
+            }
+        }
+    }
+    if (failedNow) logger::warn("equipment: hand slots not found, enemy totem and offhand warning stay grey");
     return false;
 }
 

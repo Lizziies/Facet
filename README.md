@@ -4,73 +4,73 @@
 
 # Facet
 
-Facet ist ein kleiner Crystal-PvP-Zusatz für Minecraft Bedrock (Windows). Er läuft neben OderSo und kümmert sich vor allem um Crystal-Kram, den OderSo nicht hat. Er nimmt keine von OderSos Tasten und doppelt nur ein Modul mit Absicht: das Fadenkreuz.
+Facet is a small Crystal PvP add-on for Minecraft Bedrock on Windows. It runs alongside OderSo and focuses on crystal features that OderSo doesn't have. It avoids OderSo's keybinds. The custom crosshair is the one intentional overlap.
 
-Alles ist legit: kein Auto-Totem, kein Auto-Crystal, kein Autoklicker, keine Reach. Facet schickt nichts an den Server, was das normale Spiel nicht auch schicken würde.
+Facet has no auto-totem, auto-crystal, autoclicker, or reach features. It sends only what the vanilla client would send to the server.
 
-## Module
+## Modules
 
-**Crystal Optimizer**: Wenn du einen Crystal schlägst, verschwindet er bei dir sofort, statt erst nach der Antwort vom Server. Dein nächster Rechtsklick trifft dann direkt den freien Obsidian, und du crystallst um deinen Ping schneller. Entfernt der Server den Crystal doch nicht, kommt er nach der eingestellten Wartezeit zurück (Standard 400 ms, etwas mehr als dein Ping ist gut).
+**Crystal Optimizer** hides a crystal on your screen as soon as you hit it. Your next right-click can target the exposed obsidian about one ping sooner. If the server keeps the crystal in place, it reappears after the configured delay. The default is 400 ms. A delay slightly above your ping works well.
 
-**Crystal CPS**: Eine kleine Anzeige mit deinen Crystals pro Sekunde, deinem Bestwert und der Summe. Gut zum Üben. Wie alle Anzeigen kannst du sie über „Verschieben“ auf der Modulseite frei platzieren und durchsichtiger machen.
+**Crystal CPS** shows your crystals per second, personal best, and total so you can track your practice. Use **Move on screen** on the module page to position the display and adjust its opacity, as with the other overlays.
 
-**Anchor Charge**: Schaust du auf einen Anker, zeigt eine kleine Leiste unter dem Fadenkreuz, wie weit er geladen ist (0 bis 4 Glowstone). Größe und Abstand stellst du im Menü ein, dort läuft auch eine Vorschau.
+**Anchor Charge** shows a small bar below the crosshair when you look at a respawn anchor. It shows the anchor's charge from 0 to 4 glowstone. You can adjust the size and spacing and see a preview in the menu.
 
-**Item Highlight**: Totems leuchten in jedem Slot, also in Hotbar, Inventar, Offhand und Kisten. Auf Wunsch auch Crystals, Anker, Glowstone und Obsidian, jedes in seiner Farbe.
+**Item Highlight** highlights totems in the hotbar, inventory, offhand, and chests. You can also highlight crystals, anchors, glowstone, and obsidian with a separate color for each item.
 
-**Custom Crosshair**: Dein eigenes Fadenkreuz statt dem vom Spiel, mit allem aus dem Monchi-Fadenkreuz: Kreuz, Punkt, Kreis, Kreuz mit Punkt, T, Herz, Quadrat, Raute, Dreieck, eigene Pixel-Art aus dem Editor oder ein PNG aus dem Ordner `crosshairs`. Dazu Rand in jeder Farbe, Regenbogen, Farbe und Pulsieren beim Klicken, Aufweiten beim Laufen und Springen, Drehung und Dauerdrehung, Versatz. Auf Wunsch färbt es sich um, solange ein Spieler oder Mob in Schlagreichweite drunter ist, oder es kehrt die Farben darunter um wie das normale. Es taucht nur auf, wenn das Spiel selbst eins zeigen würde, und genau an derselben Stelle. Das Fadenkreuz von OderSo schaltest du dafür aus.
+**Custom Crosshair** replaces the game's crosshair with the shapes from Monchi's crosshair module. Choose a cross, dot, circle, cross with a dot, T-shape, heart, square, diamond, triangle, pixel art made in the editor, or a PNG from the `crosshairs` folder. Options include a colored outline, rainbow colors, click color and pulse, movement and jump spread, rotation, continuous spin, and position offset. You can set it to change color when a player or mob under the crosshair is within hit range, or to invert the colors behind it like the vanilla crosshair. It appears when and where the game would normally draw its crosshair. Turn off OderSo's custom crosshair to use Facet's.
 
-**Pop Animation**: Die Animation, wenn dein Totem auslöst, kleiner, kürzer, verschoben oder ganz weg.
+**Pop Animation** lets you resize, shorten, reposition, or hide the animation that plays when your totem activates.
 
-Achtung: Manche Server zählen Crystal-Optimierer als Vorteil. Schau in die Regeln, bevor du ihn dort anmachst.
+Some servers consider crystal optimizers an advantage. Check the server rules before enabling this module.
 
-## Benutzen
+## Getting started
 
-1. OderSo starten wie immer.
-2. Minecraft starten.
-3. `FacetLoader.exe` starten. Das ist die einzige Datei, die du brauchst: Facet steckt darin. Du kannst sie hinlegen, wo du willst, und an die Taskleiste heften. Der Loader wartet auf das Spiel und auf OderSo und lädt Facet danach.
+1. Start OderSo as usual.
+2. Launch Minecraft.
+3. Run `FacetLoader.exe`. Facet is bundled inside the launcher, so you only need this file. You can keep it anywhere and pin it to the taskbar. The launcher waits for Minecraft and OderSo before loading Facet.
 
-Im Spiel öffnet **Rechts-Shift** das Menü (die Taste kannst du unter „Info & Taste“ ändern). **Strg+Ende** entlädt Facet wieder.
+Press **Right Shift** in-game to open the menu. You can change the key under **Info & Key**. Press **Ctrl+End** to unload Facet.
 
-Facet startet auf Englisch und spricht auch Deutsch; umstellen kannst du das unter „Info & Taste“ oder im Loader über das Zahnrad.
+Facet starts in English and also supports German. You can switch languages under **Info & Key** or through the gear icon in the launcher.
 
-Alles, was Facet speichert, liegt in `%LOCALAPPDATA%\Facet`:
+Facet stores its data in `%LOCALAPPDATA%\Facet`.
 
-- `latest.log`: das Log der aktuellen Spielrunde (`previous.log` ist die davor). Das hilft, wenn was nicht geht.
-- `loader.log`: das Log des Loaders und Updaters (`loader.previous.log` ist die davor).
-- `bin`: die `Facet.dll`, die der Loader aus sich selbst auspackt. Alte Versionen räumt er beim nächsten Start weg.
-- `config.json`: welche Module an sind und ihre Einstellungen.
-- `crosshairs`: deine gespeicherten Fadenkreuze als PNG. Eigene Bilder bis 64 Pixel kannst du einfach dazulegen.
-- `sigs.json` (optional): ersetzt die eingebauten Signaturen, siehe unten.
+- `latest.log` records the current game session and helps with troubleshooting. `previous.log` holds the previous session.
+- `loader.log` records launcher and updater activity. `loader.previous.log` holds the previous launcher log.
+- `bin` holds the `Facet.dll` extracted from the launcher. Old versions are cleared on the next launch.
+- `config.json` stores enabled modules and their settings.
+- `crosshairs` holds saved crosshairs as PNGs. You can add your own images up to 64 pixels across.
+- The optional `sigs.json` overrides the built-in signatures. See **New Minecraft versions** below.
 
 ## Updates
 
-Beim Start fragt `FacetLoader.exe` per HTTPS die neueste Version aus den GitHub Releases von `Lizziies/Facet` ab. Ist eine neue Version da, erscheint ein kleiner Hinweis mit **Update** und **Später**.
+At startup, `FacetLoader.exe` checks the GitHub Releases for `Lizziies/Facet` over HTTPS. When a newer version is available, the launcher shows a notice with **Update** and **Later**.
 
-- Die neue `FacetLoader.exe` wird nur über HTTPS aus diesem Repo geladen und vor dem Tausch gegen `SHA256SUMS.txt` und ihre Versionsnummer geprüft.
-- Sie ersetzt die alte an derselben Stelle und mit demselben Namen, deshalb funktioniert ein Taskleisten-Pin danach weiter. Der Loader startet neu.
-- Ist Facet gerade im Spiel, bleibt diese Version bis zum nächsten Minecraft-Start drin (oder bis **Strg+Ende**, dann lädt der neue Loader die neue).
-- Bei Fehlern bleibt die alte Version unverändert erhalten und der Grund steht in `loader.log`.
+- The launcher downloads the new `FacetLoader.exe` over HTTPS from this repository. Before replacing the old file, it verifies the checksum against `SHA256SUMS.txt` and checks the version number.
+- The replacement uses the same path and filename, so your taskbar pin keeps working. The launcher then restarts.
+- If Facet is loaded in Minecraft, your session keeps using that version until you restart Minecraft or press **Ctrl+End**. The launcher can then load the new version.
+- If the update fails, the previous version is kept and `loader.log` records the reason.
 
-## Herunterladen & Bauen
+## Download and build
 
-Fertige Builds findest du unter **Releases** – sie werden automatisch auf GitHub Actions (`windows-latest`) gebaut. Du brauchst nur `FacetLoader.exe`; `Facet.dll` liegt nur noch für Loader vor 0.3.6 bei, die sich damit selbst aktualisieren.
+GitHub Actions (`windows-latest`) builds the downloads under **Releases**. Download `FacetLoader.exe` to get started. The release includes a separate `Facet.dll` for automatic updates from launchers older than 0.3.6.
 
-Selbst bauen unter Windows mit Visual Studio 2022:
+To build on Windows with Visual Studio 2022, run the following commands.
 
 ```
 cmake -S . -B build -G "Visual Studio 17 2022" -A x64
 cmake --build build --config Release
 ```
 
-Danach liegen beide Dateien in `build\Release`.
+Both files are generated in `build\Release`.
 
-## Lizenz
+## License
 
-GPL-3.0, siehe `LICENSE`.
+GPL-3.0. See `LICENSE`.
 
-## Neue Minecraft-Version
+## New Minecraft versions
 
-Die Signaturen stehen in `sigs/sigs.json`, ein Eintrag pro Minecraft-Version. Facet liest die Version aus der Spieldatei. Gibt es für genau diese Version keinen Eintrag, nimmt es den nächstälteren. Kleine Updates brauchen deshalb oft gar nichts.
+The signatures are listed in `sigs/sigs.json`, with an entry for each Minecraft version. Facet reads the version from the game executable and uses the closest older entry if the exact version is missing. Small updates often work with the existing signatures.
 
-Wenn nach einem Update ein Modul grau ist („Nicht verfügbar“), steht im Log, welche Signatur fehlt. Dann sucht man das Muster in der neuen Spieldatei, trägt die neue Version mit Muster und Offsets in `sigs/sigs.json` ein und baut neu. Zum schnellen Testen ohne Neubauen kannst du die geänderte `sigs.json` auch nach `%LOCALAPPDATA%\Facet` legen, die hat dann Vorrang vor der eingebauten.
+If a module is grayed out and marked **Not available** after an update, the log identifies the missing signature. Find the pattern in the updated game executable, add the new version with its pattern and offsets to `sigs/sigs.json`, then rebuild. You can also test the edited `sigs.json` by placing it in `%LOCALAPPDATA%\Facet`, where it takes precedence over the built-in file.

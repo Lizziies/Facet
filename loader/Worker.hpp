@@ -35,7 +35,7 @@ Status status();
 void request();
 void cancel();
 void setAuto(bool on);
-// pauses auto-inject and manual inject while an update is downloading or waiting to replace Facet.dll
+// pauses auto-inject and manual inject while an update downloads and replaces the loader
 void setUpdatePending(bool on);
 
 }

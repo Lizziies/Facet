@@ -150,6 +150,15 @@ void backdrop(ImDrawList* d) {
     d->AddRectFilledMultiColor(a, at(width, 40), rgba(bg, 0.55f), rgba(bg, 0.55f), rgba(bg, 0.f), rgba(bg, 0.f));
 }
 
+void topRim(ImDrawList* d) {
+    ImU32 clear = rgba(pink, 0.f);
+    ImU32 pearl = rgba(0xFFF0F7, 0.11f);
+    ImU32 rose = rgba(pink, 0.27f);
+    d->AddRectFilledMultiColor(at(17, 1), at(width * 0.36f, 2), clear, pearl, pearl, clear);
+    d->AddRectFilledMultiColor(at(width * 0.36f, 1), at(width * 0.76f, 2), pearl, rose, rose, pearl);
+    d->AddRectFilledMultiColor(at(width * 0.76f, 1), at(width - 17, 2), rose, clear, clear, rose);
+}
+
 struct LogLine {
     const char* mark;
     unsigned markColor;
@@ -162,6 +171,10 @@ std::string lowered(std::string s) {
 }
 
 void logLines(ImDrawList* d, const worker::Status& st) {
+    ImVec2 a = at(24, 173), b = at(width - 24, 247);
+    d->AddRectFilled(a, b, rgba(0x1B171F, 0.85f), 9.f * sc);
+    d->AddRect(a, b, rgba(0x302B34, 0.78f), 9.f * sc, 0, sc);
+
     using worker::Phase;
     std::string others;
     for (auto& c : st.clients) others += (others.empty() ? "" : ", ") + lowered(c);
@@ -208,8 +221,8 @@ void logLines(ImDrawList* d, const worker::Status& st) {
 
 bool updateCardVisible(const update::Status& u) {
     using update::State;
-    return !settingsOpen && (u.state == State::available || u.state == State::downloading ||
-                             u.state == State::waitingForUnload || u.state == State::applying || u.state == State::failed);
+    return !settingsOpen && (u.state == State::available || u.state == State::downloading || u.state == State::applying ||
+                             u.state == State::failed);
 }
 
 void updateCard(ImDrawList* d, const update::Status& u) {
@@ -219,9 +232,8 @@ void updateCard(ImDrawList* d, const update::Status& u) {
     ImVec2 a = at(18, 36), b = at(width - 18, 98);
     float r = 8.f * sc;
     unsigned border = u.state == State::failed ? bad : pink;
-    float borderAlpha = u.state == State::waitingForUnload ? 0.65f : 0.45f;
     d->AddRectFilled(a, b, rgba(raised, 0.94f), r);
-    d->AddRect(a, b, rgba(border, borderAlpha), r, 0, 1.f * sc);
+    d->AddRect(a, b, rgba(border, 0.45f), r, 0, 1.f * sc);
 
     auto pillButton = [&](const char* id, ImVec2 pa, ImVec2 pb, const char* label, bool primary) {
         bool clicked = hit(id, pa, pb);
@@ -268,10 +280,6 @@ void updateCard(ImDrawList* d, const update::Status& u) {
             float sx = ta.x + (w - seg) * pos;
             d->AddRectFilled({sx, ta.y}, {sx + seg, tb.y}, rgba(pink, 0.85f), 3.f * sc);
         }
-    } else if (u.state == State::waitingForUnload) {
-        const char* msg = tr("Update ready – press Ctrl+End in game or close Minecraft");
-        text(d, mono, 11.5f, {a.x + 11.f * sc, a.y + 13.f * sc}, rgba(pink), "◆");
-        d->AddText(body, 11.5f * sc, {a.x + 25.f * sc, a.y + 12.f * sc}, rgba(ink, 0.95f), msg, nullptr, 246.f * sc);
     } else if (u.state == State::applying) {
         const char* msg = tr("Installing update …");
         ImVec2 m = measure(body, 12.f, msg);
@@ -324,6 +332,10 @@ void mainButton(ImDrawList* d, const worker::Status& st) {
             d->AddRectFilled({pa.x, pa.y + g}, {pb.x, pb.y + g}, rgba(0x000000, 0.08f * solid * (1.f + hot)), r + g * 0.5f);
         }
     d->AddRectFilled(pa, pb, rgba(blend(bg, blend(pink, 0xF7A9C6, hot), solid)), r);
+    if (solid > 0.01f) {
+        ImVec2 inset{sc, sc};
+        d->AddRect(pa + inset, pb - inset, rgba(0xFFF0F7, solid * 0.14f), r - sc, 0, sc);
+    }
     if (solid < 0.99f) d->AddRect(pa, pb, rgba(blend(edge, 0x3A353D, hot), 1.f - solid), r, 0, 1.f * sc);
 
     std::string label =
@@ -483,6 +495,7 @@ bool frame(HWND window, Settings& settings) {
     bool close = false;
     d->AddRectFilled({0, 0}, size, rgba(bg));
     backdrop(d);
+    topRim(d);
     centeredWordmark(d, 118.f, 36.f);
     topIcons(d, window, close);
     updateCard(d, upd);

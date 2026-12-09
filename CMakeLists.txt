@@ -10,7 +10,7 @@ if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
 endif()
 
 if(NOT DEFINED FACET_VERSION)
-    set(FACET_VERSION "0.3.4")
+    set(FACET_VERSION "0.3.6")
 endif()
 if(NOT DEFINED FACET_REPO_OWNER)
     set(FACET_REPO_OWNER "Lizziies")
@@ -52,9 +52,19 @@ target_include_directories(Facet PRIVATE src ${CMAKE_CURRENT_BINARY_DIR} lib/min
 target_compile_definitions(Facet PRIVATE FACET_VERSION="${FACET_VERSION}" WIN32_LEAN_AND_MEAN NOMINMAX UNICODE _UNICODE IMGUI_DEFINE_MATH_OPERATORS MINIZ_NO_STDIO MINIZ_NO_TIME)
 target_link_libraries(Facet PRIVATE d3d11 d3d12 dxgi d3dcompiler dwmapi imm32 version shell32 ole32 user32)
 
+# the loader carries Facet.dll as resource 10, so the release is a single exe that runs from anywhere
+set(FACET_PAYLOAD ${CMAKE_CURRENT_BINARY_DIR}/payload/Facet.dll)
+set(FACET_PAYLOAD_RC ${CMAKE_CURRENT_BINARY_DIR}/payload/Payload.rc)
+file(CONFIGURE OUTPUT ${FACET_PAYLOAD_RC} CONTENT "10 RCDATA \"${FACET_PAYLOAD}\"\n")
+add_custom_command(TARGET Facet POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different $<TARGET_FILE:Facet> ${FACET_PAYLOAD}
+    BYPRODUCTS ${FACET_PAYLOAD})
+
 add_executable(FacetLoader WIN32
-    loader/Main.cpp loader/View.cpp loader/Worker.cpp loader/Inject.cpp loader/Image.cpp loader/Lang.cpp loader/Log.cpp loader/Update.cpp loader/Loader.rc
-    ${IMGUI_SOURCES})
+    loader/Main.cpp loader/View.cpp loader/Worker.cpp loader/Inject.cpp loader/Image.cpp loader/Lang.cpp loader/Log.cpp loader/Update.cpp loader/Payload.cpp loader/Loader.rc
+    ${FACET_PAYLOAD_RC} ${IMGUI_SOURCES})
+add_dependencies(FacetLoader Facet)
+set_source_files_properties(${FACET_PAYLOAD_RC} PROPERTIES OBJECT_DEPENDS ${FACET_PAYLOAD})
 target_include_directories(FacetLoader PRIVATE ${CMAKE_CURRENT_BINARY_DIR} lib/imgui lib/imgui/backends lib/json)
 target_compile_definitions(FacetLoader PRIVATE UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN _WIN32_WINNT=0x0A00 IMGUI_DEFINE_MATH_OPERATORS
     FACET_VERSION="${FACET_VERSION}"

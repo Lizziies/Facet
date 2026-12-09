@@ -13,7 +13,6 @@ enum class State {
     available,
     dismissed,
     downloading,
-    waitingForUnload,
     applying,
     failed,
 };
@@ -29,11 +28,11 @@ struct Status {
 
 // waits for the replaced loader process if restarted after an update (safe before single-instance mutex)
 void waitForProcess(DWORD waitedPid);
-// removes .old backups and staging leftovers after acquiring the single-instance mutex
+// removes the .old exe and staging leftovers after acquiring the single-instance mutex
 void cleanupAfterStart(const std::filesystem::path& exePath, const std::filesystem::path& dllPath,
                        const std::string& expectedVersion);
 
-void start(const std::filesystem::path& exePath, const std::filesystem::path& dllPath, HWND ownerWindow);
+void start(const std::filesystem::path& exePath, HWND ownerWindow);
 void detachWindow();
 void stop();
 

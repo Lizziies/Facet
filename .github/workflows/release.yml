@@ -128,12 +128,15 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           $tag = $env:GITHUB_REF_NAME
+          $mc = ((Get-Content sigs/sigs.json -Raw | ConvertFrom-Json).versions.PSObject.Properties.Name) -join ", "
           $notes = @(
             "Facet $tag (built cleanly on GitHub Actions windows-latest).",
             "",
+            "Minecraft: $mc",
+            "",
             "Assets:",
-            "- ``Facet.dll``",
-            "- ``FacetLoader.exe``",
+            "- ``FacetLoader.exe``: the only file you need, Facet is built in",
+            "- ``Facet.dll``: only for loaders before 0.3.6, which update themselves with it",
             "- ``SHA256SUMS.txt``"
           ) -join "`n"
           gh release create $tag out/Facet.dll out/FacetLoader.exe out/SHA256SUMS.txt `

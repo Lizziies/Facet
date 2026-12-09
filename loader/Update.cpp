@@ -1,5 +1,4 @@
 #include "Update.hpp"
-#include "Inject.hpp"
 #include "Log.hpp"
 #include "Worker.hpp"
 
@@ -7,6 +6,7 @@
 
 #include <windows.h>
 #include <bcrypt.h>
+#include <shlobj.h>
 #include <winhttp.h>
 
 #include <algorithm>
@@ -54,7 +54,6 @@ namespace {
 struct Release {
     std::string tag;
     std::string version;
-    std::string dllUrl;
     std::string loaderUrl;
     std::string sumsUrl;
 };
@@ -85,7 +84,6 @@ std::thread workerThread;
 Status current;
 std::optional<Release> found;
 fs::path selfExe;
-fs::path targetDll;
 HWND ownerWindow = nullptr;
 bool quit = false;
 bool beginRequested = false;
@@ -560,31 +558,23 @@ std::optional<Release> parseReleaseJson(const std::string& body) {
             std::string name = a["name"].get<std::string>();
             std::string url = a["browser_download_url"].get<std::string>();
             if (!isAllowedAssetUrl(url)) continue;
-            if (name == "Facet.dll") r.dllUrl = url;
-            else if (name == "FacetLoader.exe") r.loaderUrl = url;
+            // releases still carry Facet.dll for loaders before 0.3.6; this one has it built in
+            if (name == "FacetLoader.exe") r.loaderUrl = url;
             else if (name == "SHA256SUMS.txt" || (r.sumsUrl.empty() && name == "checksums.txt")) r.sumsUrl = url;
         }
-        if (r.dllUrl.empty() || r.loaderUrl.empty() || r.sumsUrl.empty()) return std::nullopt;
+        if (r.loaderUrl.empty() || r.sumsUrl.empty()) return std::nullopt;
         return r;
     } catch (const json::exception&) {
         return std::nullopt;
     }
 }
 
-bool isDllLocked(const fs::path& dllPath) {
-    auto st = worker::status();
-    if (st.facet || st.phase == worker::Phase::injecting) return true;
-    std::error_code ec;
-    bool exists = fs::exists(dllPath, ec);
-    if (ec) return true;
-    if (!exists) return false;
-    HANDLE h = CreateFileW(dllPath.c_str(), GENERIC_WRITE | DELETE, 0, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (h == INVALID_HANDLE_VALUE) {
-        DWORD err = GetLastError();
-        return err == ERROR_SHARING_VIOLATION || err == ERROR_LOCK_VIOLATION || err == ERROR_ACCESS_DENIED;
-    }
-    CloseHandle(h);
-    return false;
+fs::path stagingDir() {
+    PWSTR local = nullptr;
+    if (FAILED(SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, nullptr, &local))) return {};
+    fs::path dir = fs::path(local) / L"Facet" / L"update";
+    CoTaskMemFree(local);
+    return dir;
 }
 
 void removeDirectoryQuiet(const fs::path& dir) {
@@ -616,19 +606,17 @@ void runUpdate(const Release& rel) {
         current.error.clear();
     }
 
-    fs::path staging = selfExe.parent_path() / L".facet-update";
-    removeDirectoryQuiet(staging);
+    fs::path staging = stagingDir();
     std::error_code ec;
-    fs::create_directories(staging, ec);
-    if (ec || !fs::is_directory(staging, ec)) {
+    if (!staging.empty()) {
+        removeDirectoryQuiet(staging);
+        fs::create_directories(staging, ec);
+    }
+    if (staging.empty() || ec || !fs::is_directory(staging, ec)) {
         setFailed("Could not write update files.", "updater: failed to create staging directory");
         return;
     }
-
-    fs::path stagedDll = staging / L"Facet.dll";
     fs::path stagedExe = staging / L"FacetLoader.exe";
-    fs::remove(stagedDll, ec);
-    fs::remove(stagedExe, ec);
 
     auto sums = httpsGetText(rel.sumsUrl, false, 64 * 1024, 15000);
     if (!sums) {
@@ -637,11 +625,10 @@ void runUpdate(const Release& rel) {
         else worker::setUpdatePending(false);
         return;
     }
-    std::string wantDll = parseExpectedHash(*sums, "Facet.dll");
     std::string wantExe = parseExpectedHash(*sums, "FacetLoader.exe");
-    if (wantDll.empty() || wantExe.empty()) {
+    if (wantExe.empty()) {
         removeDirectoryQuiet(staging);
-        setFailed("Release is incomplete.", "updater: SHA256SUMS.txt missing Facet.dll or FacetLoader.exe entry");
+        setFailed("Release is incomplete.", "updater: SHA256SUMS.txt missing FacetLoader.exe entry");
         return;
     }
 
@@ -649,28 +636,10 @@ void runUpdate(const Release& rel) {
         std::scoped_lock g(lock);
         current.progress = p;
     };
-
-    if (!httpsDownloadFile(rel.dllUrl, stagedDll, 64ull << 20, [&](float p) { setProg(p * 0.5f); }, isStopping)) {
-        removeDirectoryQuiet(staging);
-        if (!isStopping()) setFailed("Download failed.", "updater: failed to download Facet.dll");
-        return;
-    }
-    if (sha256File(stagedDll) != wantDll) {
-        removeDirectoryQuiet(staging);
-        setFailed("Checksum mismatch.", "updater: Facet.dll SHA256 mismatch");
-        return;
-    }
-    std::string stagedDllVer = fileVersion(stagedDll);
-    if (stagedDllVer != rel.version) {
-        removeDirectoryQuiet(staging);
-        setFailed("Update version mismatch.",
-                  std::format("updater: staged Facet.dll version '{}' does not match release '{}'", stagedDllVer, rel.version));
-        return;
-    }
-
-    if (!httpsDownloadFile(rel.loaderUrl, stagedExe, 64ull << 20, [&](float p) { setProg(0.5f + p * 0.5f); }, isStopping)) {
+    if (!httpsDownloadFile(rel.loaderUrl, stagedExe, 128ull << 20, setProg, isStopping)) {
         removeDirectoryQuiet(staging);
         if (!isStopping()) setFailed("Download failed.", "updater: failed to download FacetLoader.exe");
+        else worker::setUpdatePending(false);
         return;
     }
     if (sha256File(stagedExe) != wantExe) {
@@ -685,74 +654,17 @@ void runUpdate(const Release& rel) {
                   std::format("updater: staged FacetLoader.exe version '{}' does not match release '{}'", stagedExeVer, rel.version));
         return;
     }
-
-    loaderlog::info(std::format("updater: staged and verified {} (Facet.dll + FacetLoader.exe)", rel.tag));
-
-    // wait until Facet.dll is no longer loaded in Minecraft or locked by the OS; touch neither file until then
-    if (isDllLocked(targetDll)) {
-        loaderlog::info("updater: Facet.dll is locked, waiting for unload or game exit");
-        {
-            std::scoped_lock g(lock);
-            current.state = State::waitingForUnload;
-            current.progress = 1.f;
-        }
-        int nonGameRetries = 0;
-        for (;;) {
-            {
-                std::unique_lock g(lock);
-                wake.wait_for(g, std::chrono::milliseconds(400), [] { return quit; });
-                if (quit) {
-                    removeDirectoryQuiet(staging);
-                    worker::setUpdatePending(false);
-                    loaderlog::info("updater: cancelled while waiting for Facet.dll unlock");
-                    return;
-                }
-            }
-            if (!isDllLocked(targetDll)) break;
-            auto st = worker::status();
-            if (!st.game && !st.facet) {
-                if (++nonGameRetries >= 15) {
-                    removeDirectoryQuiet(staging);
-                    setFailed("Could not replace files.", "updater: Facet.dll stays locked while game is not running");
-                    return;
-                }
-            } else {
-                nonGameRetries = 0;
-            }
-        }
-    }
+    loaderlog::info(std::format("updater: staged and verified {}", rel.tag));
 
     {
         std::scoped_lock g(lock);
         current.state = State::applying;
     }
 
-    // re-verify staged files right before the atomic swap
-    if (sha256File(stagedDll) != wantDll || sha256File(stagedExe) != wantExe) {
-        removeDirectoryQuiet(staging);
-        setFailed("Checksum mismatch.", "updater: staged files changed before swap");
-        return;
-    }
-
-    fs::path dllOld = targetDll;
-    dllOld += L".old";
-    fs::path exeOld = selfExe;
-    exeOld += L".old";
-    DeleteFileW(dllOld.c_str());
-    DeleteFileW(exeOld.c_str());
-
-    ec.clear();
-    bool dllExisted = fs::exists(targetDll, ec);
-    if (ec) {
-        removeDirectoryQuiet(staging);
-        setFailed("Could not replace files.", "updater: failed to check target Facet.dll");
-        return;
-    }
-
     auto moveRetry = [](const fs::path& src, const fs::path& dst, DWORD& errOut) {
         errOut = ERROR_SUCCESS;
         for (int i = 0; i < 5; i++) {
-            if (MoveFileExW(src.c_str(), dst.c_str(), MOVEFILE_REPLACE_EXISTING)) return true;
+            if (MoveFileExW(src.c_str(), dst.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_COPY_ALLOWED | MOVEFILE_WRITE_THROUGH)) return true;
             errOut = GetLastError();
             if (errOut != ERROR_SHARING_VIOLATION && errOut != ERROR_ACCESS_DENIED) break;
             Sleep(200);
@@ -760,53 +672,33 @@ void runUpdate(const Release& rel) {
         return false;
     };
 
+    // Windows lets a running exe be renamed but not overwritten. The new exe takes the old one's place and name, so a
+    // taskbar pin or shortcut keeps working; the staged copy may sit on another drive, hence MOVEFILE_COPY_ALLOWED.
+    if (sha256File(stagedExe) != wantExe) {
+        removeDirectoryQuiet(staging);
+        setFailed("Checksum mismatch.", "updater: staged FacetLoader.exe changed before swap");
+        return;
+    }
+    fs::path exeOld = selfExe;
+    exeOld += L".old";
+    DeleteFileW(exeOld.c_str());
     DWORD lastErr = ERROR_SUCCESS;
-    bool movedOldDll = !dllExisted || moveRetry(targetDll, dllOld, lastErr);
-    if (!movedOldDll) {
-        removeDirectoryQuiet(staging);
-        setFailed("Could not replace files.", std::format("updater: moving old Facet.dll failed ({})", lastErr));
-        return;
-    }
-
-    auto rollbackDll = [&] {
-        if (dllExisted) {
-            DWORD rbErr = ERROR_SUCCESS;
-            if (!moveRetry(dllOld, targetDll, rbErr))
-                loaderlog::error(std::format("updater: rollback of Facet.dll failed ({})", rbErr));
-        } else {
-            DeleteFileW(targetDll.c_str());
-        }
-    };
-
-    if (!moveRetry(stagedDll, targetDll, lastErr)) {
-        rollbackDll();
-        removeDirectoryQuiet(staging);
-        setFailed("Could not replace files.", std::format("updater: moving new Facet.dll failed ({})", lastErr));
-        return;
-    }
-
-    inject::grant(targetDll);
-
     if (!moveRetry(selfExe, exeOld, lastErr)) {
-        rollbackDll();
         removeDirectoryQuiet(staging);
         setFailed("Could not replace files.", std::format("updater: moving old FacetLoader.exe failed ({})", lastErr));
         return;
     }
-
-    auto rollbackAll = [&] {
+    auto rollback = [&] {
         DWORD rbErr = ERROR_SUCCESS;
-        if (!moveRetry(exeOld, selfExe, rbErr))
-            loaderlog::error(std::format("updater: rollback of FacetLoader.exe failed ({})", rbErr));
-        rollbackDll();
+        if (!moveRetry(exeOld, selfExe, rbErr)) loaderlog::error(std::format("updater: rollback of FacetLoader.exe failed ({})", rbErr));
     };
-
     if (!moveRetry(stagedExe, selfExe, lastErr)) {
-        rollbackAll();
+        rollback();
         removeDirectoryQuiet(staging);
         setFailed("Could not replace files.", std::format("updater: moving new FacetLoader.exe failed ({})", lastErr));
         return;
     }
+    removeDirectoryQuiet(staging);
 
     std::wstring cmd = L"\"" + selfExe.wstring() + L"\" --updated " + std::to_wstring(GetCurrentProcessId()) + L" " +
                        widen(rel.version);
@@ -815,8 +707,7 @@ void runUpdate(const Release& rel) {
     if (!CreateProcessW(selfExe.c_str(), cmd.data(), nullptr, nullptr, FALSE, 0, nullptr,
                         selfExe.parent_path().c_str(), &si, &pi)) {
         DWORD err = GetLastError();
-        rollbackAll();
-        removeDirectoryQuiet(staging);
+        rollback();
         setFailed("Could not restart loader.", std::format("updater: restarting new FacetLoader.exe failed ({})", err));
         return;
     }
@@ -889,18 +780,16 @@ void waitForProcess(DWORD waitedPid) {
 void cleanupAfterStart(const fs::path& exePath, const fs::path& dllPath, const std::string& expectedVersion) {
     fs::path exeOld = exePath;
     exeOld += L".old";
-    fs::path dllOld = dllPath;
-    dllOld += L".old";
-    fs::path staging = exePath.parent_path() / L".facet-update";
-
     for (int i = 0; i < 20; i++) {
         std::error_code ec;
-        bool exeGone = !fs::exists(exeOld, ec) || DeleteFileW(exeOld.c_str());
-        bool dllGone = !fs::exists(dllOld, ec) || DeleteFileW(dllOld.c_str());
-        if (exeGone && dllGone) break;
+        if (!fs::exists(exeOld, ec) || DeleteFileW(exeOld.c_str())) break;
         Sleep(100);
     }
-    removeDirectoryQuiet(staging);
+    removeDirectoryQuiet(stagingDir());
+    // loaders before 0.3.6 kept Facet.dll next to the exe and staged updates there
+    removeDirectoryQuiet(exePath.parent_path() / L".facet-update");
+    fs::path legacyDllOld = exePath.parent_path() / L"Facet.dll.old";
+    DeleteFileW(legacyDllOld.c_str());
 
     if (!expectedVersion.empty()) {
         std::string dllVer = fileVersion(dllPath);
@@ -912,7 +801,7 @@ void cleanupAfterStart(const fs::path& exePath, const fs::path& dllPath, const s
     }
 }
 
-void start(const fs::path& exePath, const fs::path& dllPath, HWND window) {
+void start(const fs::path& exePath, HWND window) {
     {
         std::scoped_lock g(sessionLock);
         sessionAborted = false;
@@ -921,7 +810,6 @@ void start(const fs::path& exePath, const fs::path& dllPath, HWND window) {
     {
         std::scoped_lock g(lock);
         selfExe = exePath;
-        targetDll = dllPath;
         ownerWindow = window;
         quit = false;
         beginRequested = false;
@@ -977,8 +865,7 @@ Status status() {
 
 bool pending() {
     std::scoped_lock g(lock);
-    return current.state == State::downloading || current.state == State::waitingForUnload ||
-           current.state == State::applying;
+    return current.state == State::downloading || current.state == State::applying;
 }
 
 bool restartRequested() { return restartFlag.load(); }

@@ -1,6 +1,7 @@
 #include "Image.hpp"
 #include "Lang.hpp"
 #include "Log.hpp"
+#include "Payload.hpp"
 #include "Update.hpp"
 #include "View.hpp"
 #include "Worker.hpp"
@@ -236,7 +237,6 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
 
     fs::path exe = exePath();
-    fs::path dll = exe.parent_path() / L"Facet.dll";
     StartArgs startArgs = parseArgs();
     update::waitForProcess(startArgs.waitPid);
 
@@ -262,13 +262,17 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
 
     loaderlog::open();
     loaderlog::info(std::format("loader started (version {})", FACET_VERSION));
+    // a dev build without the embedded dll falls back to one next to the exe
+    fs::path dll = payload::unpack();
+    if (dll.empty()) dll = exe.parent_path() / L"Facet.dll";
+    else payload::prune(dll);
     update::cleanupAfterStart(exe, dll, startArgs.expectedVersion);
 
     lang::load();
     std::error_code ec;
     if (!fs::exists(dll, ec)) {
-        loaderlog::error("Facet.dll is missing next to FacetLoader.exe");
-        MessageBoxW(nullptr, lang::wide("Facet.dll is missing. Put FacetLoader.exe and Facet.dll in the same folder.").c_str(), L"Facet", MB_ICONERROR);
+        loaderlog::error("Facet.dll is not available");
+        MessageBoxW(nullptr, lang::wide("Facet.dll could not be unpacked. Your antivirus may have blocked it.").c_str(), L"Facet", MB_ICONERROR);
         CloseHandle(single);
         loaderlog::close();
         CoUninitialize();
@@ -314,7 +318,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
     view::Settings saved = settings;
     worker::setAuto(settings.autoInject);
     worker::start(dll);
-    update::start(exe, dll, window);
+    update::start(exe, window);
 
     ShowWindow(window, show);
     UpdateWindow(window);

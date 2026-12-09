@@ -28,7 +28,7 @@ Achtung: Manche Server zählen Crystal-Optimierer als Vorteil. Schau in die Rege
 
 1. OderSo starten wie immer.
 2. Minecraft starten.
-3. `FacetLoader.exe` starten. `Facet.dll` muss im selben Ordner liegen. Der Loader wartet auf das Spiel und auf OderSo und lädt Facet danach.
+3. `FacetLoader.exe` starten. Das ist die einzige Datei, die du brauchst: Facet steckt darin. Du kannst sie hinlegen, wo du willst, und an die Taskleiste heften. Der Loader wartet auf das Spiel und auf OderSo und lädt Facet danach.
 
 Im Spiel öffnet **Rechts-Shift** das Menü (die Taste kannst du unter „Info & Taste“ ändern). **Strg+Ende** entlädt Facet wieder.
 
@@ -38,6 +38,7 @@ Alles, was Facet speichert, liegt in `%LOCALAPPDATA%\Facet`:
 
 - `latest.log`: das Log der aktuellen Spielrunde (`previous.log` ist die davor). Das hilft, wenn was nicht geht.
 - `loader.log`: das Log des Loaders und Updaters (`loader.previous.log` ist die davor).
+- `bin`: die `Facet.dll`, die der Loader aus sich selbst auspackt. Alte Versionen räumt er beim nächsten Start weg.
 - `config.json`: welche Module an sind und ihre Einstellungen.
 - `crosshairs`: deine gespeicherten Fadenkreuze als PNG. Eigene Bilder bis 64 Pixel kannst du einfach dazulegen.
 - `sigs.json` (optional): ersetzt die eingebauten Signaturen, siehe unten.
@@ -46,13 +47,14 @@ Alles, was Facet speichert, liegt in `%LOCALAPPDATA%\Facet`:
 
 Beim Start fragt `FacetLoader.exe` per HTTPS die neueste Version aus den GitHub Releases von `Lizziies/Facet` ab. Ist eine neue Version da, erscheint ein kleiner Hinweis mit **Update** und **Später**.
 
-- Beide Dateien (`Facet.dll` und `FacetLoader.exe`) werden nur über HTTPS aus diesem Repo in einen temporären Staging-Ordner geladen und vor dem Tausch gegen `SHA256SUMS.txt` geprüft.
-- Ist `Facet.dll` gerade in Minecraft geladen, tauscht der Loader noch nichts und pausiert Auto-Inject. Sobald du im Spiel **Strg+Ende** drückst oder Minecraft schließt, werden DLL und EXE gemeinsam ersetzt und der Loader startet neu.
+- Die neue `FacetLoader.exe` wird nur über HTTPS aus diesem Repo geladen und vor dem Tausch gegen `SHA256SUMS.txt` und ihre Versionsnummer geprüft.
+- Sie ersetzt die alte an derselben Stelle und mit demselben Namen, deshalb funktioniert ein Taskleisten-Pin danach weiter. Der Loader startet neu.
+- Ist Facet gerade im Spiel, bleibt diese Version bis zum nächsten Minecraft-Start drin (oder bis **Strg+Ende**, dann lädt der neue Loader die neue).
 - Bei Fehlern bleibt die alte Version unverändert erhalten und der Grund steht in `loader.log`.
 
 ## Herunterladen & Bauen
 
-Fertige Builds (`Facet.dll`, `FacetLoader.exe` und `SHA256SUMS.txt`) findest du unter **Releases** – sie werden automatisch auf GitHub Actions (`windows-latest`) gebaut.
+Fertige Builds findest du unter **Releases** – sie werden automatisch auf GitHub Actions (`windows-latest`) gebaut. Du brauchst nur `FacetLoader.exe`; `Facet.dll` liegt nur noch für Loader vor 0.3.6 bei, die sich damit selbst aktualisieren.
 
 Selbst bauen unter Windows mit Visual Studio 2022:
 

@@ -22,11 +22,13 @@ constexpr float ticks = 40.f;
 constexpr float pi = 3.14159265f;
 
 // The totem pop (Java's item activation, ported): rcx renderer, rdx ScreenContext, r9 the ItemStack, then on the
-// stack the orthographic rect it builds its projection from (arg 8, four floats: left, right, bottom, top), the
-// ticks left of 40 (arg 12) and a bool (arg 13) that picks which of the renderer's two item renderers draws it; a
-// stray value there draws the totem soft. The elapsed time is (40 - ticks + partial) / 40, with the partial tick
-// read from the context (1.26.65: +0x53C0000, partial at ctx + 0x120 + 4 * min(byte ctx[0x74], 3)). Every slot
-// is passed on whole, and one more than the function reads.
+// stack the orthographic rect it builds its projection from (four floats: left, right, bottom, top), the ticks left
+// of 40 and a bool that picks which of the renderer's two item renderers draws it; a stray value there draws the
+// totem soft. 1.26.65 (+0x53C0000) takes 13 arguments with the rect as arg 8 and the ticks as arg 12; 1.26.70
+// (+0x5D55950) dropped one pointer before them, so they are arg 7 and arg 11 (`pop.rectArg`, `pop.ticksArg`). The
+// elapsed time is (40 - ticks + partial) / 40, with the partial tick read from the context (partial at
+// ctx + 0x120 + 4 * min(byte ctx[0x74], 3)). Every slot is passed on whole, and at least one more than the function
+// reads.
 using PopFn = uintptr_t (*)(uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t,
                             uintptr_t, uintptr_t, uintptr_t, uintptr_t);
 PopFn original = nullptr;
@@ -44,19 +46,31 @@ bool finite(const float* v, int n) {
     return std::all_of(v, v + n, [](float f) { return std::isfinite(f); });
 }
 
-uintptr_t render(uintptr_t a1, uintptr_t ctx, uintptr_t a3, uintptr_t a4, uintptr_t a5, uintptr_t a6, uintptr_t a7, uintptr_t rect,
-                 uintptr_t a9, uintptr_t a10, uintptr_t a11, uintptr_t left, uintptr_t a13, uintptr_t a14) {
+uintptr_t call(const uintptr_t (&a)[14]) {
+    return original(a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8], a[9], a[10], a[11], a[12], a[13]);
+}
+
+int argIndex(const char* name, int fallback) {
+    int n = sigs::offset(name, fallback);
+    return n >= 5 && n <= 13 ? n - 1 : fallback - 1;
+}
+
+uintptr_t render(uintptr_t a1, uintptr_t a2, uintptr_t a3, uintptr_t a4, uintptr_t a5, uintptr_t a6, uintptr_t a7, uintptr_t a8,
+                 uintptr_t a9, uintptr_t a10, uintptr_t a11, uintptr_t a12, uintptr_t a13, uintptr_t a14) {
     hook::Active active;
-    if (!self || !self->enabled()) return original(a1, ctx, a3, a4, a5, a6, a7, rect, a9, a10, a11, left, a13, a14);
+    uintptr_t a[14]{a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14};
+    if (!self || !self->enabled()) return call(a);
     TotemPop::Style st = self->style();
     if (st.hide) return 0;
-    if (st.vanilla()) return original(a1, ctx, a3, a4, a5, a6, a7, rect, a9, a10, a11, left, a13, a14);
+    if (st.vanilla()) return call(a);
 
+    int rectAt = argIndex("pop.rectArg", 8), ticksAt = argIndex("pop.ticksArg", 12);
+    uintptr_t ctx = a2, rect = a[rectAt], left = a[ticksAt];
     bool skip = false, swapped = false;
     // the rect may carry more than the four sides (near and far, maybe more); the copy keeps a generous run of
     // whatever follows them, so the original never reads this frame's stack where it expected the game's values
     float shaped[16]{}, saved = 0.f;
-    uintptr_t partial = 0, newLeft = left, useRect = rect;
+    uintptr_t partial = 0;
     guard::call("totem pop", [&] {
         int remaining = int(uint32_t(left));
         if (remaining <= 0) return;
@@ -72,7 +86,7 @@ uintptr_t render(uintptr_t a1, uintptr_t ctx, uintptr_t a3, uintptr_t a4, uintpt
             float whole = std::floor(elapsed);
             if (mem::write(partial, elapsed - whole)) {
                 swapped = true;
-                newLeft = uintptr_t(uint32_t(int(ticks - whole)));
+                a[ticksAt] = uintptr_t(uint32_t(int(ticks - whole)));
             }
         }
         float in[16]{};
@@ -81,10 +95,10 @@ uintptr_t render(uintptr_t a1, uintptr_t ctx, uintptr_t a3, uintptr_t a4, uintpt
         }
         std::copy(std::begin(in), std::end(in), std::begin(shaped));
         pop::reshape(in, shaped, st.scale, st.x, st.y);
-        if (finite(in, 4) && finite(shaped, 4)) useRect = reinterpret_cast<uintptr_t>(shaped);
+        if (finite(in, 4) && finite(shaped, 4)) a[rectAt] = reinterpret_cast<uintptr_t>(shaped);
     });
     if (skip) return 0;
-    uintptr_t r = original(a1, ctx, a3, a4, a5, a6, a7, useRect, a9, a10, a11, newLeft, a13, a14);
+    uintptr_t r = call(a);
     if (swapped) guard::call("totem pop restore", [&] { mem::write(partial, saved); });
     return r;
 }

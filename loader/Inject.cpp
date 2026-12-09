@@ -285,7 +285,7 @@ Result load(DWORD pid, const fs::path& dll) {
 const char* describe(Result r) {
     switch (r) {
     case Result::ok: return "Facet is loaded.";
-    case Result::missing: return "Facet.dll is no longer next to the loader.";
+    case Result::missing: return "Facet.dll is missing. Restart the loader.";
     case Result::noAccess: return "Minecraft can't be opened. Start the loader as administrator.";
     case Result::noMemory: return "Minecraft gave no memory to Facet.";
     case Result::writeFailed: return "Writing into Minecraft failed.";

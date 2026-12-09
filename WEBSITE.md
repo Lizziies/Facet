@@ -1,5 +1,5 @@
 # Facet website
-The source of truth is `docs/` on the `main` branch. The current website is the Signature edition from the manual Cloudflare deployment.
+The live site (https://facet-client.pages.dev/) is built by Cloudflare Pages from `docs/` on `main` of the website repo `Lizziies/Facet-Website`. Make website changes there. The `docs/` copy in this repo is older and is not deployed.
 
 ## For Claude Code, Codex, Antigravity and other contributors
 - Read `docs/index.html` and the client README before editing.
@@ -12,6 +12,6 @@ The source of truth is `docs/` on the `main` branch. The current website is the 
 - Push changes to a branch and merge into main, or commit directly to main when authorized. Cloudflare Git integration should deploy main automatically once connected.
 
 ## Cloudflare Pages setup
-Repository: Lizziies/Facet. Production branch: main. Framework preset: None. Build command: leave blank. Root directory: repository root. Build output directory: docs. No environment secrets required. Limit build watch paths to docs/** if available.
+Project: facet-client. Repository: Lizziies/Facet-Website. Production branch: main. Framework preset: None. Build command: leave blank. Root directory: repository root. Build output directory: docs. No environment secrets required. Build watch paths: docs/**.
 Use a neutral project name if available, keep the old Worker until the new site's deployment is verified.
 New client releases are detected by the site via the public GitHub API; they do not require a separate website commit.

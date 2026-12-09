@@ -48,7 +48,7 @@ uintptr_t virtualOf(uintptr_t object, const char* slot) {
     return inGame(fn) ? fn : 0;
 }
 
-// Level+0x1f0 points at the HitResult the client picks every frame (Level vtable 0xa78 returns it)
+// Level+0x1f0 (1.26.70: +0x1e8) points at the HitResult the client picks every frame (Level vtable 0xa78 returns it)
 uintptr_t hitResult(uintptr_t player) { return field(field(player, "actor.level"), "level.hitResult"); }
 
 void tick(void* player) {
@@ -125,8 +125,8 @@ uintptr_t carriedItem(uintptr_t player) {
 }
 
 // What Block::getState<int> inlines: BlockLegacy (Block+0x68) keeps a std::map from state id to where the state sits
-// in the Block's packed data (Block+0x120). MSVC tree node: left +0, right +0x10, head flag +0x19, key +0x20, then
-// the state's bit count at +0x2c and its last bit at +0x30.
+// in the Block's packed data (Block+0x120, 1.26.70: +0x128). MSVC tree node: left +0, right +0x10, head flag +0x19,
+// key +0x20, then the state's bit count at +0x2c and its last bit at +0x30.
 int state(uintptr_t block, int id) {
     uintptr_t legacy = field(block, "block.legacy");
     int data = sigs::offset("block.data");

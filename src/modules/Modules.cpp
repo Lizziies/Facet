@@ -1,7 +1,6 @@
 #include "Anchor.hpp"
 #include "Crosshair.hpp"
 #include "Crystal.hpp"
-#include "EnemyTotem.hpp"
 #include "InstantSwitch.hpp"
 #include "ItemGlow.hpp"
 #include "Module.hpp"
@@ -16,14 +15,9 @@ static std::vector<Module*> list;
 
 void init() {
     owned.push_back(std::make_unique<CrystalOptimizer>());
-    owned.push_back(std::make_unique<CrystalTempo>());
     owned.push_back(std::make_unique<AnchorCharge>());
-    owned.push_back(std::make_unique<EnemyTotem>());
-    auto warning = std::make_unique<OffhandWarning>();
-    const auto& offhandWarning = *warning;
-    owned.push_back(std::move(warning));
     owned.push_back(std::make_unique<InstantSwitch>());
-    owned.push_back(std::make_unique<ItemGlow>(offhandWarning));
+    owned.push_back(std::make_unique<ItemGlow>());
     owned.push_back(std::make_unique<Crosshair>());
     owned.push_back(std::make_unique<TotemPop>());
     for (auto& m : owned) {

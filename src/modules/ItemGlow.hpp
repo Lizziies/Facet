@@ -20,7 +20,7 @@ public:
         int kind;
     };
 
-    explicit ItemGlow(const Module& offhandWarning);
+    ItemGlow();
     ~ItemGlow() override;
     bool available() const override;
     bool draws() const override;
@@ -29,7 +29,6 @@ public:
     void drawSettings() override;
 
     bool wants(int kind) const { return kind >= 0 && kind < KindCount && on_[kind]; }
-    bool tracksOffhand() const { return offhandWarning_.enabled(); }
     void add(const Slot& s);
 
 private:
@@ -38,7 +37,6 @@ private:
     void kindRow(int kind);
     void save();
 
-    const Module& offhandWarning_;
     std::array<std::atomic<bool>, KindCount> on_{};
     std::array<std::atomic<int>, KindCount> color_{};
     std::atomic<int> style_{Glow};
@@ -51,17 +49,3 @@ private:
     std::atomic<bool> hasSlots_{false};
     int emptyFrames_ = 0;
 };
-
-// Where the game drew totems a moment ago, for modules that point at a slot. Only slots drawn while the game had the
-// mouse count, so the HUD and not an open inventory.
-namespace slots {
-
-struct Seen {
-    float x, y, w, h;
-};
-
-std::vector<Seen> recentTotems();
-// the GUI scale the slot hook saw last, 0 before any slot was drawn
-float guiScale();
-
-}

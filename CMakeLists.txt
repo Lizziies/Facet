@@ -10,7 +10,7 @@ if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
 endif()
 
 if(NOT DEFINED FACET_VERSION)
-    set(FACET_VERSION "0.3.7")
+    set(FACET_VERSION "0.3.8")
 endif()
 option(FACET_PLAYTEST "Build a local loader with updates and payload pruning disabled, and a dll that samples game stalls, times the game's UI work and counts page faults per hitch" OFF)
 option(FACET_BASELINE "Build a dll that only measures frames: no signatures, no game hooks and the game's allocator left alone, to compare against" OFF)

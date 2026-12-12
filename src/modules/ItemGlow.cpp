@@ -6,7 +6,6 @@
 #include "game/Gui.hpp"
 #include "game/Memory.hpp"
 #include "hook/Hook.hpp"
-#include "hook/Input.hpp"
 #include "sig/Sigs.hpp"
 #include "ui/Theme.hpp"
 #include "ui/Ui.hpp"
@@ -123,24 +122,7 @@ int kindOf(uintptr_t item) {
     return k;
 }
 
-std::mutex totemLock;
-std::vector<std::pair<slots::Seen, ULONGLONG>> totems;
-std::atomic<float> lastScale{0.f};
-constexpr ULONGLONG recentMs = 150;
-
-void noteTotem(const slots::Seen& seen) {
-    ULONGLONG now = GetTickCount64();
-    std::scoped_lock g(totemLock);
-    std::erase_if(totems, [&](const auto& t) { return now - t.second > recentMs; });
-    for (auto& t : totems)
-        if (std::fabs(t.first.x - seen.x) < 0.5f && std::fabs(t.first.y - seen.y) < 0.5f) {
-            t.second = now;
-            return;
-        }
-    if (totems.size() < 32) totems.push_back({seen, now});
-}
-
-void collect(ItemGlow& glow, bool highlight, bool offhand, unsigned preview, uintptr_t self, uintptr_t ctx, uintptr_t control) {
+void collect(ItemGlow& glow, bool highlight, unsigned preview, uintptr_t self, uintptr_t ctx, uintptr_t control) {
     if (offStack < 0 || offStackItem < 0 || offControlPos < 0 || offControlSize < 0) return;
     uintptr_t item = mem::pointer(mem::pointer(self + offStack + offStackItem));
     if (!item) return;
@@ -148,17 +130,13 @@ void collect(ItemGlow& glow, bool highlight, bool offhand, unsigned preview, uin
     if (kind < 0) return;
     const bool showGlow = highlight && glow.wants(kind);
     const bool capture = preview & (1u << kind);
-    if (!showGlow && !capture && !offhand) return;
+    if (!showGlow && !capture) return;
     float s = gui::scale(ctx);
     if (s <= 0.f) return;
     float x = mem::get<float>(control + offControlPos), y = mem::get<float>(control + offControlPos + 4);
     float w = mem::get<float>(control + offControlSize), h = mem::get<float>(control + offControlSize + 4);
     if (!(w > 0.f && h > 0.f && w < 200.f && h < 200.f)) return;
     if (capture) icons::seen(kind, x * s, y * s, w * s, h * s);
-    if (offhand) {
-        lastScale = s;
-        if (kind == ItemGlow::Totem && input::gameMouse()) noteTotem({x * s, y * s, w * s, h * s});
-    }
     if (showGlow) glow.add({x * s, y * s, w * s, h * s, s, kind});
 }
 
@@ -168,10 +146,9 @@ void render(void* self, void* ctx, void* client, void* control, int pass, void* 
     ItemGlow* glow = owner.load();
     if (!glow) return;
     const bool highlight = glow->enabled();
-    const bool offhand = glow->tracksOffhand();
     const unsigned preview = icons::captureMask();
-    if (!highlight && !offhand && !preview) return;
-    guard::call("item glow", [&] { collect(*glow, highlight, offhand, preview, uintptr_t(self), uintptr_t(ctx), uintptr_t(control)); });
+    if (!highlight && !preview) return;
+    guard::call("item glow", [&] { collect(*glow, highlight, preview, uintptr_t(self), uintptr_t(ctx), uintptr_t(control)); });
 }
 
 void install() {
@@ -186,11 +163,10 @@ void install() {
 
 }
 
-ItemGlow::ItemGlow(const Module& offhandWarning)
+ItemGlow::ItemGlow()
     : Module("Totem Highlight",
              "Totems glow in every slot: hotbar, inventory, offhand and chests, so you find the next one right away when "
-             "you re-totem. Crystals, anchors, glowstone and obsidian too if you want, each in its own color."),
-      offhandWarning_(offhandWarning) {
+             "you re-totem. Crystals, anchors, glowstone and obsidian too if you want, each in its own color.") {
     present("Item Highlight", "Totem", "highlight", "Totems and crystals glow in every slot.");
     auto& s = settings();
     for (int k = 0; k < KindCount; k++) {
@@ -378,20 +354,6 @@ void ItemGlow::drawSettings() {
     ImGui::Dummy({0.f, 16.f * sc});
 }
 
-namespace slots {
-
-std::vector<Seen> recentTotems() {
-    ULONGLONG now = GetTickCount64();
-    std::vector<Seen> out;
-    std::scoped_lock g(totemLock);
-    for (auto& t : totems)
-        if (now - t.second <= recentMs) out.push_back(t.first);
-    return out;
-}
-
-float guiScale() { return lastScale; }
-
-}
 
 static const i18n::Entry german[] = {
     {"Totems and crystals glow in every slot.", "Totems und Crystals leuchten in jedem Slot."},

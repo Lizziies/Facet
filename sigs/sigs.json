@@ -49,13 +49,6 @@
         "guiData.scale": 92,
         "pop.partial": 288,
         "pop.partialIndex": 116,
-        "type.player": 319,
-        "hit.entity": 72,
-        "pool.packed": 32,
-        "ActorEquipmentComponent": 16,
-        "equipment.hand": 0,
-        "equipment.armor": 8,
-        "container.items": -1,
         "pop.rectArg": 8,
         "pop.ticksArg": 12
       }
@@ -109,13 +102,6 @@
         "guiData.scale": 92,
         "pop.partial": 288,
         "pop.partialIndex": 116,
-        "type.player": 319,
-        "hit.entity": 72,
-        "pool.packed": 32,
-        "ActorEquipmentComponent": 16,
-        "equipment.hand": 0,
-        "equipment.armor": 8,
-        "container.items": -1,
         "pop.rectArg": 7,
         "pop.ticksArg": 11
       }

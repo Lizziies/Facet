@@ -12,8 +12,6 @@ Facet has no auto-totem, auto-crystal, autoclicker, or reach features. It sends 
 
 **Crystal Optimizer** hides a crystal on your screen as soon as you hit it. Your next right-click can target the exposed obsidian about one ping sooner. If the server keeps the crystal in place, it reappears after the configured delay. The default is 400 ms. A delay slightly above your ping works well.
 
-**Crystal CPS** shows your crystals per second, personal best, and total so you can track your practice. Use **Move on screen** on the module page to position the display and adjust its opacity, as with the other overlays.
-
 **Anchor Charge** shows a small bar below the crosshair when you look at a respawn anchor. It shows the anchor's charge from 0 to 4 glowstone. You can adjust the size and spacing and see a preview in the menu.
 
 **Item Highlight** highlights totems in the hotbar, inventory, offhand, and chests. You can also highlight crystals, anchors, glowstone, and obsidian with a separate color for each item.

@@ -4,7 +4,10 @@
 #include "InstantSwitch.hpp"
 #include "ItemGlow.hpp"
 #include "Module.hpp"
+#include "SettingsGuard.hpp"
+#include "TotemLock.hpp"
 #include "TotemPop.hpp"
+#include "UiBoost.hpp"
 
 #include <memory>
 
@@ -18,8 +21,11 @@ void init() {
     owned.push_back(std::make_unique<AnchorCharge>());
     owned.push_back(std::make_unique<InstantSwitch>());
     owned.push_back(std::make_unique<ItemGlow>());
+    owned.push_back(std::make_unique<TotemLock>());
     owned.push_back(std::make_unique<Crosshair>());
     owned.push_back(std::make_unique<TotemPop>());
+    owned.push_back(std::make_unique<UiBoost>());
+    owned.push_back(std::make_unique<SettingsGuard>());
     for (auto& m : owned) {
         m->loadConfig();
         list.push_back(m.get());

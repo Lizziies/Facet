@@ -32,6 +32,15 @@ void holdUse(bool on);
 bool holdingUse();
 // right clicks that were held back
 int heldUses();
+// While one of the game's own screens is open, a mouse press (0 left, 1 right) for which test() returns true never
+// reaches the game, its release included. Nothing is sent instead; the click just doesn't happen. nullptr ends it.
+void guardClicks(bool (*test)(int button));
+bool guardingClicks();
+// a reading saw the button down: true when the game must not see it
+bool swallowClick(int button);
+// a reading saw the button up
+void releaseClick(int button);
+int swallowedClicks();
 // the key that opens the menu, Right Shift unless the player picked another one
 int menuKey();
 void setMenuKey(int vk);

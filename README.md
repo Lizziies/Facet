@@ -12,6 +12,8 @@ Facet has no auto-totem, auto-crystal, autoclicker, or reach features. It sends 
 
 **Crystal Optimizer** hides a crystal on your screen as soon as you hit it. Your next right-click can target the exposed obsidian about one ping sooner. If the server keeps the crystal in place, it reappears after the configured delay. The default is 400 ms. A delay slightly above your ping works well.
 
+Some servers consider crystal optimizers an advantage. Check the server rules before enabling this module.
+
 **Anchor Charge** shows a small bar below the crosshair when you look at a respawn anchor. It shows the anchor's charge from 0 to 4 glowstone. You can adjust the size and spacing and see a preview in the menu.
 
 **Item Highlight** highlights totems in the hotbar, inventory, offhand, and chests. You can also highlight crystals, anchors, glowstone, and obsidian with a separate color for each item.
@@ -20,7 +22,13 @@ Facet has no auto-totem, auto-crystal, autoclicker, or reach features. It sends 
 
 **Pop Animation** lets you resize, shorten, reposition, or hide the animation that plays when your totem activates.
 
-Some servers consider crystal optimizers an advantage. Check the server rules before enabling this module.
+**Instant Switch** removes the dip of the hand when you switch hotbar slots, so the new item is there right away. Only the animation changes. The slot switch itself stays vanilla.
+
+**Totem Lock** ignores plain clicks on totems in your inventory, chests and other screens, so you don't pick one up by accident. Shift+click still moves them. Facet only holds the click back and sends nothing itself.
+
+**Server Lag Fix** cuts frame drops on servers whose resource pack builds heavy UI, such as a busy chat or a custom HUD. Minecraft sets those elements up with fewer copies, and bursts of chat lines are spread over a few frames. You can also hide the server's popup texts above the hotbar.
+
+**Settings Guard** keeps a copy of your Minecraft settings and resource pack list. If a Minecraft bug resets them on start, Facet puts your copy back.
 
 ## Getting started
 

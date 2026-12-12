@@ -38,8 +38,10 @@ RE_USER_PATH = re.compile(rb"(?:[A-Za-z]:[\\/]+Us" + rb"ers[\\/]+|[\\/]Us" + rb"
 RE_RUNNER_PATH = re.compile(rb"[A-Za-z]:[\\/]+a[\\/]+[^\\/\s]+", re.I)
 RE_APPDATA_PATH = re.compile(rb"(?:[\\/]App" + rb"Data[\\/]|App" + rb"Data[\\/](?:Local|Roaming|LocalLow))", re.I)
 RE_APPDATA_WORD = re.compile(rb"app" + rb"data", re.I)
-RE_APPDATA_SAFE = re.compile(rb"(?:FOLDERID_LocalApp" + rb"Data|%LOCALAPP" + rb"DATA%|LOCALAPP" + rb"DATA)", re.I)
+RE_APPDATA_SAFE = re.compile(rb"(?:FOLDERID_(?:Local|Roaming)App" + rb"Data|%LOCALAPP" + rb"DATA%|LOCALAPP" + rb"DATA)", re.I)
 RE_USERS_WORD = re.compile(rb"\bus" + rb"ers\b", re.I)
+# the game keeps one folder per account under "Minecraft Bedrock\Users"; the name is fixed, not personal
+RE_USERS_SAFE = re.compile(rb'L"Minecraft Bedrock" / L"Us' + rb'ers"')
 RE_EMAIL = re.compile(rb"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
 RE_BINARY_EMAIL = re.compile(
     rb"[A-Za-z0-9._%+-]{2,}@[A-Za-z0-9-]{2,}\.(?:com|de|net|org|io|gg|eu|me|dev|app|info|uk|fr|nl|at|ch|xyz|edu|gov|ai|co)\b"
@@ -125,7 +127,7 @@ def scan_text_bytes(rel: str, data: bytes, identities: list[str], findings: list
 
     if not is_third_party and not is_license and not is_self:
         if not is_binary_asset:
-            for m in RE_USERS_WORD.finditer(data):
+            for m in RE_USERS_WORD.finditer(RE_USERS_SAFE.sub(b"", data)):
                 findings.append(f"{rel}: unexpected 'Users' occurrence")
                 break
         email_pat = RE_BINARY_EMAIL if is_binary_asset else RE_EMAIL

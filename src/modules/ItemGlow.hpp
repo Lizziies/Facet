@@ -23,6 +23,8 @@ public:
     ItemGlow();
     ~ItemGlow() override;
     bool available() const override;
+    // the slot hook is in and can tell where each item is, for Totem Lock
+    static bool slotsReadable();
     bool draws() const override;
     void onDisable() override;
     void onFrame(ImDrawList* draw) override;

@@ -4,18 +4,21 @@
 #include "Lang.hpp"
 #include "Log.hpp"
 #include "Paths.hpp"
+#include "Prefs.hpp"
 #include "game/Allocator.hpp"
 #include "game/Game.hpp"
 #include "game/UiWork.hpp"
 #include "game/World.hpp"
 #include "hook/Dx.hpp"
 #include "hook/Frames.hpp"
-#include "hook/Stalls.hpp"
 #include "hook/GameInput.hpp"
 #include "hook/Hook.hpp"
 #include "hook/Input.hpp"
+#include "hook/Seconds.hpp"
+#include "hook/Stalls.hpp"
 #include "modules/ItemIcons.hpp"
 #include "modules/Module.hpp"
+#include "modules/SettingsGuard.hpp"
 #include "sig/Sigs.hpp"
 #include "ui/Theme.hpp"
 #include "ui/Ui.hpp"
@@ -58,6 +61,7 @@ static void boot() {
 #if defined(FACET_PLAYTEST) && !defined(FACET_BASELINE)
     uiwork::install();
 #endif
+    prefs::init(paths::root(), [](std::string_view m) { logger::write("info", m); }, [](std::string_view m) { logger::write("warn", m); });
     modules::init();
     if (!dx::install()) logger::error("overlay hooks failed, the menu stays off");
     logger::info("facet ready, press Right Shift in game");
@@ -96,6 +100,7 @@ static bool teardown() {
     }
     guard::removeNet();
     stalls::close();
+    seconds::close();
     logger::info("facet unloaded");
     logger::close();
     return true;
@@ -109,11 +114,13 @@ static DWORD WINAPI run(void*) {
         input::poll();
         gameinput::tick();
         config::tick();
+        settingsguard::tick();
         i18n::tick();
         icons::flushDisk();
         frames::flushLog();
 #ifdef FACET_PLAYTEST
         stalls::watch();
+        seconds::tick();
         uiwork::minute();
 #endif
         const auto now = GetTickCount64();

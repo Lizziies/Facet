@@ -10,5 +10,7 @@ void frame(HWND window);
 // game and render threads are and whether they are computing or waiting
 void watch();
 void close();
+// the thread that presented last, 0 before the first frame
+DWORD renderThread();
 
 }

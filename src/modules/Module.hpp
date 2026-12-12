@@ -30,10 +30,13 @@ public:
 
     // false when the game hooks it needs are missing on this version; the module is greyed out
     virtual bool available() const { return true; }
+    // on until the player turns it off, for modules that only make the game cheaper
+    virtual bool startsEnabled() const { return false; }
     virtual void onFrame(ImDrawList*) {}
     virtual void drawSettings() {}
     // a module that draws on screen asks for frames; the others cost nothing while the menu is closed
     virtual bool draws() const { return false; }
+    virtual void onEnable() {}
     virtual void onDisable() {}
 
     void loadConfig();

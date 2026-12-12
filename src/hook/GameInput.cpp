@@ -238,6 +238,7 @@ Track& trackOf(void* device) {
 }
 
 // GameInputMouseButtons: left 1, right 2, middle 4
+constexpr uint32_t leftButton = 1;
 constexpr uint32_t rightButton = 2;
 
 bool hasOffsetLocked() {
@@ -251,12 +252,19 @@ bool onMouse(int slot, void* self, uint8_t* state) {
     auto original = reinterpret_cast<MouseFn>(originals[slot]);
     bool blocked = ui::capturing();
     bool hold = !blocked && !depth && input::holdingUse();
-    if (depth || !self || (!blocked && !hold && !adjusting.load(std::memory_order_acquire))) return original(self, state);
+    bool lock = !blocked && !depth && input::guardingClicks();
+    if (depth || !self || (!blocked && !hold && !lock && !adjusting.load(std::memory_order_acquire))) return original(self, state);
     Nest nest;
     bool ok = original(self, state);
     if (!ok || !state) return ok;
     guard::call("gameinput mouse", [&] {
-        if (hold) *reinterpret_cast<uint32_t*>(state) &= ~rightButton;
+        auto& buttons = *reinterpret_cast<uint32_t*>(state);
+        if (hold) buttons &= ~rightButton;
+        for (int b = 0; lock && b < 2; b++) {
+            uint32_t bit = b ? rightButton : leftButton;
+            if (!(buttons & bit)) input::releaseClick(b);
+            else if (input::swallowClick(b)) buttons &= ~bit;
+        }
         if (!blocked && !adjusting.load(std::memory_order_acquire)) return;
         const Known* k = knownOf(self);
         if (!k) return;

@@ -17,4 +17,14 @@ void watch(IDXGIAdapter3* adapter);
 // writes the minute summary and the hitches of that minute; Facet's background thread only
 void flushLog();
 
+struct Second {
+    unsigned frames = 0, slow = 0;
+    double ms = 0.0, worst = 0.0, present = 0.0;
+};
+// the frames since the last call, for the playtest second log; Facet's background thread only
+Second second();
+unsigned videoMb();
+// Presents seen so far on the active swapchain; any thread
+unsigned count();
+
 }

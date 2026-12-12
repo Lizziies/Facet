@@ -2,6 +2,7 @@
 #include "Inject.hpp"
 #include "Log.hpp"
 #include "Update.hpp"
+#include "core/Prefs.hpp"
 
 #include <windows.h>
 
@@ -50,6 +51,13 @@ void run() {
         bool known = !game || !game->unknown;
         // a restarted game can get the old pid back
         if (!game) autoDone = 0;
+        // only while the game is closed: inside it Facet's dll does this, and the game must not read half a restore
+        if (!game) {
+            guard.unlock();
+            prefs::tick(false);
+            guard.lock();
+            if (quit) break;
+        }
         current.game = game.has_value();
         current.window = game && game->window;
         current.version = game ? game->version : "";

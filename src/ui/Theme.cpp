@@ -316,7 +316,8 @@ void applyPickedKey() {
     config::touch();
 }
 
-constexpr const char* categories[] = {"All modules", "Crystal", "Totem", "Visual"};
+constexpr const char* categories[] = {"All modules", "Crystal", "Totem", "Visual", "Utility"};
+constexpr int categoryCount = int(std::size(categories));
 constexpr int infoPanel = -1;
 // the menu always shows one page on the right: a module's, or Info & Key
 int selected = 0;
@@ -372,7 +373,7 @@ int number(int index) {
     auto& list = modules::all();
     if (index < 0 || index >= int(list.size())) return 0;
     int n = 0;
-    for (int c = 1; c < 4; c++)
+    for (int c = 1; c < categoryCount; c++)
         for (int i = 0; i < int(list.size()); i++) {
             if (list[size_t(i)]->category() != categories[c]) continue;
             n++;
@@ -461,7 +462,7 @@ void sideRail(ImVec2 p, ImVec2 q, float rounding) {
     tracked(d, fontMono, 9.5f * sc, snap({x0 + 12.f * sc, y}), rgba(kicker, 1.f), upper(i18n::tr("Modules")), 1.15f * sc);
     y += 22.f * sc;
     auto& list = modules::all();
-    for (int i = 0; i < 4; i++) {
+    for (int i = 0; i < categoryCount; i++) {
         int count = 0;
         for (auto* m : list) count += i == 0 || m->category() == categories[i];
         ImGui::PushID(i);
@@ -587,7 +588,7 @@ void moduleList(ImVec2 a, ImVec2 b) {
         bool any = false;
         std::vector<int> shown;
         shown.reserve(list.size());
-        for (int c = 1; c < 4; c++) {
+        for (int c = 1; c < categoryCount; c++) {
             if (category > 0 && category != c) continue;
             shown.clear();
             for (int i = 0; i < int(list.size()); i++)
@@ -1375,6 +1376,7 @@ static const i18n::Entry german[] = {
     {"Crystal", "Crystal"},
     {"Totem", "Totem"},
     {"Visual", "Optik"},
+    {"Utility", "Extras"},
     {"Menu", "Menü"},
     {"Active", "Aktiv"},
     {"Enabled", "An"},

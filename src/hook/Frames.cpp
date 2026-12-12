@@ -51,6 +51,11 @@ std::mutex lock;
 Minute ready;
 bool pending = false;
 
+// handed over every 100 ms so the render thread takes the lock about ten times a second
+constexpr double secondSlowMs = 7.0;
+Second secCur, secReady;
+long long secHanded = 0;
+
 // Video memory is sampled once a second on Facet's own thread. A process past its local budget gets resources moved
 // to system memory by the OS, which shows up as stalls.
 struct Memory {
@@ -59,7 +64,7 @@ struct Memory {
 };
 std::mutex adapterLock;
 IDXGIAdapter3* adapter = nullptr;
-std::atomic<unsigned> videoNow{0}, budgetNow{0};
+std::atomic<unsigned> videoNow{0}, budgetNow{0}, presents{0};
 Memory mem;
 DWORD minuteFaultsAt = 0;
 ULONGLONG sampledAt = 0;
@@ -133,6 +138,11 @@ void interval(const Share& s, HWND window) {
     cur.facetMost = std::max(cur.facetMost, s.facet);
     cur.presentMost = std::max(cur.presentMost, s.present);
     if (s.ms > cur.worst.ms) cur.worst = s;
+    ++secCur.frames;
+    secCur.ms += s.ms;
+    secCur.worst = std::max(secCur.worst, s.ms);
+    secCur.present = std::max(secCur.present, s.present);
+    if (s.ms > secondSlowMs) ++secCur.slow;
     if (s.ms < hitchMs || (window && GetForegroundWindow() != window)) return;
     ++cur.hitchCount;
     if (cur.kept < maxHitches) cur.hitches[cur.kept++] = s;
@@ -183,11 +193,22 @@ void present(LARGE_INTEGER start, double overlayMs, HWND window) {
         interval({ms(start.QuadPart - previous.QuadPart), ms(facet - facetAt), lastPresent, ticks - ticksAt, faults - faultsAt,
                   videoNow.load(std::memory_order_relaxed), budgetNow.load(std::memory_order_relaxed)},
                  window);
+    if (start.QuadPart - secHanded >= qpf.QuadPart / 10) {
+        secHanded = start.QuadPart;
+        std::scoped_lock g(lock);
+        secReady.frames += secCur.frames;
+        secReady.slow += secCur.slow;
+        secReady.ms += secCur.ms;
+        secReady.worst = std::max(secReady.worst, secCur.worst);
+        secReady.present = std::max(secReady.present, secCur.present);
+        secCur = Second{};
+    }
     previous = start;
     facetAt = facet;
     ticksAt = ticks;
     faultsAt = faults;
     ++frameCount;
+    presents.fetch_add(1, std::memory_order_relaxed);
     overlayTotal += overlayMs;
     cur.overlayWorst = std::max(cur.overlayWorst, overlayMs);
     const double seconds = double(start.QuadPart - since.QuadPart) / double(qpf.QuadPart);
@@ -203,6 +224,13 @@ void present(LARGE_INTEGER start, double overlayMs, HWND window) {
     }
     reset(start);
 }
+
+Second second() {
+    std::scoped_lock g(lock);
+    return std::exchange(secReady, Second{});
+}
+
+unsigned videoMb() { return videoNow.load(std::memory_order_relaxed); }
 
 void flushLog() {
     const ULONGLONG now = GetTickCount64();
@@ -235,5 +263,7 @@ void flushLog() {
     }
     if (m.hitchCount > m.kept) logger::info("{} more hitches over {:.0f} ms this minute", m.hitchCount - m.kept, hitchMs);
 }
+
+unsigned count() { return presents.load(std::memory_order_relaxed); }
 
 }

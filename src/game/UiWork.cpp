@@ -6,10 +6,14 @@
 #include "sig/Sigs.hpp"
 
 #include <windows.h>
+#ifdef _MSC_VER
+#include <intrin.h>
+#endif
 
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cstring>
 #include <format>
 #include <mutex>
 #include <string_view>
@@ -26,6 +30,7 @@ struct Target {
     const char* label;
     uintptr_t rva;
     unsigned char prologue[32];
+    bool external = false;
 };
 
 // 1.26.65.1. Each takes at most four integer arguments and reads nothing from the caller's stack, so a timing
@@ -47,7 +52,8 @@ constexpr Target targets[] = {
     {"scene update", 0x4CAB940, {0x55, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x53, 0x48, 0x81, 0xEC, 0x78,
                                  0x0D, 0x00, 0x00, 0x48, 0x8D, 0xAC, 0x24, 0x80, 0x00, 0x00, 0x00, 0x0F, 0x29, 0xB5, 0xE0, 0x0C}},
     {"hud items", 0x4B5EB40, {0x55, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x53, 0x48, 0x81, 0xEC, 0xC8,
-                              0x03, 0x00, 0x00, 0x48, 0x8D, 0xAC, 0x24, 0x80, 0x00, 0x00, 0x00, 0x44, 0x0F, 0x29, 0x85, 0x30}},
+                              0x03, 0x00, 0x00, 0x48, 0x8D, 0xAC, 0x24, 0x80, 0x00, 0x00, 0x00, 0x44, 0x0F, 0x29, 0x85, 0x30},
+     true},
     {"hud chat", 0x4B6F7D0, {0x55, 0x56, 0x57, 0x53, 0x48, 0x81, 0xEC, 0x08, 0x01, 0x00, 0x00, 0x48, 0x8D, 0xAC, 0x24, 0x80,
                              0x00, 0x00, 0x00, 0x48, 0xC7, 0x85, 0x80, 0x00, 0x00, 0x00, 0xFE, 0xFF, 0xFF, 0xFF, 0x48, 0x89}},
     {"hud reset", 0x4B6F4D0, {0x56, 0x48, 0x81, 0xEC, 0x80, 0x00, 0x00, 0x00, 0x48, 0x89, 0xCE, 0x48, 0xB8, 0x1B, 0x00, 0x1C,
@@ -62,7 +68,7 @@ constexpr Target targets[] = {
                             0x09, 0x00, 0x00, 0x48, 0x8D, 0xAC, 0x24, 0x80, 0x00, 0x00, 0x00, 0x0F, 0x29, 0xB5, 0x20, 0x09}},
 };
 constexpr size_t targetCount = std::size(targets);
-constexpr size_t hudEvent = 5, binding = 8;
+constexpr size_t hudItems = 2, hudEvent = 5, binding = 8;
 constexpr int firstEvent = 10, lastEvent = 45;
 constexpr size_t slotCount = targetCount + (lastEvent - firstEvent + 1);
 constexpr size_t checkedFrom = 14;
@@ -94,6 +100,18 @@ struct Named {
 std::array<Named, 64> named;
 size_t namedCount = 0;
 std::mutex namedLock;
+
+// Factory builds by caller and factory component, to see which element a server UI keeps rebuilding. A factory is
+// logged by the order it was first seen in, not by its address.
+struct Build {
+    uintptr_t caller = 0, factory = 0;
+    unsigned calls = 0, number = 0;
+    long long ticks = 0;
+};
+std::array<Build, 48> builds;
+size_t buildCount = 0;
+unsigned factoriesSeen = 0;
+std::mutex buildLock;
 
 LARGE_INTEGER qpf{};
 long long longTicks = 0, namedTicks = 0;
@@ -160,9 +178,34 @@ void record(size_t slot, long long start, long long end, int name = -1) {
 
 double ms(long long ticks) { return double(ticks) * 1000.0 / double(qpf.QuadPart); }
 
+void noteBuild(uintptr_t caller, uintptr_t factory, long long t) {
+    const auto base = reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr));
+    caller -= base;
+    std::scoped_lock g(buildLock);
+    size_t i = 0;
+    while (i < buildCount && (builds[i].caller != caller || builds[i].factory != factory)) ++i;
+    if (i == buildCount) {
+        if (buildCount == builds.size()) return;
+        unsigned number = 0;
+        for (size_t k = 0; k < buildCount && !number; ++k)
+            if (builds[k].factory == factory) number = builds[k].number;
+        builds[i] = Build{caller, factory, 0, number ? number : ++factoriesSeen, 0};
+        ++buildCount;
+    }
+    ++builds[i].calls;
+    builds[i].ticks += t;
+}
+
+#ifdef _MSC_VER
+#define CALLER reinterpret_cast<uintptr_t>(_ReturnAddress())
+#else
+#define CALLER reinterpret_cast<uintptr_t>(__builtin_return_address(0))
+#endif
+
 template <size_t I>
 unsigned long long timed(unsigned long long a, unsigned long long b, unsigned long long c, unsigned long long d) {
     hook::Active hold;
+    const uintptr_t caller = CALLER;
     LARGE_INTEGER start, end;
     QueryPerformanceCounter(&start);
     const auto result = originals[I](a, b, c, d);
@@ -173,6 +216,7 @@ unsigned long long timed(unsigned long long a, unsigned long long b, unsigned lo
         // pages mapped and the read is guarded
         const int name = I == binding && t >= namedTicks ? nameOf(a, t) : -1;
         record(slotOf(I, b), start.QuadPart, end.QuadPart, name);
+        if (I == 0) noteBuild(caller, uintptr_t(a), t);
     });
     return result;
 }
@@ -216,6 +260,7 @@ template <size_t... I>
 int installAll(uintptr_t base, std::index_sequence<I...>) {
     int done = 0;
     auto one = [&](size_t i, Fn detour) {
+        if (targets[i].external) return;
         const uintptr_t at = base + targets[i].rva;
         if (!matches(at, targets[i])) {
             logger::warn("ui timing: {} at +0x{:X} looks different, not timed", targets[i].label, targets[i].rva);
@@ -242,7 +287,7 @@ void install() {
     const int done = installAll(base, std::make_index_sequence<targetCount>{});
     active = done > 0;
     minuteStart = GetTickCount64();
-    logger::info("ui timing: {} of {} game functions timed", done, targetCount);
+    logger::info("ui timing: {} of {} game functions timed, the hud tick through ui boost", done, targetCount - 1);
 }
 
 void minute() {
@@ -283,6 +328,50 @@ void minute() {
         for (size_t i = 0; i < namedCount; ++i) named[i].calls = 0, named[i].ticks = named[i].worst = 0;
     }
     if (!out.empty()) logger::info("ui bindings over 1 ms: {}", out);
+
+    std::vector<Build> top;
+    {
+        std::scoped_lock g(buildLock);
+        for (size_t i = 0; i < buildCount; ++i)
+            if (builds[i].calls) top.push_back(builds[i]);
+        for (size_t i = 0; i < buildCount; ++i) builds[i].calls = 0, builds[i].ticks = 0;
+    }
+    std::sort(top.begin(), top.end(), [](auto& x, auto& y) { return x.ticks > y.ticks; });
+    if (top.size() > 6) top.resize(6);
+    out.clear();
+    for (auto& b : top) {
+        if (!out.empty()) out += "; ";
+        out += std::format("factory {} from +0x{:X} {}x {:.0f} ms", b.number, b.caller, b.calls, ms(b.ticks));
+    }
+    if (!out.empty()) logger::info("ui builds: {}", out);
+}
+
+void hudTick(long long start, long long end) {
+    if (!active) return;
+    guard::call("ui timing", [&] { record(hudItems, start, end); });
+}
+
+// which hud texts came right before a stall, to tell what a pack's own build followed
+constexpr const char* askNames[] = {"item_text_factory", "hud_title_text_factory", "hud_actionbar_text_factory",
+                                    "chat_item_factory", "hud_tip_text_factory"};
+constexpr const char* askLabels[] = {"popup", "title", "actionbar", "chat line", "tip"};
+std::array<std::atomic<long long>, std::size(askNames)> lastAsk{};
+
+void asked(const char* factory, long long at) {
+    for (size_t i = 0; i < std::size(askNames); ++i)
+        if (!std::strcmp(factory, askNames[i])) return lastAsk[i].store(at, std::memory_order_relaxed);
+}
+
+std::string asksAround(long long from, long long to) {
+    if (!active) return {};
+    std::string out;
+    for (size_t i = 0; i < std::size(askNames); ++i) {
+        const long long at = lastAsk[i].load(std::memory_order_relaxed);
+        if (!at || at > to || ms(from - at) > 2000.0) continue;
+        if (!out.empty()) out += ", ";
+        out += std::format("{} {:+.0f} ms", askLabels[i], ms(at - from));
+    }
+    return out.empty() ? std::string("no hud text in the 2 s before") : "last hud texts " + out;
 }
 
 std::string during(long long from, long long to) {

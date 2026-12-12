@@ -25,6 +25,8 @@ constexpr size_t maxFrames = 48;
 constexpr size_t stackWords = 16384;
 
 std::atomic<long long> lastFrame{0};
+// The worker can come back long after the stall ended, so the present that ended it notes its own time.
+std::atomic<long long> watched{0}, watchedEnd{0};
 std::atomic<DWORD> renderId{0};
 std::atomic<HWND> gameWindow{nullptr};
 
@@ -262,6 +264,8 @@ void sample(double at) {
 }
 
 void begin(long long frame, double gap) {
+    watchedEnd.store(0, std::memory_order_relaxed);
+    watched.store(frame, std::memory_order_release);
     track(render, renderId.load(std::memory_order_relaxed));
     loadModules();
     stall = Stall{};
@@ -281,13 +285,15 @@ std::string busy(const Thread& t, ULONG64 since, double tsc) {
 
 void finish(long long next) {
     stall.active = false;
+    watched.store(0, std::memory_order_relaxed);
+    if (const long long end = watchedEnd.load(std::memory_order_acquire); end > stall.frame) next = end;
     ++loggedThisMinute;
     const double ms = double(next - stall.frame) * 1000.0 / double(qpf.QuadPart);
     const double tsc = double(__rdtsc() - stall.tsc);
     const bool shared = game.id && game.id == render.id;
-    logger::info("stall {:.0f} ms: game thread busy {}, render thread {} after the first {:.0f} ms; ui: {}", ms,
+    logger::info("stall {:.0f} ms: game thread busy {}, render thread {} after the first {:.0f} ms; ui: {}; {}", ms,
                  busy(game, game.cycles, tsc), shared ? "is the same thread" : "busy " + busy(render, render.cycles, tsc),
-                 stall.taken[0].at, uiwork::during(stall.frame, next));
+                 stall.taken[0].at, uiwork::during(stall.frame, next), uiwork::asksAround(stall.frame, next));
     for (int i = 0; i < stall.samples; ++i) {
         const auto& s = stall.taken[i];
         logger::info("stall at {:.0f} ms, game: {}", s.at, describe(s.game));
@@ -319,7 +325,8 @@ void frame(HWND window) {
     QueryPerformanceCounter(&now);
     renderId.store(GetCurrentThreadId(), std::memory_order_relaxed);
     gameWindow.store(window, std::memory_order_relaxed);
-    lastFrame.store(now.QuadPart, std::memory_order_release);
+    const long long prev = lastFrame.exchange(now.QuadPart, std::memory_order_acq_rel);
+    if (prev && prev == watched.load(std::memory_order_acquire)) watchedEnd.store(now.QuadPart, std::memory_order_release);
 }
 
 void watch() {
@@ -345,6 +352,8 @@ void watch() {
     if (GetForegroundWindow() != gameWindow.load(std::memory_order_relaxed)) return;
     begin(last, gap);
 }
+
+DWORD renderThread() { return renderId.load(std::memory_order_relaxed); }
 
 void close() {
     for (auto* t : {&game, &render}) {

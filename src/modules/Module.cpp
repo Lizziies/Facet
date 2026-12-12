@@ -5,14 +5,16 @@ void Module::setEnabled(bool on) {
     if (on == enabled_) return;
     if (on && !available()) return;
     enabled_ = on;
-    if (!on) onDisable();
+    if (on) onEnable();
+    else onDisable();
     config::module(name_)["enabled"] = on;
     config::touch();
 }
 
 void Module::loadConfig() {
     auto& m = config::module(name_);
-    enabled_ = config::read(m, "enabled", false) && available();
+    enabled_ = config::read(m, "enabled", startsEnabled()) && available();
+    if (enabled_) onEnable();
 }
 
 nlohmann::json& Module::settings() {

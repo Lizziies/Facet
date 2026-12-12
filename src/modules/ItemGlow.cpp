@@ -1,5 +1,6 @@
 #include "ItemGlow.hpp"
 #include "ItemIcons.hpp"
+#include "TotemLock.hpp"
 #include "core/Guard.hpp"
 #include "core/Lang.hpp"
 #include "core/Log.hpp"
@@ -122,7 +123,7 @@ int kindOf(uintptr_t item) {
     return k;
 }
 
-void collect(ItemGlow& glow, bool highlight, unsigned preview, uintptr_t self, uintptr_t ctx, uintptr_t control) {
+void collect(ItemGlow& glow, bool highlight, bool lock, unsigned preview, uintptr_t self, uintptr_t ctx, uintptr_t control) {
     if (offStack < 0 || offStackItem < 0 || offControlPos < 0 || offControlSize < 0) return;
     uintptr_t item = mem::pointer(mem::pointer(self + offStack + offStackItem));
     if (!item) return;
@@ -130,7 +131,8 @@ void collect(ItemGlow& glow, bool highlight, unsigned preview, uintptr_t self, u
     if (kind < 0) return;
     const bool showGlow = highlight && glow.wants(kind);
     const bool capture = preview & (1u << kind);
-    if (!showGlow && !capture) return;
+    const bool locked = lock && kind == ItemGlow::Totem;
+    if (!showGlow && !capture && !locked) return;
     float s = gui::scale(ctx);
     if (s <= 0.f) return;
     float x = mem::get<float>(control + offControlPos), y = mem::get<float>(control + offControlPos + 4);
@@ -138,6 +140,7 @@ void collect(ItemGlow& glow, bool highlight, unsigned preview, uintptr_t self, u
     if (!(w > 0.f && h > 0.f && w < 200.f && h < 200.f)) return;
     if (capture) icons::seen(kind, x * s, y * s, w * s, h * s);
     if (showGlow) glow.add({x * s, y * s, w * s, h * s, s, kind});
+    if (locked) totemlock::seen({x * s, y * s, w * s, h * s, s});
 }
 
 void render(void* self, void* ctx, void* client, void* control, int pass, void* clip) {
@@ -146,9 +149,10 @@ void render(void* self, void* ctx, void* client, void* control, int pass, void* 
     ItemGlow* glow = owner.load();
     if (!glow) return;
     const bool highlight = glow->enabled();
+    const bool lock = totemlock::listening();
     const unsigned preview = icons::captureMask();
-    if (!highlight && !preview) return;
-    guard::call("item glow", [&] { collect(*glow, highlight, preview, uintptr_t(self), uintptr_t(ctx), uintptr_t(control)); });
+    if (!highlight && !lock && !preview) return;
+    guard::call("item glow", [&] { collect(*glow, highlight, lock, preview, uintptr_t(self), uintptr_t(ctx), uintptr_t(control)); });
 }
 
 void install() {
@@ -196,6 +200,8 @@ ItemGlow::ItemGlow()
 ItemGlow::~ItemGlow() { owner = nullptr; }
 
 bool ItemGlow::available() const { return hooked; }
+
+bool ItemGlow::slotsReadable() { return hooked && offStack >= 0 && offStackItem >= 0 && offControlPos >= 0 && offControlSize >= 0; }
 
 bool ItemGlow::draws() const { return hasSlots_.load(std::memory_order_relaxed); }
 

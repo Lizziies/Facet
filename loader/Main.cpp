@@ -5,6 +5,7 @@
 #include "Update.hpp"
 #include "View.hpp"
 #include "Worker.hpp"
+#include "core/Prefs.hpp"
 
 #include <windows.h>
 #include <d3d11.h>
@@ -319,6 +320,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
     view::Settings settings = readSettings();
     view::Settings saved = settings;
     worker::setAuto(settings.autoInject);
+    prefs::init(settingsFile().parent_path(), loaderlog::info, loaderlog::warn);
     worker::start(dll);
 #ifndef FACET_PLAYTEST
     update::start(exe, window);

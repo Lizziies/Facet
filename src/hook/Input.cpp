@@ -48,6 +48,14 @@ static std::atomic<bool> rightSeen{false};
 // renewed every tick, so a world left or a hook that stops calling never leaves the button held
 constexpr ULONGLONG holdMs = 150;
 
+static std::atomic<bool (*)(int)> clickTest{nullptr};
+static std::array<std::atomic<bool>, 2> pressDown{};
+static std::array<std::atomic<bool>, 2> pressEaten{};
+// a release is only kept from a channel that also lost the press
+static std::array<std::atomic<bool>, 2> wmEaten{};
+static std::array<std::atomic<bool>, 2> rawEaten{};
+static std::atomic<int> eatenClicks{0};
+
 static int resolveVk(WPARAM wp, LPARAM lp) {
     int vk = int(wp);
     UINT scan = (lp >> 16) & 0xFF;
@@ -137,6 +145,21 @@ static LRESULT CALLBACK proc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
     if (!next) return DefWindowProcW(w, msg, wp, lp);
     if (client::unloading()) return CallWindowProcW(next, w, msg, wp, lp);
     if ((msg == WM_RBUTTONDOWN || msg == WM_RBUTTONDBLCLK) && holdingUse()) return 0;
+    if (msg >= WM_LBUTTONDOWN && msg <= WM_RBUTTONDBLCLK && guardingClicks()) {
+        int b = msg >= WM_RBUTTONDOWN;
+        bool press = msg == WM_LBUTTONDOWN || msg == WM_LBUTTONDBLCLK || msg == WM_RBUTTONDOWN || msg == WM_RBUTTONDBLCLK;
+        bool eat = false;
+        guard::call("click lock", [&] {
+            if (press) {
+                eat = swallowClick(b);
+                if (eat) wmEaten[b] = true;
+                return;
+            }
+            releaseClick(b);
+            eat = wmEaten[b].exchange(false);
+        });
+        if (eat) return 0;
+    }
     // mouse input only matters to Facet while the menu is open; otherwise the game gets it without a detour
     if ((msg == WM_INPUT || (msg >= WM_MOUSEFIRST && msg <= WM_MOUSELAST)) && !ui::capturing()) return CallWindowProcW(next, w, msg, wp, lp);
     LRESULT result = 0;
@@ -195,14 +218,26 @@ static BOOL WINAPI getCursorPos(LPPOINT p) {
 
 static bool heldKey(int vk) { return vk == VK_RBUTTON && oursDepth == 0 && holdingUse(); }
 
+static SHORT guardedButton(int vk, SHORT state) {
+    if ((vk != VK_LBUTTON && vk != VK_RBUTTON) || !guardingClicks()) return state;
+    int b = vk == VK_RBUTTON;
+    if (!(state & 0x8000)) {
+        releaseClick(b);
+        return state;
+    }
+    bool eat = false;
+    guard::call("click lock", [&] { eat = swallowClick(b); });
+    return eat ? 0 : state;
+}
+
 static SHORT WINAPI getAsyncKeyState(int vk) {
     hook::Active active;
-    return blocking() || heldKey(vk) ? 0 : oGetAsyncKeyState(vk);
+    return blocking() || heldKey(vk) ? 0 : guardedButton(vk, oGetAsyncKeyState(vk));
 }
 
 static SHORT WINAPI getKeyState(int vk) {
     hook::Active active;
-    return blocking() || heldKey(vk) ? 0 : oGetKeyState(vk);
+    return blocking() || heldKey(vk) ? 0 : guardedButton(vk, oGetKeyState(vk));
 }
 
 static UINT WINAPI getRawInputData(HRAWINPUT h, UINT cmd, LPVOID data, PUINT size, UINT header) {
@@ -211,12 +246,27 @@ static UINT WINAPI getRawInputData(HRAWINPUT h, UINT cmd, LPVOID data, PUINT siz
     if (!data || r == UINT(-1) || r < sizeof(RAWINPUTHEADER) || cmd != RID_INPUT) return r;
     bool block = blocking();
     bool hold = !block && oursDepth == 0 && holdingUse();
-    if (!block && !hold) return r;
+    bool lock = !block && guardingClicks();
+    if (!block && !hold && !lock) return r;
     guard::call("rawInput", [&] {
         auto* in = static_cast<RAWINPUT*>(data);
         if (!block) {
-            if (in->header.dwType == RIM_TYPEMOUSE && r >= offsetof(RAWINPUT, data.mouse) + sizeof(RAWMOUSE))
-                in->data.mouse.usButtonFlags &= ~RI_MOUSE_RIGHT_BUTTON_DOWN;
+            if (in->header.dwType != RIM_TYPEMOUSE || r < offsetof(RAWINPUT, data.mouse) + sizeof(RAWMOUSE)) return;
+            USHORT& flags = in->data.mouse.usButtonFlags;
+            if (hold) flags &= ~RI_MOUSE_RIGHT_BUTTON_DOWN;
+            if (!lock) return;
+            static constexpr USHORT down[] = {RI_MOUSE_LEFT_BUTTON_DOWN, RI_MOUSE_RIGHT_BUTTON_DOWN};
+            static constexpr USHORT up[] = {RI_MOUSE_LEFT_BUTTON_UP, RI_MOUSE_RIGHT_BUTTON_UP};
+            for (int b = 0; b < 2; b++) {
+                if ((flags & down[b]) && swallowClick(b)) {
+                    flags &= ~down[b];
+                    rawEaten[b] = true;
+                }
+                if (flags & up[b]) {
+                    releaseClick(b);
+                    if (rawEaten[b].exchange(false)) flags &= ~up[b];
+                }
+            }
             return;
         }
         if (in->header.dwType == RIM_TYPEMOUSE && r >= offsetof(RAWINPUT, data.mouse) + sizeof(RAWMOUSE)) {
@@ -395,6 +445,33 @@ bool holdingUse() {
 
 int heldUses() { return held; }
 
+void guardClicks(bool (*test)(int)) {
+    clickTest = test;
+    if (test) return;
+    for (int b = 0; b < 2; b++) pressDown[b] = pressEaten[b] = wmEaten[b] = rawEaten[b] = false;
+}
+
+bool guardingClicks() { return clickTest.load(std::memory_order_relaxed) && oursDepth == 0 && !inGame && !ui::capturing(); }
+
+// Each input channel reports the press on its own, so the decision is made once, when the first one sees it, and
+// the others follow it until the button is let go.
+bool swallowClick(int b) {
+    auto test = clickTest.load();
+    if (!test || b < 0 || b > 1) return false;
+    if (pressDown[b].load()) return pressEaten[b];
+    bool eat = test(b);
+    pressEaten[b] = eat;
+    if (!pressDown[b].exchange(true) && eat) eatenClicks++;
+    return eat;
+}
+
+void releaseClick(int b) {
+    if (b < 0 || b > 1) return;
+    pressDown[b] = false;
+}
+
+int swallowedClicks() { return eatenClicks; }
+
 // poll() only looks every 10 ms, and a cursor that showed for a moment (the menu's free cursor over the title bar
 // or another window, a screen just closed) is no game screen. Both are asked again on the reading's own thread.
 bool gameScreen() {
@@ -412,6 +489,8 @@ void poll() {
         return;
     }
     inGame = gameHasMouse();
+    if (inGame)
+        for (auto& d : pressDown) d = false;
     if (inGame || ui::menuOpen()) mouseSeenAt = GetTickCount64();
     Ours ours;
     std::array<bool, 256> now{};

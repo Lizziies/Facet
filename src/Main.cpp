@@ -1,4 +1,5 @@
 #include "core/Client.hpp"
+#include "core/Prefs.hpp"
 #include "hook/Dx.hpp"
 #include "ui/Ui.hpp"
 
@@ -12,7 +13,9 @@ static HANDLE once = nullptr;
 extern "C" __declspec(dllexport) double facetOverlayMs() { return dx::overlayMs(); }
 extern "C" __declspec(dllexport) int facetOverlayVertices() { return ui::lastVertices(); }
 
-BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID) {
+BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID exiting) {
+    // the game is closing: every other thread is gone, and its last options write may have been the defaults again
+    if (reason == DLL_PROCESS_DETACH && exiting) prefs::finish();
     if (reason == DLL_PROCESS_DETACH && once) {
         CloseHandle(once);
         once = nullptr;

@@ -16,6 +16,26 @@ static uintptr_t selfBase = 0;
 static uintptr_t selfEnd = 0;
 static std::atomic<int> faults{0};
 static std::atomic<int> netFaults{0};
+static std::atomic<unsigned long long> spent{0};
+static thread_local int timedDepth = 0;
+
+unsigned long long spentTicks() { return spent.load(std::memory_order_relaxed); }
+
+// MSVC refuses __try next to objects with destructors, so the timing is a plain enter/leave pair
+static long long enter() {
+    if (timedDepth++) return 0;
+    LARGE_INTEGER now;
+    QueryPerformanceCounter(&now);
+    return now.QuadPart;
+}
+
+static void leave(long long start) {
+    timedDepth--;
+    if (!start) return;
+    LARGE_INTEGER now;
+    QueryPerformanceCounter(&now);
+    spent.fetch_add(static_cast<unsigned long long>(now.QuadPart - start), std::memory_order_relaxed);
+}
 
 void report(const char* where, const char* what) {
     failed = true;
@@ -34,6 +54,7 @@ static int filter(unsigned code, const char* where) {
 
 // a nested guard keeps its own result, the outer one only sees whether its own body failed
 bool run(const char* where, void (*fn)(void*), void* ctx) {
+    const long long start = enter();
     bool outer = failed;
     failed = false;
     bool ok = true;
@@ -46,6 +67,7 @@ bool run(const char* where, void (*fn)(void*), void* ctx) {
     guardedDepth--;
     ok = ok && !failed;
     failed = outer;
+    leave(start);
     return ok;
 }
 #else
@@ -134,12 +156,14 @@ __attribute__((noinline)) DWORD attempt(void (*fn)(void*), void* ctx) {
 bool trapping() { return trapHandle != nullptr; }
 
 bool run(const char* where, void (*fn)(void*), void* ctx) {
+    const long long start = enter();
     bool outer = failed;
     failed = false;
     DWORD code = attempt(fn, ctx);
     if (code) report(where, std::format("exception 0x{:08X}", unsigned(code)).c_str());
     bool ok = !code && !failed;
     failed = outer;
+    leave(start);
     return ok;
 }
 #endif

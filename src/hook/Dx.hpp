@@ -20,8 +20,6 @@ bool install();
 bool unhookTables();
 bool retire(unsigned timeoutMs);
 void release();
-// logs the once-per-minute frame stats from Facet's background thread instead of the render thread
-void flushPerfLog();
 
 HWND window();
 // frame time of Facet's own drawing, for the performance line in the menu

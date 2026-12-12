@@ -140,29 +140,38 @@ void noteTotem(const slots::Seen& seen) {
     if (totems.size() < 32) totems.push_back({seen, now});
 }
 
-void collect(uintptr_t self, uintptr_t ctx, uintptr_t control) {
-    ItemGlow* glow = owner.load();
-    // the icons for the menu preview are taken even with the module off
-    if (!glow || offStack < 0 || offStackItem < 0 || offControlPos < 0 || offControlSize < 0) return;
+void collect(ItemGlow& glow, bool highlight, bool offhand, unsigned preview, uintptr_t self, uintptr_t ctx, uintptr_t control) {
+    if (offStack < 0 || offStackItem < 0 || offControlPos < 0 || offControlSize < 0) return;
     uintptr_t item = mem::pointer(mem::pointer(self + offStack + offStackItem));
     if (!item) return;
     int kind = kindOf(item);
     if (kind < 0) return;
+    const bool showGlow = highlight && glow.wants(kind);
+    const bool capture = preview & (1u << kind);
+    if (!showGlow && !capture && !offhand) return;
     float s = gui::scale(ctx);
     if (s <= 0.f) return;
     float x = mem::get<float>(control + offControlPos), y = mem::get<float>(control + offControlPos + 4);
     float w = mem::get<float>(control + offControlSize), h = mem::get<float>(control + offControlSize + 4);
     if (!(w > 0.f && h > 0.f && w < 200.f && h < 200.f)) return;
-    icons::seen(kind, x * s, y * s, w * s, h * s);
-    lastScale = s;
-    if (kind == ItemGlow::Totem && input::gameMouse()) noteTotem({x * s, y * s, w * s, h * s});
-    if (glow->enabled() && glow->wants(kind)) glow->add({x * s, y * s, w * s, h * s, s, kind});
+    if (capture) icons::seen(kind, x * s, y * s, w * s, h * s);
+    if (offhand) {
+        lastScale = s;
+        if (kind == ItemGlow::Totem && input::gameMouse()) noteTotem({x * s, y * s, w * s, h * s});
+    }
+    if (showGlow) glow.add({x * s, y * s, w * s, h * s, s, kind});
 }
 
 void render(void* self, void* ctx, void* client, void* control, int pass, void* clip) {
     hook::Active active;
     originalRender(self, ctx, client, control, pass, clip);
-    guard::call("item glow", [&] { collect(uintptr_t(self), uintptr_t(ctx), uintptr_t(control)); });
+    ItemGlow* glow = owner.load();
+    if (!glow) return;
+    const bool highlight = glow->enabled();
+    const bool offhand = glow->tracksOffhand();
+    const unsigned preview = icons::captureMask();
+    if (!highlight && !offhand && !preview) return;
+    guard::call("item glow", [&] { collect(*glow, highlight, offhand, preview, uintptr_t(self), uintptr_t(ctx), uintptr_t(control)); });
 }
 
 void install() {
@@ -177,10 +186,11 @@ void install() {
 
 }
 
-ItemGlow::ItemGlow()
+ItemGlow::ItemGlow(const Module& offhandWarning)
     : Module("Totem Highlight",
              "Totems glow in every slot: hotbar, inventory, offhand and chests, so you find the next one right away when "
-             "you re-totem. Crystals, anchors, glowstone and obsidian too if you want, each in its own color.") {
+             "you re-totem. Crystals, anchors, glowstone and obsidian too if you want, each in its own color."),
+      offhandWarning_(offhandWarning) {
     present("Item Highlight", "Totem", "highlight", "Totems and crystals glow in every slot.");
     auto& s = settings();
     for (int k = 0; k < KindCount; k++) {
@@ -223,6 +233,7 @@ void ItemGlow::onDisable() {
 
 void ItemGlow::add(const Slot& s) {
     std::scoped_lock g(lock_);
+    if (!enabled()) return;
     for (auto& p : pending_)
         if (std::fabs(p.x - s.x) < 0.5f && std::fabs(p.y - s.y) < 0.5f) return;
     if (pending_.size() < 256) {

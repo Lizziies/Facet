@@ -10,8 +10,10 @@ if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
 endif()
 
 if(NOT DEFINED FACET_VERSION)
-    set(FACET_VERSION "0.3.6")
+    set(FACET_VERSION "0.3.7")
 endif()
+option(FACET_PLAYTEST "Build a local loader with updates and payload pruning disabled, and a dll that samples game stalls, times the game's UI work and counts page faults per hitch" OFF)
+option(FACET_BASELINE "Build a dll that only measures frames: no signatures, no game hooks and the game's allocator left alone, to compare against" OFF)
 if(NOT DEFINED FACET_REPO_OWNER)
     set(FACET_REPO_OWNER "Lizziies")
 endif()
@@ -49,7 +51,8 @@ set_source_files_properties(src/Facet.rc PROPERTIES OBJECT_DEPENDS
     "${FACET_VERSION_H};${CMAKE_CURRENT_SOURCE_DIR}/loader/fonts/InstrumentSerif-Italic.ttf;${CMAKE_CURRENT_SOURCE_DIR}/loader/fonts/BricolageGrotesque-Regular.ttf;${CMAKE_CURRENT_SOURCE_DIR}/loader/fonts/BricolageGrotesque-SemiBold.ttf;${CMAKE_CURRENT_SOURCE_DIR}/loader/fonts/JetBrainsMono-Regular.ttf;${CMAKE_CURRENT_SOURCE_DIR}/loader/hero.png")
 set_target_properties(Facet PROPERTIES PREFIX "")
 target_include_directories(Facet PRIVATE src ${CMAKE_CURRENT_BINARY_DIR} lib/minhook/include lib/imgui lib/imgui/backends lib/json lib/miniz lib/stb)
-target_compile_definitions(Facet PRIVATE FACET_VERSION="${FACET_VERSION}" WIN32_LEAN_AND_MEAN NOMINMAX UNICODE _UNICODE IMGUI_DEFINE_MATH_OPERATORS MINIZ_NO_STDIO MINIZ_NO_TIME)
+target_compile_definitions(Facet PRIVATE FACET_VERSION="${FACET_VERSION}" WIN32_LEAN_AND_MEAN NOMINMAX UNICODE _UNICODE IMGUI_DEFINE_MATH_OPERATORS MINIZ_NO_STDIO MINIZ_NO_TIME
+    $<$<BOOL:${FACET_PLAYTEST}>:FACET_PLAYTEST> $<$<BOOL:${FACET_BASELINE}>:FACET_BASELINE>)
 target_link_libraries(Facet PRIVATE d3d11 d3d12 dxgi d3dcompiler dwmapi imm32 version shell32 ole32 user32)
 
 # the loader carries Facet.dll as resource 10, so the release is a single exe that runs from anywhere
@@ -68,7 +71,8 @@ set_source_files_properties(${FACET_PAYLOAD_RC} PROPERTIES OBJECT_DEPENDS ${FACE
 target_include_directories(FacetLoader PRIVATE ${CMAKE_CURRENT_BINARY_DIR} lib/imgui lib/imgui/backends lib/json)
 target_compile_definitions(FacetLoader PRIVATE UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN _WIN32_WINNT=0x0A00 IMGUI_DEFINE_MATH_OPERATORS
     FACET_VERSION="${FACET_VERSION}"
-    FACET_REPO_OWNER="${FACET_REPO_OWNER}" FACET_REPO_NAME="${FACET_REPO_NAME}")
+    FACET_REPO_OWNER="${FACET_REPO_OWNER}" FACET_REPO_NAME="${FACET_REPO_NAME}"
+    $<$<BOOL:${FACET_PLAYTEST}>:FACET_PLAYTEST>)
 set_source_files_properties(loader/Loader.rc PROPERTIES OBJECT_DEPENDS
     "${FACET_VERSION_H};${CMAKE_CURRENT_SOURCE_DIR}/loader/facet.ico;${CMAKE_CURRENT_SOURCE_DIR}/loader/Loader.manifest;${CMAKE_CURRENT_SOURCE_DIR}/loader/hero.png;${CMAKE_CURRENT_SOURCE_DIR}/loader/fonts/BricolageGrotesque-Regular.ttf;${CMAKE_CURRENT_SOURCE_DIR}/loader/fonts/BricolageGrotesque-SemiBold.ttf;${CMAKE_CURRENT_SOURCE_DIR}/loader/fonts/InstrumentSerif-Italic.ttf;${CMAKE_CURRENT_SOURCE_DIR}/loader/fonts/JetBrainsMono-Regular.ttf")
 target_link_libraries(FacetLoader PRIVATE advapi32 bcrypt user32 windowscodecs d3d11 dxgi d3dcompiler dwmapi imm32 version shell32 ole32 winhttp)

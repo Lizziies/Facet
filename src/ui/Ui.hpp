@@ -7,14 +7,15 @@ struct ID3D11DeviceContext;
 
 namespace ui {
 
+// compiles the menu's shaders on Facet's thread, ahead of the first frame on the render thread
+void prepare();
 bool init(HWND window, ID3D11Device* device, ID3D11DeviceContext* context);
-void frame();
+bool frame();
 void unbind();
 void shutdown();
 
 // nothing to show: the overlay skips the whole ImGui frame, so a closed menu costs nothing
 bool wantsFrame();
-bool drewLastFrame();
 
 bool menuOpen();
 // the menu takes mouse and keyboard; false again the moment it starts closing

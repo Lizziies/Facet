@@ -4,9 +4,13 @@
 #include "Lang.hpp"
 #include "Log.hpp"
 #include "Paths.hpp"
+#include "game/Allocator.hpp"
 #include "game/Game.hpp"
+#include "game/UiWork.hpp"
 #include "game/World.hpp"
 #include "hook/Dx.hpp"
+#include "hook/Frames.hpp"
+#include "hook/Stalls.hpp"
 #include "hook/GameInput.hpp"
 #include "hook/Hook.hpp"
 #include "hook/Input.hpp"
@@ -38,13 +42,22 @@ static void boot() {
     config::load();
     input::setMenuKey(config::read(config::root(), "menuKey", 0));
     theme::preloadHero();
+    ui::prepare();
     sigs::load();
     if (!hook::init()) {
         logger::error("minhook init failed");
         return;
     }
+#ifdef FACET_BASELINE
+    logger::info("baseline build: no game hooks, the game's allocator left as it is");
+#else
+    alloc::tune();
+#endif
     game::init();
     world::init();
+#if defined(FACET_PLAYTEST) && !defined(FACET_BASELINE)
+    uiwork::install();
+#endif
     modules::init();
     if (!dx::install()) logger::error("overlay hooks failed, the menu stays off");
     logger::info("facet ready, press Right Shift in game");
@@ -69,6 +82,7 @@ static bool teardown() {
         return false;
     }
     input::holdUse(false);
+    alloc::restore();
     dx::release();
     icons::flushDisk();
     config::save();
@@ -81,6 +95,7 @@ static bool teardown() {
         return false;
     }
     guard::removeNet();
+    stalls::close();
     logger::info("facet unloaded");
     logger::close();
     return true;
@@ -88,17 +103,30 @@ static bool teardown() {
 
 static DWORD WINAPI run(void*) {
     boot();
+    logger::flush();
+    ULONGLONG nextLog = GetTickCount64() + 250;
     while (!unloadAsked) {
         input::poll();
         gameinput::tick();
         config::tick();
         i18n::tick();
         icons::flushDisk();
-        dx::flushPerfLog();
+        frames::flushLog();
+#ifdef FACET_PLAYTEST
+        stalls::watch();
+        uiwork::minute();
+#endif
+        const auto now = GetTickCount64();
+        if (now >= nextLog) {
+            logger::flush();
+            nextLog = now + 250;
+        }
         if (unloadWaits && !gameinput::offset()) unloadAsked = true;
         Sleep(10);
     }
     if (teardown()) FreeLibraryAndExitThread(self, 0);
+    // A refused unload parks Facet but also ends this worker; no more producers should queue logs.
+    logger::close();
     return 0;
 }
 

@@ -7,6 +7,8 @@
 namespace logger {
 
 void open();
+// Called only by the client worker; producers never perform file I/O.
+void flush();
 void close();
 void write(std::string_view level, std::string_view msg);
 

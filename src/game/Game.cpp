@@ -38,7 +38,6 @@ struct Hidden {
     ULONGLONG until = 0;
     std::array<uint8_t, 32> shape{};
     bool hadFlag = false;
-    bool logged = false;
 };
 
 // Every write into the registry happens on the game thread, in the attack hook and the local player's tick, so it
@@ -95,10 +94,6 @@ void apply(Hidden& h, uintptr_t shape) {
         uint8_t byte = 0;
         if (mem::read(flags + bit / 8, byte)) mem::write<uint8_t>(flags + bit / 8, uint8_t(byte | (1u << (bit % 8))));
     }
-    if (!h.logged) {
-        h.logged = true;
-        logger::info("crystal optimizer: crystal {:x} hidden (shape {}, flags {})", h.ref.id, shape ? "moved" : "missing", flags ? "set" : "missing");
-    }
 }
 
 void restore(const Hidden& h, uintptr_t shape) {
@@ -133,7 +128,11 @@ void playerTick(uintptr_t player) {
         if (!shape) return true;
         if (all || now >= h.until) {
             restore(h, shape);
-            if (!all) logger::info("crystal optimizer: crystal {:x} still there after the wait, put back", h.ref.id);
+            if (!all) {
+                static std::atomic<bool> reported{false};
+                if (!reported.load(std::memory_order_relaxed) && !reported.exchange(true, std::memory_order_relaxed))
+                    logger::info("crystal optimizer: restored a crystal after the wait");
+            }
             return true;
         }
         apply(h, shape);
@@ -222,6 +221,9 @@ bool hide(const Ref& e, int ms) {
     uint8_t byte = 0;
     h.hadFlag = flags && bit >= 0 && bit / 8 < flagStride && mem::read(flags + bit / 8, byte) && ((byte >> (bit % 8)) & 1);
     apply(h, shape);
+    static std::atomic<bool> reported{false};
+    if (!reported.load(std::memory_order_relaxed) && !reported.exchange(true, std::memory_order_relaxed))
+        logger::info("crystal optimizer: hid a crystal");
     std::scoped_lock g(hiddenLock);
     if (closing) return false;
     for (auto& cur : hidden)

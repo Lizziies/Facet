@@ -43,8 +43,10 @@ inline bool writable(uintptr_t address, size_t size) {
             ok = e.ok;
         } else {
             MEMORY_BASIC_INFORMATION mbi{};
+            // a dll's data section stays copy-on-write until its page is first written
             ok = VirtualQuery(reinterpret_cast<void*>(page), &mbi, sizeof(mbi)) && mbi.State == MEM_COMMIT &&
-                 (mbi.Protect & (PAGE_READWRITE | PAGE_EXECUTE_READWRITE)) && !(mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS));
+                 (mbi.Protect & (PAGE_READWRITE | PAGE_EXECUTE_READWRITE | PAGE_WRITECOPY)) &&
+                 !(mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS));
             e = {page, now, ok};
         }
         if (!ok) return false;

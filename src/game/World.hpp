@@ -15,6 +15,13 @@ bool hooked();
 // the tick hook is in and sigs.json has an entry for exactly this game version, so blockAt may call game virtuals
 bool blocksReadable();
 
+// local player ticks so far, for the frame log
+unsigned long long ticks();
+// the thread the local player ticks on, 0 before the first tick
+unsigned long tickThread();
+// the logical processor of the latest tick, group << 8 | number
+unsigned tickProcessor();
+
 // once per tick of the local player, on the game thread
 void onTick(std::function<void(uintptr_t player)> listener);
 

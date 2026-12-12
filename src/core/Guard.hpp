@@ -12,6 +12,9 @@ void installNet();
 void removeNet();
 bool trapping();
 
+// QueryPerformanceCounter ticks spent inside guarded hook bodies on every thread, nested calls counted once
+unsigned long long spentTicks();
+
 // Every hook body goes through here: a fault inside Facet is logged and the game carries on.
 template <class F>
 bool call(const char* where, F&& f) {

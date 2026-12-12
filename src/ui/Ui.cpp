@@ -44,7 +44,6 @@ std::atomic<bool> textInput{false};
 std::atomic<bool> closeReset{false};
 std::atomic<bool> skipCloseFade{false};
 float shown = 0.f;
-bool drew = false;
 std::atomic<int> vertices{0};
 float currentScale = 1.f;
 float styledScale = 0.f;
@@ -142,6 +141,10 @@ void trackMouse() {
 
 }
 
+void prepare() {
+    if (!ImGui_ImplDX11_PrepareShaders()) logger::warn("menu shaders could not be compiled ahead, the overlay tries again when it attaches");
+}
+
 bool init(HWND window, ID3D11Device* device, ID3D11DeviceContext* context) {
     if (ready) {
         if (!bound) {
@@ -179,8 +182,8 @@ bool init(HWND window, ID3D11Device* device, ID3D11DeviceContext* context) {
     return true;
 }
 
-void frame() {
-    if (!ready || !bound) return;
+bool frame() {
+    if (!ready || !bound) return false;
     input::Ours ours;
     animate();
     updateScale();
@@ -211,12 +214,9 @@ void frame() {
     textInput.store(open && io.WantTextInput, std::memory_order_relaxed);
     ImDrawData* dd = ImGui::GetDrawData();
     vertices.store(dd ? dd->TotalVtxCount : 0, std::memory_order_relaxed);
-    if (dd && dd->TotalVtxCount > 0) {
-        ImGui_ImplDX11_RenderDrawData(dd);
-        drew = true;
-    } else {
-        drew = false;
-    }
+    if (!dd || dd->TotalVtxCount <= 0) return false;
+    ImGui_ImplDX11_RenderDrawData(dd);
+    return true;
 }
 
 // the device went away; the window side and the menu state stay, init() binds the next device
@@ -227,25 +227,25 @@ void unbind() {
 }
 
 void shutdown() {
-    if (!ready.exchange(false)) return;
-    textInput.store(false, std::memory_order_relaxed);
-    unbind();
-    theme::unload();
-    ImGui_ImplWin32_Shutdown();
-    ImGui::DestroyContext();
+    if (ready.exchange(false)) {
+        textInput.store(false, std::memory_order_relaxed);
+        unbind();
+        theme::unload();
+        ImGui_ImplWin32_Shutdown();
+        ImGui::DestroyContext();
+    }
+    ImGui_ImplDX11_ReleaseShaders();
 }
 
 bool wantsFrame() {
     bool want = ready && bound && (open || shown > 0.f || welcoming || modules::anyDraws() || client::unloadWaiting());
     if (!want) {
-        drew = false;
         vertices.store(0, std::memory_order_relaxed);
         QueryPerformanceCounter(&last);
     }
     return want;
 }
 
-bool drewLastFrame() { return drew; }
 bool menuOpen() { return open; }
 bool capturing() { return open; }
 bool typing() { return textInput.load(std::memory_order_relaxed); }

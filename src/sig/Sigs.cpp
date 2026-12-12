@@ -120,6 +120,9 @@ void load() {
             if (v.is_number_integer() && v.get<int64_t>() >= -1 && v.get<int64_t>() < 0x10000000) offs[name] = int(v.get<int64_t>());
         uintptr_t base = reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr));
         auto regions = scanner::codeRegions(base);
+#ifdef FACET_BASELINE
+        sigList = nlohmann::json::object();
+#endif
         for (auto& [name, v] : sigList.items()) {
             total++;
             auto p = v.is_string() ? scanner::parse(v.get<std::string>()) : std::nullopt;

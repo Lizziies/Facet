@@ -2,6 +2,7 @@
 #include "core/Image.hpp"
 #include "core/Paths.hpp"
 #include "hook/Dx.hpp"
+#include "ui/Ui.hpp"
 
 #include <windows.h>
 #include <d3d11.h>
@@ -36,6 +37,7 @@ struct Icon {
     ULONGLONG taken = 0;
     bool clean = false;
     bool captured = false;
+    unsigned gameplayAttempts = 0;
     Shot shot;
     // the pixels of the current icon; a copy that matches them changes nothing
     std::vector<uint8_t> pixels;
@@ -58,6 +60,7 @@ struct DiskWrite {
 // Short-lived locks only guard cross-thread handoff buffers (spotted rects, published SRVs, disk write queue).
 std::mutex spottedLock;
 std::array<Rect, maxKinds> spotted{};
+std::atomic<unsigned> gameplayWanted{0};
 
 std::mutex viewLock;
 std::array<ID3D11ShaderResourceView*, maxKinds> publishedViews{};
@@ -72,9 +75,19 @@ std::vector<std::string> names;
 std::vector<std::string> vanillas;
 bool loaded = false;
 
-// Until an icon came off the screen cleanly it is tried occasionally; once clean, a pack swap only needs to show
-// up eventually. Each try is a copy and a readback without blocking the GPU.
+// During gameplay only bootstrap missing pack captures, with a strict per-kind session budget.
+// Refresh existing captures only while the menu is open. Vanilla/cached icons remain available.
 constexpr ULONGLONG retryMs = 4000, softRetryMs = 15000, refreshMs = 30000;
+constexpr unsigned maxGameplayAttempts = 2;
+
+void updateGameplayWanted(int kind) {
+    const auto& icon = list[size_t(kind)];
+    const unsigned bit = 1u << kind;
+    if (!icon.captured && icon.gameplayAttempts < maxGameplayAttempts)
+        gameplayWanted.fetch_or(bit, std::memory_order_relaxed);
+    else
+        gameplayWanted.fetch_and(~bit, std::memory_order_relaxed);
+}
 
 std::filesystem::path fileOf(int kind) { return paths::root() / L"icons" / (names[size_t(kind)] + ".rgba"); }
 
@@ -287,6 +300,7 @@ void restore(ID3D11Device* dev) {
     for (int k = 0; k < int(names.size()); k++) {
         Icon& icon = list[size_t(k)];
         const Preload& p = preloaded[size_t(k)];
+        updateGameplayWanted(k);
         if (p.rgba.empty() || p.w <= 0 || p.h <= 0) continue;
         icon.view = upload(dev, p.rgba, p.w, p.h);
         if (icon.view && p.captured) {
@@ -295,6 +309,7 @@ void restore(ID3D11Device* dev) {
             icon.pixels = p.rgba;
         }
         publish(k, icon.view, icon.captured);
+        updateGameplayWanted(k);
     }
 }
 
@@ -358,6 +373,7 @@ void collect(ID3D11Device* dev, ID3D11DeviceContext* ctx, int kind) {
         }
     }
     s.pending = false;
+    updateGameplayWanted(kind);
 }
 
 bool shoot(ID3D11Device* dev, ID3D11DeviceContext* ctx, ID3D11Resource* back, int kind, Rect r) {
@@ -386,7 +402,6 @@ bool shoot(ID3D11Device* dev, ID3D11DeviceContext* ctx, ID3D11Resource* back, in
     s.format = bd.Format;
     s.w = w, s.h = h, s.age = 0;
     s.pending = true;
-    list[size_t(kind)].taken = GetTickCount64();
     return true;
 }
 
@@ -403,17 +418,25 @@ void frame(ID3D11Device* dev, ID3D11DeviceContext* ctx, ID3D11Resource* back) {
         spotted.fill({});
     }
     ULONGLONG now = GetTickCount64();
-    bool shot = false;
+    const bool menu = ui::menuOpen();
+    bool attempted = false;
     for (int k = 0; k < int(names.size()); k++) {
         Icon& icon = list[size_t(k)];
         if (icon.shot.pending) {
             collect(dev, ctx, k);
             continue;
         }
+        if (!menu && !(gameplayWanted.load(std::memory_order_relaxed) & (1u << k))) continue;
         Rect r = localSpotted[size_t(k)];
         ULONGLONG wait = icon.clean && icon.captured ? refreshMs : icon.captured ? softRetryMs : retryMs;
-        if (shot || !r.w || (icon.taken && now - icon.taken < wait)) continue;
-        shot = shoot(dev, ctx, back, k, r);
+        if (attempted || !r.w || (icon.taken && now - icon.taken < wait)) continue;
+        // Even a failed copy consumes the retry budget: invalid rectangles or formats must not
+        // cause an attempted GPU readback every frame.
+        attempted = true;
+        icon.taken = now;
+        if (!menu) ++icon.gameplayAttempts;
+        shoot(dev, ctx, back, k, r);
+        updateGameplayWanted(k);
     }
 }
 
@@ -427,11 +450,21 @@ void install(const Kind* kinds, int count) {
         vanillas.emplace_back(kinds[i].vanilla ? kinds[i].vanilla : "");
     }
     preloadFromDisk();
+    unsigned wanted = 0;
+    for (int k = 0; k < int(names.size()); k++)
+        if (!preloaded[size_t(k)].captured) wanted |= 1u << k;
+    gameplayWanted.store(wanted, std::memory_order_relaxed);
     dx::onImage(frame);
+}
+
+unsigned captureMask() {
+    if (ui::menuOpen()) return (1u << names.size()) - 1;
+    return gameplayWanted.load(std::memory_order_relaxed);
 }
 
 void seen(int kind, float x, float y, float w, float h) {
     if (kind < 0 || kind >= maxKinds) return;
+    if (!(captureMask() & (1u << kind))) return;
     std::scoped_lock g(spottedLock);
     spotted[size_t(kind)] = {int(std::lround(x)), int(std::lround(y)), int(std::lround(w)), int(std::lround(h))};
 }

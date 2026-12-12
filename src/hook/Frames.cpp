@@ -1,0 +1,239 @@
+#include "Frames.hpp"
+#include "core/Guard.hpp"
+#include "core/Log.hpp"
+#include "game/World.hpp"
+
+#include <dxgi1_4.h>
+#include <psapi.h>
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <format>
+#include <mutex>
+#include <string>
+#include <utility>
+
+namespace frames {
+
+namespace {
+
+constexpr double slowMs = 12.0, hitchMs = 50.0;
+constexpr size_t maxHitches = 4;
+
+// One interval runs from a Present call to the next, so it holds the previous call itself (present) and everything
+// the game did until it presented again.
+struct Share {
+    double ms = 0.0, facet = 0.0, present = 0.0;
+    unsigned long long ticks = 0;
+    DWORD faults = 0;
+    unsigned videoMb = 0, budgetMb = 0;
+};
+
+struct Minute {
+    double fps = 0.0, overlayAvg = 0.0, overlayWorst = 0.0, p99 = 0.0, facetPerFrame = 0.0, facetMost = 0.0, presentMost = 0.0;
+    unsigned slow = 0, intervals = 0, hitchCount = 0, presents = 0, unsynced = 0, tearing = 0;
+    Share worst;
+    std::array<Share, maxHitches> hitches{};
+    size_t kept = 0;
+};
+
+LARGE_INTEGER qpf{};
+LARGE_INTEGER since{}, previous{};
+unsigned long long facetAt = 0, facetSince = 0, ticksAt = 0;
+DWORD faultsAt = 0;
+unsigned frameCount = 0, lastMode = ~0u, modeLines = 0;
+double overlayTotal = 0.0, lastPresent = 0.0;
+Minute cur;
+std::array<unsigned, 201> histogram{};
+
+std::mutex lock;
+Minute ready;
+bool pending = false;
+
+// Video memory is sampled once a second on Facet's own thread. A process past its local budget gets resources moved
+// to system memory by the OS, which shows up as stalls.
+struct Memory {
+    unsigned long long videoPeak = 0, budgetLow = 0, sharedPeak = 0, working = 0, privateBytes = 0;
+    unsigned samples = 0, overBudget = 0;
+};
+std::mutex adapterLock;
+IDXGIAdapter3* adapter = nullptr;
+std::atomic<unsigned> videoNow{0}, budgetNow{0};
+Memory mem;
+DWORD minuteFaultsAt = 0;
+ULONGLONG sampledAt = 0;
+
+double ms(unsigned long long ticks) { return double(ticks) * 1000.0 / double(qpf.QuadPart); }
+unsigned mb(unsigned long long bytes) { return unsigned(bytes >> 20); }
+
+DWORD pageFaults() {
+    PROCESS_MEMORY_COUNTERS c{};
+    return GetProcessMemoryInfo(GetCurrentProcess(), &c, sizeof c) ? c.PageFaultCount : 0;
+}
+
+void sample() {
+    {
+        std::scoped_lock g(adapterLock);
+        DXGI_QUERY_VIDEO_MEMORY_INFO local{}, shared{};
+        if (adapter && SUCCEEDED(adapter->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &local)) &&
+            SUCCEEDED(adapter->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, &shared))) {
+            mem.videoPeak = std::max(mem.videoPeak, local.CurrentUsage);
+            mem.budgetLow = mem.samples ? std::min(mem.budgetLow, local.Budget) : local.Budget;
+            mem.sharedPeak = std::max(mem.sharedPeak, shared.CurrentUsage);
+            if (local.CurrentUsage > local.Budget) ++mem.overBudget;
+            ++mem.samples;
+            videoNow.store(mb(local.CurrentUsage), std::memory_order_relaxed);
+            budgetNow.store(mb(local.Budget), std::memory_order_relaxed);
+        }
+    }
+    PROCESS_MEMORY_COUNTERS_EX c{};
+    if (!GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&c), sizeof c)) return;
+    mem.working = c.WorkingSetSize;
+    mem.privateBytes = c.PrivateUsage;
+}
+
+void logMemory() {
+    const DWORD faults = pageFaults();
+    const DWORD faultsThisMinute = minuteFaultsAt ? faults - minuteFaultsAt : 0;
+    minuteFaultsAt = faults;
+    std::string video = "video memory not readable";
+    if (mem.samples)
+        video = std::format("video {} MB at most of a budget of at least {} MB, over budget {}/{} s, shared {} MB",
+                            mb(mem.videoPeak), mb(mem.budgetLow), mem.overBudget, mem.samples, mb(mem.sharedPeak));
+    logger::info("memory: {}; working set {} MB, private {} MB, {} page faults", video, mb(mem.working),
+                 mb(mem.privateBytes), faultsThisMinute);
+    mem = Memory{};
+}
+
+void reset(LARGE_INTEGER at) {
+    since = at;
+    frameCount = 0;
+    overlayTotal = 0.0;
+    cur = Minute{};
+    histogram.fill(0);
+    facetSince = guard::spentTicks();
+}
+
+double percentile99() {
+    const unsigned rank = cur.intervals - cur.intervals / 100;
+    unsigned cumulative = 0;
+    for (size_t i = 0; rank && i < histogram.size(); ++i) {
+        cumulative += histogram[i];
+        if (cumulative >= rank) return i == histogram.size() - 1 ? 100.0 : (double(i) + 1.0) * 0.5;
+    }
+    return 0.0;
+}
+
+// A long interval while the game is not in front is the game resting, not a hitch.
+void interval(const Share& s, HWND window) {
+    ++histogram[size_t(std::min(s.ms * 2.0, 200.0))];
+    ++cur.intervals;
+    if (s.ms > slowMs) ++cur.slow;
+    cur.facetMost = std::max(cur.facetMost, s.facet);
+    cur.presentMost = std::max(cur.presentMost, s.present);
+    if (s.ms > cur.worst.ms) cur.worst = s;
+    if (s.ms < hitchMs || (window && GetForegroundWindow() != window)) return;
+    ++cur.hitchCount;
+    if (cur.kept < maxHitches) cur.hitches[cur.kept++] = s;
+}
+
+}
+
+void restart() {
+    previous = {};
+    since = {};
+    lastPresent = 0.0;
+}
+
+void presented(double ms, UINT sync, UINT flags) {
+    lastPresent = ms;
+    ++cur.presents;
+    if (!sync) ++cur.unsynced;
+    if (flags & DXGI_PRESENT_ALLOW_TEARING) ++cur.tearing;
+    const unsigned mode = sync << 16 | (flags & 0xffff);
+    if (mode == lastMode || modeLines >= 8) return;
+    lastMode = mode;
+    ++modeLines;
+    logger::info("present mode: sync interval {}, tearing {}, flags 0x{:X}", sync,
+                 flags & DXGI_PRESENT_ALLOW_TEARING ? "allowed" : "off", flags);
+}
+
+void watch(IDXGIAdapter3* next) {
+    if (next) next->AddRef();
+    IDXGIAdapter3* old = nullptr;
+    {
+        std::scoped_lock g(adapterLock);
+        old = std::exchange(adapter, next);
+    }
+    if (old) old->Release();
+}
+
+void present(LARGE_INTEGER start, double overlayMs, HWND window) {
+    if (!qpf.QuadPart) QueryPerformanceFrequency(&qpf);
+    const unsigned long long facet = guard::spentTicks(), ticks = world::ticks();
+    // a system call on every Present, so only playtest builds count page faults per hitch
+#ifdef FACET_PLAYTEST
+    const DWORD faults = pageFaults();
+#else
+    const DWORD faults = 0;
+#endif
+    if (!since.QuadPart) reset(start);
+    if (previous.QuadPart && start.QuadPart >= previous.QuadPart)
+        interval({ms(start.QuadPart - previous.QuadPart), ms(facet - facetAt), lastPresent, ticks - ticksAt, faults - faultsAt,
+                  videoNow.load(std::memory_order_relaxed), budgetNow.load(std::memory_order_relaxed)},
+                 window);
+    previous = start;
+    facetAt = facet;
+    ticksAt = ticks;
+    faultsAt = faults;
+    ++frameCount;
+    overlayTotal += overlayMs;
+    cur.overlayWorst = std::max(cur.overlayWorst, overlayMs);
+    const double seconds = double(start.QuadPart - since.QuadPart) / double(qpf.QuadPart);
+    if (seconds < 60.0) return;
+    cur.fps = frameCount / seconds;
+    cur.overlayAvg = overlayTotal / frameCount;
+    cur.facetPerFrame = ms(facet - facetSince) / frameCount;
+    cur.p99 = percentile99();
+    {
+        std::scoped_lock g(lock);
+        ready = cur;
+        pending = true;
+    }
+    reset(start);
+}
+
+void flushLog() {
+    const ULONGLONG now = GetTickCount64();
+    if (now - sampledAt >= 1000) {
+        sampledAt = now;
+        sample();
+    }
+    Minute m;
+    {
+        std::scoped_lock g(lock);
+        if (!pending) return;
+        pending = false;
+        m = ready;
+    }
+    logger::info("frames: {:.0f} fps, overlay {:.2f} ms average, {:.2f} ms worst; present interval p99 bucket {:.1f} ms "
+                 "(100 ms capped), worst {:.2f} ms, >12 ms: {}/{}; facet {:.3f} ms per frame, at most {:.2f} ms in one "
+                 "interval; longest present call {:.1f} ms; sync interval 0 on {}/{} presents, tearing allowed on {}",
+                 m.fps, m.overlayAvg, m.overlayWorst, m.p99, m.worst.ms, m.slow, m.intervals, m.facetPerFrame, m.facetMost,
+                 m.presentMost, m.unsynced, m.presents, m.tearing);
+    logMemory();
+    for (size_t i = 0; i < m.kept; i++) {
+        const Share& h = m.hitches[i];
+#ifdef FACET_PLAYTEST
+        logger::info("hitch {:.1f} ms: present call {:.1f} ms, facet {:.2f} ms, {} player ticks, {} page faults, video {} of {} MB",
+                     h.ms, h.present, h.facet, h.ticks, h.faults, h.videoMb, h.budgetMb);
+#else
+        logger::info("hitch {:.1f} ms: present call {:.1f} ms, facet {:.2f} ms, {} player ticks, video {} of {} MB", h.ms,
+                     h.present, h.facet, h.ticks, h.videoMb, h.budgetMb);
+#endif
+    }
+    if (m.hitchCount > m.kept) logger::info("{} more hitches over {:.0f} ms this minute", m.hitchCount - m.kept, hitchMs);
+}
+
+}

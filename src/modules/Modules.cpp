@@ -19,9 +19,11 @@ void init() {
     owned.push_back(std::make_unique<CrystalTempo>());
     owned.push_back(std::make_unique<AnchorCharge>());
     owned.push_back(std::make_unique<EnemyTotem>());
-    owned.push_back(std::make_unique<OffhandWarning>());
+    auto warning = std::make_unique<OffhandWarning>();
+    const auto& offhandWarning = *warning;
+    owned.push_back(std::move(warning));
     owned.push_back(std::make_unique<InstantSwitch>());
-    owned.push_back(std::make_unique<ItemGlow>());
+    owned.push_back(std::make_unique<ItemGlow>(offhandWarning));
     owned.push_back(std::make_unique<Crosshair>());
     owned.push_back(std::make_unique<TotemPop>());
     for (auto& m : owned) {

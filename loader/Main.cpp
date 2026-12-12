@@ -265,8 +265,10 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
     // a dev build without the embedded dll falls back to one next to the exe
     fs::path dll = payload::unpack();
     if (dll.empty()) dll = exe.parent_path() / L"Facet.dll";
+#ifndef FACET_PLAYTEST
     else payload::prune(dll);
     update::cleanupAfterStart(exe, dll, startArgs.expectedVersion);
+#endif
 
     lang::load();
     std::error_code ec;
@@ -318,7 +320,9 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
     view::Settings saved = settings;
     worker::setAuto(settings.autoInject);
     worker::start(dll);
+#ifndef FACET_PLAYTEST
     update::start(exe, window);
+#endif
 
     ShowWindow(window, show);
     UpdateWindow(window);

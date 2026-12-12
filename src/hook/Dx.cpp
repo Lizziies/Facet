@@ -1,4 +1,6 @@
 #include "Dx.hpp"
+#include "Frames.hpp"
+#include "Stalls.hpp"
 #include "Hook.hpp"
 #include "core/Client.hpp"
 #include "core/Guard.hpp"
@@ -53,6 +55,7 @@ static IDXGISwapChain* chain = nullptr;
 static bool ready = false;
 static int setupFailures = 0;
 static int setupCooldown = 0;
+static double setupMs = 0.0, deviceMs = 0.0;
 
 struct Buffer {
     ID3D11Resource* wrapped = nullptr;
@@ -70,14 +73,11 @@ static HANDLE fenceEvent = nullptr;
 static UINT64 fenceValue = 0;
 static LARGE_INTEGER qpf{};
 
-struct PerfSnapshot {
-    double fps = 0.0;
-    double avgMs = 0.0;
-    double worstMs = 0.0;
-};
-static std::mutex perfLock;
-static PerfSnapshot perfSnap{};
-static std::atomic<bool> perfReady{false};
+static double since(LARGE_INTEGER start) {
+    LARGE_INTEGER now;
+    QueryPerformanceCounter(&now);
+    return double(now.QuadPart - start.QuadPart) * 1000.0 / double(qpf.QuadPart);
+}
 
 static void notifyDeviceLost() {
     std::array<void (*)(), 8> copy{};
@@ -167,6 +167,65 @@ static ID3D12CommandQueue* findQueue(IDXGISwapChain* sc, ID3D12Device* d12) {
     return q;
 }
 
+static const char* swapEffect(DXGI_SWAP_EFFECT e) {
+    switch (e) {
+    case DXGI_SWAP_EFFECT_FLIP_DISCARD: return "flip discard";
+    case DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL: return "flip sequential";
+    case DXGI_SWAP_EFFECT_SEQUENTIAL: return "blit sequential";
+    default: return "blit discard";
+    }
+}
+
+// What the game created its swapchain with: tearing has to be allowed here before a Present may ask for it, and a
+// waitable swapchain with a low frame latency is how a game shortens its queue for input.
+static void describe(IDXGISwapChain* sc) {
+    IDXGISwapChain1* sc1 = nullptr;
+    if (FAILED(sc->QueryInterface(IID_PPV_ARGS(&sc1)))) return;
+    DXGI_SWAP_CHAIN_DESC1 d{};
+    const bool known = SUCCEEDED(sc1->GetDesc1(&d));
+    sc1->Release();
+    if (!known) return;
+    const bool waitable = d.Flags & DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
+    UINT latency = 0;
+    IDXGISwapChain2* sc2 = nullptr;
+    if (waitable && SUCCEEDED(sc->QueryInterface(IID_PPV_ARGS(&sc2)))) {
+        sc2->GetMaximumFrameLatency(&latency);
+        sc2->Release();
+    }
+    logger::info("swapchain: {} buffers, {}, tearing {}, waitable {}, frame latency {}", d.BufferCount, swapEffect(d.SwapEffect),
+                 d.Flags & DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING ? "allowed" : "off", waitable ? "yes" : "no", latency);
+}
+
+static IDXGIAdapter3* adapterOf(IDXGISwapChain* sc) {
+    IDXGIAdapter3* adapter = nullptr;
+    ID3D12Device* d12 = nullptr;
+    if (SUCCEEDED(sc->GetDevice(IID_PPV_ARGS(&d12)))) {
+        const LUID luid = d12->GetAdapterLuid();
+        d12->Release();
+        IDXGIFactory4* factory = nullptr;
+        if (FAILED(sc->GetParent(IID_PPV_ARGS(&factory)))) return nullptr;
+        factory->EnumAdapterByLuid(luid, IID_PPV_ARGS(&adapter));
+        factory->Release();
+        return adapter;
+    }
+    IDXGIDevice* device = nullptr;
+    if (!d11 || FAILED(d11->QueryInterface(IID_PPV_ARGS(&device)))) return nullptr;
+    IDXGIAdapter* plain = nullptr;
+    if (SUCCEEDED(device->GetAdapter(&plain))) {
+        plain->QueryInterface(IID_PPV_ARGS(&adapter));
+        plain->Release();
+    }
+    device->Release();
+    return adapter;
+}
+
+static void watchAdapter(IDXGISwapChain* sc) {
+    IDXGIAdapter3* adapter = adapterOf(sc);
+    if (!adapter) logger::warn("renderer: no adapter for the video memory budget");
+    frames::watch(adapter);
+    if (adapter) adapter->Release();
+}
+
 static bool setup(IDXGISwapChain* sc) {
     static int noDevice = 0;
     if (client::unloading() || retireAsked || dead) return false;
@@ -183,8 +242,11 @@ static bool setup(IDXGISwapChain* sc) {
         drop(queue);
         queue = q;
         IUnknown* queues[] = {queue};
+        LARGE_INTEGER began;
+        QueryPerformanceCounter(&began);
         HRESULT hr = D3D11On12CreateDevice(d12, D3D11_CREATE_DEVICE_BGRA_SUPPORT, nullptr, 0, queues, 1, 0, &d11, &ctx, nullptr);
         d12->Release();
+        deviceMs = since(began);
         if (FAILED(hr)) {
             logger::error("D3D11On12CreateDevice failed 0x{:08X}", unsigned(hr));
             return false;
@@ -206,6 +268,8 @@ static bool setup(IDXGISwapChain* sc) {
     hwnd = win;
     chain = sc;
     logger::info("renderer: {} window={}", dx12 ? "dx12 through 11on12" : "dx11", (void*)hwnd);
+    describe(sc);
+    watchAdapter(sc);
     ready = ui::init(hwnd, d11, ctx);
     return ready;
 }
@@ -246,7 +310,9 @@ static Owner ownerOf(IDXGISwapChain* sc) {
 static void adopt(IDXGISwapChain* sc) {
     dropTargets();
     chain = sc;
+    frames::restart();
     logger::info("renderer: took over the game's new swapchain");
+    describe(sc);
 }
 
 // A new device for the same window (device removed, a graphics mode switch): everything made on the old one is let
@@ -268,6 +334,8 @@ static void rebuild() {
     chain = nullptr;
     ready = false;
     setupFailures = 0;
+    frames::restart();
+    frames::watch(nullptr);
     logger::info("renderer: the game's window has a new device, starting over");
 }
 
@@ -296,7 +364,20 @@ static bool wrap(IDXGISwapChain* sc, UINT index, Buffer& out) {
     return SUCCEEDED(hr) && SUCCEEDED(d11->CreateRenderTargetView(out.wrapped, nullptr, &out.rtv));
 }
 
-static void draw(IDXGISwapChain* sc) {
+
+// The first drawn frame builds the menu's shaders and font atlas; together with the device setup this is the one
+// pause Facet can add while it attaches, so the log says how long both took.
+static void timedFrame(bool& drew) {
+    static bool first = true;
+    LARGE_INTEGER began;
+    QueryPerformanceCounter(&began);
+    guard::call("ui frame", [&] { drew = ui::frame(); });
+    if (!std::exchange(first, false)) return;
+    logger::info("overlay attached: setup {:.1f} ms (11on12 device {:.1f} ms), first frame {:.1f} ms", setupMs, deviceMs,
+                 since(began));
+}
+
+static void draw(IDXGISwapChain* sc, bool& drew) {
     if (retireAsked && !retired) {
         release();
         retired = true;
@@ -310,7 +391,11 @@ static void draw(IDXGISwapChain* sc) {
             setupCooldown--;
             return;
         }
-        if (!setup(sc)) {
+        LARGE_INTEGER began;
+        QueryPerformanceCounter(&began);
+        if (setup(sc)) {
+            setupMs = since(began);
+        } else {
             drop(on12);
             drop(ctx);
             drop(d11);
@@ -346,7 +431,7 @@ static void draw(IDXGISwapChain* sc) {
         ID3D11DepthStencilView* prevDsv = nullptr;
         ctx->OMGetRenderTargets(1, &prevRtv, &prevDsv);
         ctx->OMSetRenderTargets(1, &rtv11, nullptr);
-        guard::call("ui frame", [] { ui::frame(); });
+        timedFrame(drew);
         ctx->OMSetRenderTargets(1, &prevRtv, prevDsv);
         drop(prevRtv);
         drop(prevDsv);
@@ -367,73 +452,52 @@ static void draw(IDXGISwapChain* sc) {
     on12->AcquireWrappedResources(&b.wrapped, 1);
     if (auto hook = imageHook.load()) guard::call("image hook", [&] { hook(d11, ctx, b.wrapped); });
     ctx->OMSetRenderTargets(1, &b.rtv, nullptr);
-    guard::call("ui frame", [] { ui::frame(); });
+    timedFrame(drew);
     ctx->OMSetRenderTargets(0, nullptr, nullptr);
     on12->ReleaseWrappedResources(&b.wrapped, 1);
     ctx->Flush();
 }
 
-// once a minute the log gets the frame rate and what the overlay costs, published off the render thread
-static void account(LARGE_INTEGER start, double ms) {
-    static LARGE_INTEGER since{};
-    static int frames = 0;
-    static double total = 0.0, worst = 0.0;
-    if (!since.QuadPart) since = start;
-    frames++;
-    total += ms;
-    worst = std::max(worst, ms);
-    double seconds = double(start.QuadPart - since.QuadPart) / double(qpf.QuadPart);
-    if (seconds < 60.0) return;
-    {
-        std::scoped_lock g(perfLock);
-        perfSnap = {frames / seconds, total / frames, worst};
-        perfReady.store(true, std::memory_order_release);
-    }
-    since = start;
-    frames = 0;
-    total = worst = 0.0;
-}
-
-void flushPerfLog() {
-    if (!perfReady.load(std::memory_order_acquire)) return;
-    PerfSnapshot s{};
-    {
-        std::scoped_lock g(perfLock);
-        if (!perfReady.exchange(false, std::memory_order_acq_rel)) return;
-        s = perfSnap;
-    }
-    logger::info("frames: {:.0f} fps, overlay {:.2f} ms average, {:.2f} ms worst", s.fps, s.avgMs, s.worstMs);
-}
-
-static void beforePresent(IDXGISwapChain* sc, UINT flags) {
-    if (flags & DXGI_PRESENT_TEST) return;
-    if (dead && retired) return;
+static bool beforePresent(IDXGISwapChain* sc) {
+    if (dead && retired) return false;
+    bool drew = false;
     LARGE_INTEGER a, b;
     QueryPerformanceCounter(&a);
-    guard::call("present", [&] { draw(sc); });
+    guard::call("present", [&] { draw(sc, drew); });
     QueryPerformanceCounter(&b);
-    lastOverlayMs = double(b.QuadPart - a.QuadPart) * 1000.0 / double(qpf.QuadPart);
-    if (sc == chain) account(a, lastOverlayMs);
+    const double ms = double(b.QuadPart - a.QuadPart) * 1000.0 / double(qpf.QuadPart);
+    lastOverlayMs = ms;
+    if (sc == chain) {
+        frames::present(a, ms, hwnd);
+        stalls::frame(hwnd);
+    }
+    return drew;
 }
 
 static HRESULT presentVia(PresentFn next, IDXGISwapChain* sc, UINT sync, UINT flags) {
     hook::Active active;
-    if (inPresent) return next(sc, sync, flags);
+    if (inPresent || (flags & DXGI_PRESENT_TEST)) return next(sc, sync, flags);
     inPresent = true;
-    beforePresent(sc, flags);
+    beforePresent(sc);
+    LARGE_INTEGER began;
+    QueryPerformanceCounter(&began);
     HRESULT hr = next(sc, sync, flags);
+    if (sc == chain) frames::presented(since(began), sync, flags);
     inPresent = false;
     return hr;
 }
 
 static HRESULT present1Via(Present1Fn next, IDXGISwapChain1* sc, UINT sync, UINT flags, const DXGI_PRESENT_PARAMETERS* params) {
     hook::Active active;
-    if (inPresent) return next(sc, sync, flags, params);
+    if (inPresent || (flags & DXGI_PRESENT_TEST)) return next(sc, sync, flags, params);
     inPresent = true;
-    beforePresent(sc, flags);
+    const bool drew = beforePresent(sc);
     // the menu draws outside the rectangles the game marked as changed, so the whole frame goes out
     DXGI_PRESENT_PARAMETERS full{};
-    HRESULT hr = next(sc, sync, flags, sc == chain && ready && ui::drewLastFrame() ? &full : params);
+    LARGE_INTEGER began;
+    QueryPerformanceCounter(&began);
+    HRESULT hr = next(sc, sync, flags, drew ? &full : params);
+    if (sc == chain) frames::presented(since(began), sync, flags);
     inPresent = false;
     return hr;
 }
@@ -563,6 +627,7 @@ void release() {
     fenceEvent = nullptr;
     chain = nullptr;
     ready = false;
+    frames::watch(nullptr);
 }
 
 static void STDMETHODCALLTYPE execute(ID3D12CommandQueue* q, UINT n, ID3D12CommandList* const* lists) {

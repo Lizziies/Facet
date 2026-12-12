@@ -8,6 +8,7 @@
 
 #include <windows.h>
 
+#include <atomic>
 #include <mutex>
 #include <vector>
 
@@ -25,6 +26,9 @@ bool exact = false;
 std::vector<scanner::Region> code;
 
 std::mutex listenerLock;
+std::atomic<unsigned long long> tickCount{0};
+std::atomic<DWORD> tickThreadId{0};
+std::atomic<unsigned> tickCpu{0};
 std::vector<std::function<void(uintptr_t)>> listeners;
 
 bool inGame(uintptr_t fn) {
@@ -55,6 +59,11 @@ void tick(void* player) {
     hook::Active active;
     originalTick(player);
     guard::call("player tick", [&] {
+        tickCount.fetch_add(1, std::memory_order_relaxed);
+        tickThreadId.store(GetCurrentThreadId(), std::memory_order_relaxed);
+        PROCESSOR_NUMBER cpu;
+        GetCurrentProcessorNumberEx(&cpu);
+        tickCpu.store(unsigned(cpu.Group) << 8 | cpu.Number, std::memory_order_relaxed);
         // copied out, so no lock is held while listeners call into the game; a fault there skips the unwind
         decltype(listeners) now;
         {
@@ -84,6 +93,12 @@ void init() {
 }
 
 bool hooked() { return installed; }
+
+unsigned long long ticks() { return tickCount.load(std::memory_order_relaxed); }
+
+unsigned long tickThread() { return tickThreadId.load(std::memory_order_relaxed); }
+
+unsigned tickProcessor() { return tickCpu.load(std::memory_order_relaxed); }
 
 bool blocksReadable() { return installed && exact; }
 

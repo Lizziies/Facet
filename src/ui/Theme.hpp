@@ -46,6 +46,8 @@ bool swatches(const char* id, std::span<const Swatch> colors, int& picked, bool 
 bool slider(const char* label, int* value, int min, int max, const char* format);
 // snaps to step, a double click puts it back to reset; while dragged the menu turns see-through so the game shows
 bool sliderf(const char* label, float* value, float min, float max, float step, float reset, const char* format);
+// for a page whose sliders change nothing visible in the game: keeps the menu solid while one is dragged
+void holdSolid();
 bool button(const char* label);
 ImVec2 buttonSize(const char* shown);
 // a label on the left of a row as tall as `height`, for buttons placed on its right

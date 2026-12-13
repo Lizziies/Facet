@@ -23,6 +23,7 @@
 #include <format>
 #include <fstream>
 #include <string>
+#include <string_view>
 #include <tuple>
 
 #ifndef FACET_VERSION
@@ -323,7 +324,8 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
     prefs::init(settingsFile().parent_path(), loaderlog::info, loaderlog::warn);
     worker::start(dll);
 #ifndef FACET_PLAYTEST
-    update::start(exe, window);
+    // a test build carries a suffix, so every release of its version looks newer and would replace it
+    if (std::string_view(FACET_VERSION).find('-') == std::string_view::npos) update::start(exe, window);
 #endif
 
     ShowWindow(window, show);

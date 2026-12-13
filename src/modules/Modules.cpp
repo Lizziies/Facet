@@ -2,6 +2,7 @@
 #include "Crosshair.hpp"
 #include "Crystal.hpp"
 #include "InstantSwitch.hpp"
+#include "SmoothFov.hpp"
 #include "ItemGlow.hpp"
 #include "Module.hpp"
 #include "SettingsGuard.hpp"
@@ -21,6 +22,7 @@ void init() {
     owned.push_back(std::make_unique<AnchorCharge>());
     owned.push_back(std::make_unique<InstantSwitch>());
     owned.push_back(std::make_unique<ItemGlow>());
+    owned.push_back(std::make_unique<SmoothFov>());
     owned.push_back(std::make_unique<TotemLock>());
     owned.push_back(std::make_unique<Crosshair>());
     owned.push_back(std::make_unique<TotemPop>());

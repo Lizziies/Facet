@@ -161,50 +161,62 @@ void TotemPop::store(const Style& st) {
 void TotemPop::preview(const Style& st) {
     float sc = ui::scale();
     ImDrawList* d = ImGui::GetWindowDrawList();
-    float width = ImGui::GetContentRegionAvail().x, height = std::round(width * 0.42f);
+    // while a slider is held the pop plays over and over, so every change shows at once
+    bool dragging = ImGui::IsAnyItemActive();
+    float width = ImGui::GetContentRegionAvail().x, height = std::round(width * 0.36f);
     ImVec2 a = ImGui::GetCursorScreenPos(), b{a.x + width, a.y + height};
     ImGui::InvisibleButton("preview", {width, height});
     if (ImGui::IsItemClicked()) previewStart_ = ImGui::GetTime();
     d->AddRectFilled(a, b, theme::raised(1.f), 10.f * sc);
     d->AddRect(a, b, theme::line(1.f), 10.f * sc, 0, 1.f);
-    ImVec2 mid{a.x + width * 0.5f, a.y + height * 0.5f};
     ImTextureID totem = icons::texture(ItemGlow::Totem);
 
     float scaled = float(ImGui::GetTime() - previewStart_) * 20.f / st.duration;
-    if (st.hide || scaled >= ticks) {
+    if (dragging && !st.hide && scaled >= ticks) {
+        previewStart_ = ImGui::GetTime();
+        scaled = 0.f;
+    }
+    bool resting = st.hide || scaled >= ticks;
+    if (resting) {
         const char* label = i18n::tr(st.hide ? "Hidden" : "Click to preview");
         ImVec2 t = theme::regular()->CalcTextSizeA(13.f * sc, FLT_MAX, 0.f, label);
         d->AddText(theme::regular(), 13.f * sc, {a.x + (width - t.x) * 0.5f, b.y - t.y - 8.f * sc}, theme::muted(1.f), label);
-        float side = std::round(height * 0.42f);
-        if (totem && !st.hide) theme::pixelImage(d, totem, {mid.x - side * 0.5f, mid.y - side * 0.6f}, {mid.x + side * 0.5f, mid.y + side * 0.4f}, 0.9f);
-        return;
+        if (st.hide) return;
     }
-    float size = pop::curve(scaled / ticks);
-    float spin = std::cos(720.f * std::fabs(std::sin(size * pi)) * pi / 180.f);
+    // at rest the totem waits where and as big as the pop peaks, so the sliders read without playing it
+    float size = resting ? 1.f : pop::curve(scaled / ticks);
+    float spin = resting ? 1.f : std::cos(720.f * std::fabs(std::sin(size * pi)) * pi / 180.f);
     float h = height * 0.85f * size * st.scale;
     float w = h * (totem ? 1.f : 0.62f) * std::max(0.08f, std::fabs(spin));
+    float alpha = resting ? 0.8f : 1.f;
     ImVec2 c{a.x + width * 0.5f * (1.f + st.x), a.y + height * 0.5f * (1.f - st.y)};
     d->PushClipRect(a, b, true);
     ImVec2 p0{c.x - w * 0.5f, c.y - h * 0.5f}, p1{c.x + w * 0.5f, c.y + h * 0.5f};
     if (totem) {
-        theme::pixelImage(d, totem, p0, p1);
+        theme::pixelImage(d, totem, p0, p1, alpha);
         d->PopClipRect();
         return;
     }
-    d->AddRectFilled(p0, p1, theme::amber(0.95f), w * 0.18f);
-    d->AddRectFilled({p0.x + w * 0.2f, p0.y + h * 0.22f}, {p1.x - w * 0.2f, p0.y + h * 0.36f}, IM_COL32(40, 120, 60, 230), 2.f * sc);
-    d->AddRectFilled({p0.x + w * 0.3f, p0.y + h * 0.5f}, {p1.x - w * 0.3f, p1.y - h * 0.12f}, IM_COL32(170, 110, 30, 230), 2.f * sc);
+    d->AddRectFilled(p0, p1, theme::amber(0.95f * alpha), w * 0.18f);
+    d->AddRectFilled({p0.x + w * 0.2f, p0.y + h * 0.22f}, {p1.x - w * 0.2f, p0.y + h * 0.36f}, IM_COL32(40, 120, 60, int(230 * alpha)), 2.f * sc);
+    d->AddRectFilled({p0.x + w * 0.3f, p0.y + h * 0.5f}, {p1.x - w * 0.3f, p1.y - h * 0.12f}, IM_COL32(170, 110, 30, int(230 * alpha)), 2.f * sc);
     d->PopClipRect();
 }
 
 void TotemPop::drawSettings() {
     float sc = ui::scale();
+    // the pop only shows in the preview, so the menu stays solid while a slider moves
+    theme::holdSolid();
     Style st = style();
     bool changed = false;
     if (theme::toggleRow("Hide completely", st.hide)) {
         st.hide = !st.hide;
         changed = true;
     }
+    // the preview sits above the sliders, so it stays in view while one is dragged
+    ImGui::Dummy({0.f, 2.f * sc});
+    preview(st);
+    ImGui::Dummy({0.f, 6.f * sc});
     if (!st.hide) {
         float seconds = st.duration * 2.f;
         changed |= theme::sliderf("Size", &st.scale, 0.1f, 1.5f, 0.01f, 1.f, "%.2fx");
@@ -215,12 +227,10 @@ void TotemPop::drawSettings() {
         changed |= theme::sliderf("Left / Right", &st.x, -1.f, 1.f, 0.01f, 0.f, "%+.2f");
         changed |= theme::sliderf("Down / Up", &st.y, -1.f, 1.f, 0.01f, 0.f, "%+.2f");
     }
-    ImGui::Dummy({0.f, 6.f * sc});
-    preview(st);
     theme::hint("Double-click a slider to reset it; click the preview to play the pop.");
     if (!changed) return;
     store(st);
-    previewStart_ = ImGui::GetTime();
+    if (!ImGui::IsAnyItemActive()) previewStart_ = ImGui::GetTime();
 }
 
 static const i18n::Entry german[] = {

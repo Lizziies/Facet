@@ -302,7 +302,9 @@ const char* keyConflict(int vk) {
 std::atomic<int> pickedKey{-1};
 const char* keyMessage = nullptr;
 bool fadeAsked = false;
+bool fadeHeld = false;
 float fade = 1.f;
+float openAlpha = 1.f;
 
 void onKey(int vk) { pickedKey = vk; }
 
@@ -1100,6 +1102,15 @@ bool sliderf(const char* label, float* value, float min, float max, float step, 
     float sc = s();
     char shown[32];
     std::snprintf(shown, sizeof(shown), format, *value);
+    // the dragged row stays solid on its own plate while the rest of the menu turns see-through, so its value
+    // stays readable over the game
+    bool held = ImGui::GetActiveID() == ImGui::GetID(label) && fade < 1.f;
+    if (held) {
+        ImVec2 p = ImGui::GetCursorScreenPos();
+        float w = ImGui::GetContentRegionAvail().x, pad = 8.f * sc;
+        ImGui::PushStyleVar(ImGuiStyleVar_Alpha, openAlpha);
+        ImGui::GetWindowDrawList()->AddRectFilled({p.x - pad, p.y - pad}, {p.x + w + pad, p.y + 50.f * sc + pad}, rgba(base, 0.96f), 10.f * sc);
+    }
     Track t = sliderHead(label, shown);
     ImGui::InvisibleButton(label, {t.width, trackH * sc});
     float before = *value;
@@ -1117,6 +1128,7 @@ bool sliderf(const char* label, float* value, float min, float max, float step, 
     float x = t.left + (t.right - t.left) * k;
     float from = min < 0.f && max > 0.f ? t.left + (t.right - t.left) * (-min / (max - min)) : t.a.x + 3.f * sc;
     sliderTrack(t, from, x, ImGui::IsItemHovered() || ImGui::IsItemActive());
+    if (held) ImGui::PopStyleVar();
     ImGui::Dummy({0.f, 4.f * sc});
     return *value != before;
 }
@@ -1304,11 +1316,15 @@ void welcome(float alpha, float left) {
     }
 }
 
+void holdSolid() { fadeHeld = true; }
+
 void menu(float openAlpha) {
     float sc = s();
     auto& io = ImGui::GetIO();
-    fade = fadeAsked ? std::max(0.18f, fade - io.DeltaTime / 0.15f) : std::min(1.f, fade + io.DeltaTime / 0.15f);
-    fadeAsked = false;
+    bool see = fadeAsked && !fadeHeld;
+    fade = see ? std::max(0.18f, fade - io.DeltaTime / 0.15f) : std::min(1.f, fade + io.DeltaTime / 0.15f);
+    fadeAsked = fadeHeld = false;
+    theme::openAlpha = openAlpha;
     float alpha = openAlpha * fade;
     auto& list = modules::all();
     if (selected >= int(list.size()) || selected < infoPanel) selected = list.empty() ? infoPanel : 0;

@@ -3,8 +3,11 @@
 #include "Module.hpp"
 
 #include <atomic>
+#include <cstdint>
 
-// In the inventory and every other game screen, a plain click on a totem does nothing; only Shift+click moves it.
+// While a game screen shows totems, only Shift+click moves items: a totem always (into an empty offhand first), and
+// once the offhand holds a totem, crossbows and XP bottles too, and crystals, anchors, glowstone and obsidian from the
+// inventory into the hotbar.
 class TotemLock : public Module {
 public:
     TotemLock();
@@ -16,12 +19,10 @@ public:
     void onFrame(ImDrawList* draw) override;
     void drawSettings() override;
 
-    bool right() const { return right_; }
-
 private:
+    void tick(uintptr_t player);
     void save();
 
-    std::atomic<bool> right_{true};
     std::atomic<bool> flash_{true};
 };
 
@@ -33,7 +34,7 @@ struct Rect {
 
 // true while the module wants to know where totems sit: it is on and a game screen is open
 bool listening();
-// a totem slot the game just drew, in overlay pixels
-void seen(const Rect& r);
+// an item slot the game just drew, in overlay pixels, with its Item* (0 when empty) and Item Highlight's kind
+void seen(const Rect& r, uintptr_t item, int glowKind);
 
 }

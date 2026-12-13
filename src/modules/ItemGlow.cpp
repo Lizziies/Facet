@@ -126,13 +126,11 @@ int kindOf(uintptr_t item) {
 void collect(ItemGlow& glow, bool highlight, bool lock, unsigned preview, uintptr_t self, uintptr_t ctx, uintptr_t control) {
     if (offStack < 0 || offStackItem < 0 || offControlPos < 0 || offControlSize < 0) return;
     uintptr_t item = mem::pointer(mem::pointer(self + offStack + offStackItem));
-    if (!item) return;
-    int kind = kindOf(item);
-    if (kind < 0) return;
+    if (!item && !lock) return;
+    int kind = item ? kindOf(item) : -1;
     const bool showGlow = highlight && glow.wants(kind);
-    const bool capture = preview & (1u << kind);
-    const bool locked = lock && kind == ItemGlow::Totem;
-    if (!showGlow && !capture && !locked) return;
+    const bool capture = kind >= 0 && (preview & (1u << kind));
+    if (!showGlow && !capture && !lock) return;
     float s = gui::scale(ctx);
     if (s <= 0.f) return;
     float x = mem::get<float>(control + offControlPos), y = mem::get<float>(control + offControlPos + 4);
@@ -140,7 +138,7 @@ void collect(ItemGlow& glow, bool highlight, bool lock, unsigned preview, uintpt
     if (!(w > 0.f && h > 0.f && w < 200.f && h < 200.f)) return;
     if (capture) icons::seen(kind, x * s, y * s, w * s, h * s);
     if (showGlow) glow.add({x * s, y * s, w * s, h * s, s, kind});
-    if (locked) totemlock::seen({x * s, y * s, w * s, h * s, s});
+    if (lock) totemlock::seen({x * s, y * s, w * s, h * s, s}, item, kind);
 }
 
 void render(void* self, void* ctx, void* client, void* control, int pass, void* clip) {

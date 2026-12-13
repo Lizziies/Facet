@@ -4,6 +4,7 @@
 #include "core/Client.hpp"
 #include "core/Guard.hpp"
 #include "core/Log.hpp"
+#include "modules/FovMotion.hpp"
 #include "ui/Ui.hpp"
 
 #include <windows.h>
@@ -253,11 +254,19 @@ bool onMouse(int slot, void* self, uint8_t* state) {
     bool blocked = ui::capturing();
     bool hold = !blocked && !depth && input::holdingUse();
     bool lock = !blocked && !depth && input::guardingClicks();
-    if (depth || !self || (!blocked && !hold && !lock && !adjusting.load(std::memory_order_acquire))) return original(self, state);
+    bool observe = !blocked && fov::tracking.load(std::memory_order_relaxed);
+    if (depth || !self || (!observe && !blocked && !hold && !lock && !adjusting.load(std::memory_order_acquire))) return original(self, state);
     Nest nest;
     bool ok = original(self, state);
     if (!ok || !state) return ok;
     guard::call("gameinput mouse", [&] {
+        // Smooth FOV only reads the motion counters; the reading itself stays as it is
+        if (observe) {
+            uint32_t x = 0, y = 0;
+            std::memcpy(&x, state + 8, 4);
+            std::memcpy(&y, state + 16, 4);
+            fov::position.store((uint64_t(y) << 32) | x, std::memory_order_relaxed);
+        }
         auto& buttons = *reinterpret_cast<uint32_t*>(state);
         if (hold) buttons &= ~rightButton;
         for (int b = 0; lock && b < 2; b++) {

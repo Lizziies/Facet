@@ -57,6 +57,7 @@ Kind kindOf(uintptr_t item, int glow) {
     }
     std::string id = equip::itemId(item);
     if (id == "minecraft:air") return Empty;
+    if (id == "minecraft:ender_pearl") return Refill;
     if (id == "minecraft:crossbow" || id == "minecraft:experience_bottle") return Swap;
     return Other;
 }
@@ -179,8 +180,8 @@ TotemLock::TotemLock()
     : Module("Totem Lock",
              "While a screen shows totems, your inventory locks and only Shift+click moves anything. With an empty offhand "
              "that is only a totem, which the game puts into the offhand. Once a totem is there, Shift+click also moves "
-             "totems, crossbows and XP bottles between inventory and hotbar, and refills crystals, anchors, glowstone and "
-             "obsidian from the inventory into the hotbar, where they keep their place. Plain clicks, dragging and right "
+             "totems, crossbows and XP bottles between inventory and hotbar, and refills crystals, anchors, glowstone, "
+             "obsidian and ender pearls from the inventory into the hotbar, where they keep their place. Plain clicks, dragging and right "
              "click (splitting a stack) do nothing, so a misclick can never grab the wrong item while you re-totem. Without "
              "totems everything clicks as usual. Facet sends nothing itself: the click is simply not passed to the game, so "
              "it costs no FPS and adds no input delay.") {
@@ -265,15 +266,15 @@ static const i18n::Entry german[] = {
     {"With totems around, only Shift+click moves items, the offhand totem first.", "Mit Totems im Inventar bewegt nur Shift+Klick etwas, zuerst das Offhand-Totem."},
     {"While a screen shows totems, your inventory locks and only Shift+click moves anything. With an empty offhand "
      "that is only a totem, which the game puts into the offhand. Once a totem is there, Shift+click also moves "
-     "totems, crossbows and XP bottles between inventory and hotbar, and refills crystals, anchors, glowstone and "
-     "obsidian from the inventory into the hotbar, where they keep their place. Plain clicks, dragging and right "
+     "totems, crossbows and XP bottles between inventory and hotbar, and refills crystals, anchors, glowstone, "
+     "obsidian and ender pearls from the inventory into the hotbar, where they keep their place. Plain clicks, dragging and right "
      "click (splitting a stack) do nothing, so a misclick can never grab the wrong item while you re-totem. Without "
      "totems everything clicks as usual. Facet sends nothing itself: the click is simply not passed to the game, so "
      "it costs no FPS and adds no input delay.",
      "Solange ein Fenster Totems zeigt, ist dein Inventar gesperrt und nur Shift+Klick bewegt etwas. Mit leerer "
      "Offhand ist das nur ein Totem, das das Spiel in die Offhand legt. Sobald dort ein Totem ist, verschiebt "
      "Shift+Klick auch Totems, Armbrüste und XP-Flaschen zwischen Inventar und Hotbar und füllt Crystals, Anker, "
-     "Glowstone und Obsidian aus dem Inventar in die Hotbar nach, wo sie ihren festen Platz behalten. Normale "
+     "Glowstone, Obsidian und Enderperlen aus dem Inventar in die Hotbar nach, wo sie ihren festen Platz behalten. Normale "
      "Klicks, Ziehen und Rechtsklick (Stack teilen) machen nichts, so greifst du beim Nachlegen nie aus Versehen "
      "das falsche Item. Ohne Totems klickt alles wie gewohnt. Facet schickt selbst nichts: Der Klick wird nur nicht "
      "an das Spiel weitergegeben, das kostet keine FPS und keinen Input-Lag."},

@@ -24,7 +24,7 @@ Some servers consider crystal optimizers an advantage. Check the server rules be
 
 **Instant Switch** removes the dip of the hand when you switch hotbar slots, so the new item is there right away. Only the animation changes. The slot switch itself stays vanilla.
 
-**Clutch Lock** locks your inventory while a screen shows totems, so a misclick can't grab the wrong item while you re-totem. Only Shift+click moves anything. With an empty offhand that is only a totem, which the game puts into the offhand. Once a totem is there, Shift+click also moves totems, crossbows and XP bottles and refills crystals, anchors, glowstone and obsidian into the hotbar, where they keep their place. Facet only holds clicks back and sends nothing itself.
+**Clutch Lock** locks your inventory while a screen shows totems, so a misclick can't grab the wrong item while you re-totem. Only Shift+click moves anything. With an empty offhand that is only a totem, which the game puts into the offhand. Once a totem is there, Shift+click also moves totems, crossbows and XP bottles and refills crystals, anchors, glowstone, obsidian and ender pearls into the hotbar, where they keep their place. Facet only holds clicks back and sends nothing itself.
 
 **Smooth FOV** eases the field of view change when you start or stop sprinting. Your mouse aim stays direct. You can also let the view widen a few degrees during fast mouse turns.
 

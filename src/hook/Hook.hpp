@@ -1,5 +1,6 @@
 #pragma once
 
+#include <initializer_list>
 #include <string>
 
 namespace hook {
@@ -21,6 +22,21 @@ template <class T>
 bool install(const char* name, void* target, T* detour, T** original) {
     return install(name, target, reinterpret_cast<void*>(detour), reinterpret_cast<void**>(original));
 }
+
+struct Spec {
+    const char* name;
+    void* target;
+    void* detour;
+    void** original;
+};
+
+template <class T>
+Spec spec(const char* name, void* target, T* detour, T** original) {
+    return {name, target, reinterpret_cast<void*>(detour), reinterpret_cast<void**>(original)};
+}
+
+// several hooks behind one thread freeze instead of one each; returns how many are in
+int installAll(std::initializer_list<Spec> specs);
 
 void remove(void* target);
 

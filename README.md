@@ -32,6 +32,12 @@ Some servers consider crystal optimizers an advantage. Check the server rules be
 
 **Settings Guard** keeps a copy of your Minecraft settings and resource pack list. If a Minecraft bug resets them on start, Facet puts your copy back.
 
+## VSync and improved input response
+
+Minecraft only uses its **Improved input response** while its own VSync is on. Facet gives you a switch for each, behind the gear in the launcher and on the **Info & Key** page in game. While Facet is loaded, both apply in the running game.
+
+With VSync off and improved input response on, Minecraft's own VSync setting stays on and Facet sends every frame without sync, so you get both. The launcher writes the two values into Minecraft's `options.txt` while the game is closed. Without Facet, Minecraft then runs with VSync, so turn VSync off in its video settings if you stop using Facet. Until you touch either switch, Facet leaves both as Minecraft has them.
+
 ## Getting started
 
 1. Start OderSo as usual.
@@ -48,6 +54,8 @@ Facet stores its data in `%LOCALAPPDATA%\Facet`.
 - `loader.log` records launcher and updater activity. `loader.previous.log` holds the previous launcher log.
 - `bin` holds the `Facet.dll` extracted from the launcher. Old versions are cleared on the next launch.
 - `config.json` stores enabled modules and their settings.
+- `video.ini` stores your VSync and improved input response choice.
+- `settings` holds the Settings Guard's copy of your Minecraft settings and pack list.
 - `crosshairs` holds saved crosshairs as PNGs. You can add your own images up to 64 pixels across.
 - The optional `sigs.json` overrides the built-in signatures. See **New Minecraft versions** below.
 

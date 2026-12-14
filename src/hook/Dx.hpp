@@ -15,6 +15,9 @@ void onImage(ImageHook hook);
 // Called when the D3D11 device is rebuilt or released so modules can drop cached GPU objects.
 void onDeviceLost(void (*hook)());
 
+// Presents on the game's swapchain go out with sync interval 0 even while the game asks for VSync
+void unsync(bool on);
+
 bool install();
 // false when another program patched a slot after Facet and still calls through Facet
 bool unhookTables();

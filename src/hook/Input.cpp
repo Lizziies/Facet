@@ -316,14 +316,18 @@ bool install(HWND window) {
         return false;
     }
     original.store(prev, std::memory_order_release);
-    hook::install("ClipCursor", hook::exported(L"user32.dll", "ClipCursor"), clipCursor, &oClipCursor);
-    hook::install("SetCursorPos", hook::exported(L"user32.dll", "SetCursorPos"), setCursorPos, &oSetCursorPos);
-    hook::install("GetCursorPos", hook::exported(L"user32.dll", "GetCursorPos"), getCursorPos, &oGetCursorPos);
-    hook::install("GetAsyncKeyState", hook::exported(L"user32.dll", "GetAsyncKeyState"), getAsyncKeyState, &oGetAsyncKeyState);
-    hook::install("GetKeyState", hook::exported(L"user32.dll", "GetKeyState"), getKeyState, &oGetKeyState);
-    hook::install("GetRawInputData", hook::exported(L"user32.dll", "GetRawInputData"), getRawInputData, &oGetRawInputData);
-    // GetMessageW stays alone: a game thread waits inside it and would return into the unloaded dll after Ctrl+End
-    hook::install("PeekMessageW", hook::exported(L"user32.dll", "PeekMessageW"), peekMessage, &oPeekMessage);
+    // this runs inside the game's Present, so all of them go in behind one thread freeze
+    auto user32 = [](const char* name) { return hook::exported(L"user32.dll", name); };
+    hook::installAll({
+        hook::spec("ClipCursor", user32("ClipCursor"), clipCursor, &oClipCursor),
+        hook::spec("SetCursorPos", user32("SetCursorPos"), setCursorPos, &oSetCursorPos),
+        hook::spec("GetCursorPos", user32("GetCursorPos"), getCursorPos, &oGetCursorPos),
+        hook::spec("GetAsyncKeyState", user32("GetAsyncKeyState"), getAsyncKeyState, &oGetAsyncKeyState),
+        hook::spec("GetKeyState", user32("GetKeyState"), getKeyState, &oGetKeyState),
+        hook::spec("GetRawInputData", user32("GetRawInputData"), getRawInputData, &oGetRawInputData),
+        // GetMessageW stays alone: a game thread waits inside it and would return into the unloaded dll after Ctrl+End
+        hook::spec("PeekMessageW", user32("PeekMessageW"), peekMessage, &oPeekMessage),
+    });
     installed = true;
     return true;
 }

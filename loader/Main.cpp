@@ -6,6 +6,7 @@
 #include "View.hpp"
 #include "Worker.hpp"
 #include "core/Prefs.hpp"
+#include "core/Video.hpp"
 
 #include <windows.h>
 #include <d3d11.h>
@@ -22,6 +23,7 @@
 #include <filesystem>
 #include <format>
 #include <fstream>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <tuple>
@@ -117,6 +119,22 @@ void writeSettings(const view::Settings& s) {
         if (!out) return;
     }
     MoveFileExW(temp.c_str(), file.c_str(), MOVEFILE_REPLACE_EXISTING);
+}
+
+// before the player chose, the switches show what the game does, and it ignores improved input response without its VSync
+video::Choice gameVideo() {
+    video::Choice c = video::fromGame().value_or(video::Choice{});
+    if (!c.vsync) c.inputResponse = false;
+    return c;
+}
+
+void chooseVideo(const fs::path& root, const view::Settings& s) {
+    video::Choice c{s.vsync, s.inputResponse};
+    if (root.empty() || !video::save(root, c)) {
+        loaderlog::warn("video: video.ini could not be written");
+        return;
+    }
+    worker::videoChanged();
 }
 
 void applyScale(HWND window) {
@@ -318,11 +336,19 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
         deviceLost = false;
     };
 
+    fs::path root = settingsFile().parent_path();
+    std::optional<video::Choice> chosen = root.empty() ? std::nullopt : video::load(root);
+    video::Choice videoNow = chosen ? *chosen : gameVideo();
     view::Settings settings = readSettings();
+    settings.vsync = videoNow.vsync;
+    settings.inputResponse = videoNow.inputResponse;
     view::Settings saved = settings;
     worker::setAuto(settings.autoInject);
-    prefs::init(settingsFile().parent_path(), loaderlog::info, loaderlog::warn);
-    worker::start(dll);
+    prefs::init(root, loaderlog::info, loaderlog::warn);
+    worker::start(dll, root);
+    // the switches follow video.ini when Facet's menu in the game changes it
+    std::optional<video::Choice> videoSeen = chosen;
+    ULONGLONG videoReadAt = 0;
 #ifndef FACET_PLAYTEST
     // a test build carries a suffix, so every release of its version looks newer and would replace it
     if (std::string_view(FACET_VERSION).find('-') == std::string_view::npos) update::start(exe, window);
@@ -367,10 +393,20 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
         // while the player is in the game the window needs no full frame rate; occluded means Present returned at once
         if (presented == DXGI_STATUS_OCCLUDED) Sleep(100);
         else if (GetForegroundWindow() != window) Sleep(30);
-        if (std::tie(settings.autoInject, settings.closeAfter) != std::tie(saved.autoInject, saved.closeAfter)) {
-            writeSettings(settings);
-            saved = settings;
+        if (std::tie(settings.autoInject, settings.closeAfter) != std::tie(saved.autoInject, saved.closeAfter)) writeSettings(settings);
+        if (std::tie(settings.vsync, settings.inputResponse) != std::tie(saved.vsync, saved.inputResponse)) {
+            chooseVideo(root, settings);
+            videoSeen = video::Choice{settings.vsync, settings.inputResponse};
+        } else if (GetTickCount64() >= videoReadAt) {
+            videoReadAt = GetTickCount64() + 1000;
+            auto disk = root.empty() ? std::nullopt : video::load(root);
+            if (disk && disk != videoSeen) {
+                videoSeen = disk;
+                settings.vsync = disk->vsync;
+                settings.inputResponse = disk->inputResponse;
+            }
         }
+        saved = settings;
     }
 
     // tear down the window before joining background threads so another launch cannot restore a dying window

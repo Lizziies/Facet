@@ -7,6 +7,8 @@ namespace view {
 struct Settings {
     bool autoInject = true;
     bool closeAfter = false;
+    bool vsync = true;
+    bool inputResponse = true;
 };
 
 void loadFonts();

@@ -5,6 +5,7 @@
 #include <MinHook.h>
 
 #include <atomic>
+#include <vector>
 
 namespace hook {
 
@@ -62,6 +63,30 @@ bool install(const char* name, void* target, void* detour, void** original) {
     logger::error("hook {}: {}", name, MH_StatusToString(s));
     MH_RemoveHook(target);
     return false;
+}
+
+// MinHook takes a snapshot of every thread on the system and suspends the game's for each enable, about 20 ms of
+// the calling thread per hook; queued, that happens once for all of them.
+int installAll(std::initializer_list<Spec> specs) {
+    std::vector<void*> made;
+    for (auto& s : specs) {
+        if (!create(s.name, s.target, s.detour, s.original)) continue;
+        if (MH_QueueEnableHook(s.target) == MH_OK) made.push_back(s.target);
+        else MH_RemoveHook(s.target);
+    }
+    if (made.empty() || MH_ApplyQueued() == MH_OK) return int(made.size());
+    // one by one, so that only a hook that can't be enabled stays out
+    int in = 0;
+    for (void* target : made) {
+        auto s = MH_EnableHook(target);
+        if (s == MH_OK || s == MH_ERROR_ENABLED) {
+            in++;
+            continue;
+        }
+        logger::error("hook at {}: {}", target, MH_StatusToString(s));
+        MH_RemoveHook(target);
+    }
+    return in;
 }
 
 void remove(void* target) {

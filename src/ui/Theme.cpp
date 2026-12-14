@@ -4,7 +4,9 @@
 #include "core/Config.hpp"
 #include "core/Lang.hpp"
 #include "core/Log.hpp"
+#include "game/Options.hpp"
 #include "hook/Dx.hpp"
+#include "hook/Frames.hpp"
 #include "hook/GameInput.hpp"
 #include "hook/Input.hpp"
 #include "Logo.hpp"
@@ -752,6 +754,50 @@ void languageRow() {
     if (chips("language", names, picked)) i18n::setGerman(picked == 1);
 }
 
+// what reaches the screen, read from the Presents Facet forwards, not from the settings
+std::string vsyncState(const frames::Live& live) {
+    if (!frames::count()) return i18n::tr("unknown");
+    if (live.unsynced > 0.98f) return i18n::tr(live.asked > 0.5f ? "Off through Facet" : "Off");
+    if (live.unsynced < 0.02f) return i18n::tr("On");
+    return i18n::fmt("Off on {:.0f} % of frames", live.unsynced * 100.f);
+}
+
+void videoRows() {
+    float sc = s();
+    frames::Live live = frames::live();
+    auto response = gameopts::inputResponse();
+    stat("VSync", vsyncState(live), live.unsynced > 0.98f ? good(1.f) : 0);
+    // the game's own rule: improved input response is not used while its VSync is off
+    if (!gameopts::available()) stat("Input response", i18n::tr("not readable on this version"), amber(1.f));
+    else if (response.option < 0) stat("Input response", i18n::tr("read once you are in a world"));
+    else if (response.option && response.vsync == 0) stat("Input response", i18n::tr("On, but unused: the game's VSync is off"), amber(1.f));
+    else if (response.option && response.running) stat("Input response", i18n::tr("On, in use by the game"), good(1.f));
+    else if (response.option) stat("Input response", i18n::tr("On, but the game has not started it"), amber(1.f));
+    else stat("Input response", i18n::tr("Off"));
+    ImGui::Dummy({0.f, 4.f * sc});
+
+    // without video.ini the switches show what the game does now; before its options can be read in a world, what
+    // options.txt said, so that the first click does not turn the other switch off
+    video::Choice c;
+    if (auto chosen = client::videoChoice()) c = *chosen;
+    else {
+        c = client::gameVideo().value_or(video::Choice{});
+        if (frames::count()) c.vsync = live.unsynced < 0.5f;
+        if (response.option >= 0) c.inputResponse = response.option == 1;
+    }
+    bool changed = false;
+    if (toggleRow("VSync", c.vsync)) {
+        c.vsync = !c.vsync;
+        changed = true;
+    }
+    if (toggleRow("Improved input response", c.inputResponse)) {
+        c.inputResponse = !c.inputResponse;
+        changed = true;
+    }
+    if (changed) client::chooseVideo(c);
+    hint("Both apply at once. With VSync off and improved input response on, the game's own VSync stays on and Facet sends every frame without sync, so the game keeps its input response. Without Facet the game then runs with VSync. OderSo's VSync buttons are not needed.");
+}
+
 void infoPage() {
     float sc = s();
     applyPickedKey();
@@ -763,6 +809,7 @@ void infoPage() {
     stat("Signatures", found, st.total && st.found == st.total ? good(1.f) : amber(1.f));
     stat("Input", i18n::tr(gameinput::active() ? "GameInput, blocked in the menu" : "Window messages"));
     stat("Overlay", i18n::fmt("{:.2f} ms per frame", dx::overlayMs()));
+    videoRows();
     divider();
 
     languageRow();
@@ -1386,6 +1433,19 @@ void unload() {
 }
 
 static const i18n::Entry german[] = {
+    {"On", "An"},
+    {"Off", "Aus"},
+    {"Off through Facet", "Aus über Facet"},
+    {"Off on {:.0f} % of frames", "Aus bei {:.0f} % der Bilder"},
+    {"Input response", "Eingabereaktion"},
+    {"not readable on this version", "auf dieser Version nicht lesbar"},
+    {"read once you are in a world", "wird in einer Welt gelesen"},
+    {"On, in use by the game", "An, das Spiel nutzt sie"},
+    {"On, but unused: the game's VSync is off", "An, aber ungenutzt: Spiel-VSync ist aus"},
+    {"On, but the game has not started it", "An, aber das Spiel hat sie nicht gestartet"},
+    {"Improved input response", "Verbesserte Eingabereaktion"},
+    {"Both apply at once. With VSync off and improved input response on, the game's own VSync stays on and Facet sends every frame without sync, so the game keeps its input response. Without Facet the game then runs with VSync. OderSo's VSync buttons are not needed.",
+     "Beides gilt sofort. Mit VSync aus und Eingabereaktion an bleibt das Spiel-VSync eingeschaltet und Facet schickt jedes Bild ohne Sync raus, damit das Spiel seine Eingabereaktion behält. Ohne Facet läuft das Spiel dann mit VSync. OderSos VSync-Knöpfe brauchst du nicht."},
     {"Modules", "Module"},
     {"Live session", "Live-Werte"},
     {"All modules", "Alle Module"},

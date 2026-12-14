@@ -1,4 +1,5 @@
 #include "Frames.hpp"
+#include "Input.hpp"
 #include "core/Guard.hpp"
 #include "core/Log.hpp"
 #include "game/World.hpp"
@@ -32,7 +33,9 @@ struct Share {
 
 struct Minute {
     double fps = 0.0, overlayAvg = 0.0, overlayWorst = 0.0, p99 = 0.0, facetPerFrame = 0.0, facetMost = 0.0, presentMost = 0.0;
-    unsigned slow = 0, intervals = 0, hitchCount = 0, presents = 0, unsynced = 0, tearing = 0;
+    unsigned slow = 0, intervals = 0, hitchCount = 0, presents = 0, unsynced = 0, askedSync = 0, tearing = 0;
+    double inputMs = 0.0, inputP99 = 0.0;
+    unsigned inputFrames = 0, reads = 0;
     Share worst;
     std::array<Share, maxHitches> hitches{};
     size_t kept = 0;
@@ -45,7 +48,8 @@ DWORD faultsAt = 0;
 unsigned frameCount = 0, lastMode = ~0u, modeLines = 0;
 double overlayTotal = 0.0, lastPresent = 0.0;
 Minute cur;
-std::array<unsigned, 201> histogram{};
+using Histogram = std::array<unsigned, 201>;
+Histogram histogram{}, inputHistogram{};
 
 std::mutex lock;
 Minute ready;
@@ -65,6 +69,16 @@ struct Memory {
 std::mutex adapterLock;
 IDXGIAdapter3* adapter = nullptr;
 std::atomic<unsigned> videoNow{0}, budgetNow{0}, presents{0};
+// the newest mouse reading and how many came since the last Present
+std::atomic<long long> readAt{0};
+std::atomic<unsigned> reads{0};
+// render thread writes, the menu reads
+std::atomic<float> liveUnsynced{0.f}, liveAsked{0.f};
+
+void smooth(std::atomic<float>& v, float sample) {
+    float was = v.load(std::memory_order_relaxed);
+    v.store(was + (sample - was) * 0.02f, std::memory_order_relaxed);
+}
 Memory mem;
 DWORD minuteFaultsAt = 0;
 ULONGLONG sampledAt = 0;
@@ -117,22 +131,40 @@ void reset(LARGE_INTEGER at) {
     overlayTotal = 0.0;
     cur = Minute{};
     histogram.fill(0);
+    inputHistogram.fill(0);
     facetSince = guard::spentTicks();
 }
 
-double percentile99() {
-    const unsigned rank = cur.intervals - cur.intervals / 100;
+// half-millisecond buckets, the last one for 100 ms and more
+void bucket(Histogram& h, double ms) { ++h[size_t(std::min(ms * 2.0, 200.0))]; }
+
+double percentile99(const Histogram& h, unsigned total) {
+    const unsigned rank = total - total / 100;
     unsigned cumulative = 0;
-    for (size_t i = 0; rank && i < histogram.size(); ++i) {
-        cumulative += histogram[i];
-        if (cumulative >= rank) return i == histogram.size() - 1 ? 100.0 : (double(i) + 1.0) * 0.5;
+    for (size_t i = 0; rank && i < h.size(); ++i) {
+        cumulative += h[i];
+        if (cumulative >= rank) return i == h.size() - 1 ? 100.0 : (double(i) + 1.0) * 0.5;
     }
     return 0.0;
 }
 
+// The latest mouse reading before a Present is the newest input that frame can show. Only frames while the game
+// holds the mouse count: on its own screens and in the menu the camera does not follow the mouse.
+void inputLag(LARGE_INTEGER start) {
+    const unsigned n = reads.exchange(0, std::memory_order_acquire);
+    if (!n || !input::gameMouse()) return;
+    const long long at = readAt.load(std::memory_order_relaxed);
+    if (!at || start.QuadPart < at) return;
+    const double lag = ms(start.QuadPart - at);
+    bucket(inputHistogram, lag);
+    ++cur.inputFrames;
+    cur.inputMs += lag;
+    cur.reads += n;
+}
+
 // A long interval while the game is not in front is the game resting, not a hitch.
 void interval(const Share& s, HWND window) {
-    ++histogram[size_t(std::min(s.ms * 2.0, 200.0))];
+    bucket(histogram, s.ms);
     ++cur.intervals;
     if (s.ms > slowMs) ++cur.slow;
     cur.facetMost = std::max(cur.facetMost, s.facet);
@@ -156,17 +188,27 @@ void restart() {
     lastPresent = 0.0;
 }
 
-void presented(double ms, UINT sync, UINT flags) {
+void presented(double ms, UINT asked, UINT sync, UINT flags) {
     lastPresent = ms;
     ++cur.presents;
     if (!sync) ++cur.unsynced;
+    if (asked) ++cur.askedSync;
+    smooth(liveUnsynced, sync ? 0.f : 1.f);
+    smooth(liveAsked, asked ? 1.f : 0.f);
     if (flags & DXGI_PRESENT_ALLOW_TEARING) ++cur.tearing;
-    const unsigned mode = sync << 16 | (flags & 0xffff);
+    const unsigned mode = (asked & 0xff) << 24 | (sync & 0xff) << 16 | (flags & 0xffff);
     if (mode == lastMode || modeLines >= 8) return;
     lastMode = mode;
     ++modeLines;
-    logger::info("present mode: sync interval {}, tearing {}, flags 0x{:X}", sync,
+    logger::info("present mode: sync interval {} (the game asked for {}), tearing {}, flags 0x{:X}", sync, asked,
                  flags & DXGI_PRESENT_ALLOW_TEARING ? "allowed" : "off", flags);
+}
+
+void mouseRead() {
+    LARGE_INTEGER now;
+    QueryPerformanceCounter(&now);
+    readAt.store(now.QuadPart, std::memory_order_relaxed);
+    reads.fetch_add(1, std::memory_order_release);
 }
 
 void watch(IDXGIAdapter3* next) {
@@ -193,6 +235,7 @@ void present(LARGE_INTEGER start, double overlayMs, HWND window) {
         interval({ms(start.QuadPart - previous.QuadPart), ms(facet - facetAt), lastPresent, ticks - ticksAt, faults - faultsAt,
                   videoNow.load(std::memory_order_relaxed), budgetNow.load(std::memory_order_relaxed)},
                  window);
+    inputLag(start);
     if (start.QuadPart - secHanded >= qpf.QuadPart / 10) {
         secHanded = start.QuadPart;
         std::scoped_lock g(lock);
@@ -216,7 +259,8 @@ void present(LARGE_INTEGER start, double overlayMs, HWND window) {
     cur.fps = frameCount / seconds;
     cur.overlayAvg = overlayTotal / frameCount;
     cur.facetPerFrame = ms(facet - facetSince) / frameCount;
-    cur.p99 = percentile99();
+    cur.p99 = percentile99(histogram, cur.intervals);
+    cur.inputP99 = percentile99(inputHistogram, cur.inputFrames);
     {
         std::scoped_lock g(lock);
         ready = cur;
@@ -247,9 +291,13 @@ void flushLog() {
     }
     logger::info("frames: {:.0f} fps, overlay {:.2f} ms average, {:.2f} ms worst; present interval p99 bucket {:.1f} ms "
                  "(100 ms capped), worst {:.2f} ms, >12 ms: {}/{}; facet {:.3f} ms per frame, at most {:.2f} ms in one "
-                 "interval; longest present call {:.1f} ms; sync interval 0 on {}/{} presents, tearing allowed on {}",
+                 "interval; longest present call {:.1f} ms; sync interval 0 on {}/{} presents (the game asked for vsync on {}), "
+                 "tearing allowed on {}",
                  m.fps, m.overlayAvg, m.overlayWorst, m.p99, m.worst.ms, m.slow, m.intervals, m.facetPerFrame, m.facetMost,
-                 m.presentMost, m.unsynced, m.presents, m.tearing);
+                 m.presentMost, m.unsynced, m.presents, m.askedSync, m.tearing);
+    if (m.inputFrames)
+        logger::info("input: mouse read to present avg {:.2f} ms, p99 {:.1f} ms, {:.1f} reads per frame over {} frames",
+                     m.inputMs / m.inputFrames, m.inputP99, double(m.reads) / m.inputFrames, m.inputFrames);
     logMemory();
     for (size_t i = 0; i < m.kept; i++) {
         const Share& h = m.hitches[i];
@@ -265,5 +313,9 @@ void flushLog() {
 }
 
 unsigned count() { return presents.load(std::memory_order_relaxed); }
+
+Live live() {
+    return {liveUnsynced.load(std::memory_order_relaxed), liveAsked.load(std::memory_order_relaxed)};
+}
 
 }

@@ -13,7 +13,10 @@
         "UIScene::factoryRequest": "? ? ? ? ? ? ? ? ? ? ? ? ? ? EC 48 4C 89 44 24 28 48 8B 05 ? ? ? ? 48 31 E0 48 89 44 24 40 48 8B 69 08 48 8B 9D D0 00 00 00 4C 8B B5 D8 00 00 00 4C 39 F3 0F 84 ? ? ? ? 48 89 D7 48 BE 33 33 33 33 33 33 33 33",
         "UIPropertyBag::registerForPropertyChangedNotification": "? ? ? ? ? ? ? ? ? ? ? ? ? ? EC 68 01 00 00 48 8D AC 24 80 00 00 00 48 C7 85 E0 00 00 00 FE FF FF FF 49 89 D5 48 89 CB 0F 57 C0 0F 29 45 00 48 C7 45 10 00 00 00 00 48 C7 45 18 0F 00 00 00 48 C7 45 68 00 00 00 00 41 0F 10 09",
         "HudScreenController::addChatMessage": "? ? ? ? ? ? ? ? ? ? ? ? ? ? 8D AC 24 80 00 00 00 0F 29 75 40 48 C7 45 38 FE FF FF FF 0F 28 F2 48 89 D7 48 89 CE 48 8D 4D 10 31 D2 E8 ? ? ? ? C7 45 20 00 00 00 00 4C 8D 35",
-        "HudScreenController::tick": "? ? ? ? ? ? ? ? ? ? ? ? ? ? EC C8 03 00 00 48 8D AC 24 80 00 00 00 44 0F 29 85 30 03 00 00 0F 29 BD 20 03 00 00 0F 29 B5 10 03 00 00 48 C7 85 08 03 00 00 FE FF FF FF 48 89 CE 48 8B 89 F0 0B 00 00 E8 ? ? ? ? 48 89 F1 E8 ? ? ? ? 8B 8E 94 0D 00 00 85 C9 7F"
+        "HudScreenController::tick": "? ? ? ? ? ? ? ? ? ? ? ? ? ? EC C8 03 00 00 48 8D AC 24 80 00 00 00 44 0F 29 85 30 03 00 00 0F 29 BD 20 03 00 00 0F 29 B5 10 03 00 00 48 C7 85 08 03 00 00 FE FF FF FF 48 89 CE 48 8B 89 F0 0B 00 00 E8 ? ? ? ? 48 89 F1 E8 ? ? ? ? 8B 8E 94 0D 00 00 85 C9 7F",
+        "BoolOption::set": "56 57 53 48 83 EC 30 48 8B 05 ? ? ? ? 48 31 E0 48 89 44 24 28 48 8B 41 08 48 83 B8 38 02 00 00 00 74 20 48 8B 44 24 28 48 31 E0 48 8B 0D ? ? ? ? 48 39 C1 0F 85 ? ? ? ? 48 83 C4 30 5B 5F 5E C3 48 89 CE 48 8B 88 80 01 00 00 48 85 C9 74 23 C6 44 24 25 00 48 8D 44 24 25 89 D3 48 89 C2 44 89 C7 E8 ? ? ? ? 89 DA 41 89 F8 80 7C 24 25 01 75 AE 38 56 10 74",
+        "IntOption::set": "56 57 53 48 83 EC 30 48 8B 05 ? ? ? ? 48 31 E0 48 89 44 24 28 39 51 18 0F 84 ? ? ? ? 44 89 C3 48 89 CE 80 79 20 01 75 25 48 8B 4E 28 48 8B 46 30 48 39 C8 74 1C 41 89 D0 48 89 C2",
+        "Option::canModify": "48 83 EC 38 48 8B 05 ? ? ? ? 48 31 E0 48 89 44 24 30 48 8B 41 08 48 83 B8 38 02 00 00 00 74 04 31 C0 EB 24 48 8B 88 80 01 00 00 48 85 C9 74 16 C6 44 24 2F 00 48 8D 54 24 2F E8 ? ? ? ? 0F B6 44 24 2F EB 02 B0 01"
       },
       "offsets": {
         "attack.jmp": 27,
@@ -60,7 +63,18 @@
         "container.items": -1,
         "pop.rectArg": 8,
         "pop.ticksArg": 12,
-        "hud.chatReset": 4373
+        "hud.chatReset": 4373,
+        "client.getOptions": 173,
+        "options.getOption": 27,
+        "option.vsync": 52,
+        "option.inputResponse": 753,
+        "option.observer": 8,
+        "observer.override": 568,
+        "boolOption.value": 16,
+        "intOption.value": 24,
+        "rva.boolOption": 252314048,
+        "rva.vsyncOption": 252314192,
+        "rva.inputResponseService": 311264496
       }
     },
     "1.26.70": {

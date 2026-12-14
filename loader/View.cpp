@@ -27,7 +27,7 @@ namespace {
 
 using lang::tr;
 
-constexpr float width = 320.f, height = 336.f;
+constexpr float width = 320.f, height = 392.f;
 constexpr float pi = 3.14159265f;
 
 ImFont* body = nullptr;
@@ -171,7 +171,7 @@ std::string lowered(std::string s) {
 }
 
 void logLines(ImDrawList* d, const worker::Status& st) {
-    ImVec2 a = at(24, 173), b = at(width - 24, 247);
+    ImVec2 a = at(24, 189), b = at(width - 24, 263);
     d->AddRectFilled(a, b, rgba(0x1B171F, 0.85f), 9.f * sc);
     d->AddRect(a, b, rgba(0x302B34, 0.78f), 9.f * sc, 0, sc);
 
@@ -192,7 +192,7 @@ void logLines(ImDrawList* d, const worker::Status& st) {
     else if (st.phase == Phase::failed) lines[2] = {"×", bad, tr("error · "), tr("see log")};
     else lines[2] = {"·", muted, "facet ", tr("ready")};
 
-    float y = 182.f;
+    float y = 198.f;
     for (int i = 0; i < 3; i++, y += 21.f) {
         auto& l = lines[i];
         ImVec2 p = at(34, y);
@@ -309,7 +309,7 @@ void updateCard(ImDrawList* d, const update::Status& u) {
 
 void mainButton(ImDrawList* d, const worker::Status& st) {
     using worker::Phase;
-    ImVec2 a = at(24, 260), b = at(width - 24, 302);
+    ImVec2 a = at(24, 286), b = at(width - 24, 328);
     bool clicked = hit("go", a, b);
     bool armed = st.phase == Phase::armed, busy = st.phase == Phase::injecting;
     bool paused = st.updatePending;
@@ -361,7 +361,7 @@ void mainButton(ImDrawList* d, const worker::Status& st) {
 }
 
 void footer(ImDrawList* d, const worker::Status& st) {
-    ImVec2 c = at(36, 320);
+    ImVec2 c = at(36, height - 16);
     bool clicked = hit("gear", {c.x - 12.f * sc, c.y - 11.f * sc}, {c.x + 12.f * sc, c.y + 11.f * sc});
     bool hovered = ImGui::IsItemHovered();
     if (hovered) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
@@ -375,7 +375,7 @@ void footer(ImDrawList* d, const worker::Status& st) {
 }
 
 void switchRow(ImDrawList* d, const char* id, const char* label, bool& on, float y) {
-    ImVec2 a = at(12, y), b = at(width - 12, y + 34);
+    ImVec2 a = at(12, y), b = at(width - 12, y + 30);
     bool clicked = hit(id, a, b);
     bool hovered = ImGui::IsItemHovered();
     if (clicked) on = !on;
@@ -391,7 +391,7 @@ void switchRow(ImDrawList* d, const char* id, const char* label, bool& on, float
 }
 
 void languageRow(ImDrawList* d, float y) {
-    ImVec2 a = at(12, y), b = at(width - 12, y + 34);
+    ImVec2 a = at(12, y), b = at(width - 12, y + 30);
     float mid = (a.y + b.y) * 0.5f;
     ImVec2 m = measure(body, 12.5f, tr("Language"));
     text(d, body, 12.5f, {a.x + 10.f * sc, mid - m.y * 0.5f}, rgba(ink, 0.9f), tr("Language"));
@@ -413,15 +413,26 @@ void languageRow(ImDrawList* d, float y) {
     }
 }
 
+const char* videoHint(const Settings& s, const worker::Status& st) {
+    // Facet in the game reads video.ini every 2 s and switches both live
+    if (st.videoPending && st.facet) return "Applies in the running game now";
+    if (st.videoPending) return "Applies when Minecraft restarts";
+    if (!s.vsync && s.inputResponse) return "VSync off through Facet, improved input response stays on";
+    return nullptr;
+}
+
 // the settings take the place of the status lines and the button; resizing the window instead flickered on some PCs
-void settingsPanel(ImDrawList* d, Settings& settings) {
+void settingsPanel(ImDrawList* d, Settings& settings, const worker::Status& st) {
     bool wasAuto = settings.autoInject;
-    switchRow(d, "auto", tr("Inject automatically"), settings.autoInject, 176);
+    switchRow(d, "auto", tr("Inject automatically"), settings.autoInject, 164);
     if (settings.autoInject != wasAuto) worker::setAuto(settings.autoInject);
-    switchRow(d, "close", tr("Close after loading"), settings.closeAfter, 211);
-    languageRow(d, 246);
+    switchRow(d, "close", tr("Close after loading"), settings.closeAfter, 195);
+    languageRow(d, 226);
+    switchRow(d, "vsync", tr("VSync"), settings.vsync, 257);
+    switchRow(d, "response", tr("Improved input response"), settings.inputResponse, 288);
+    if (const char* hint = videoHint(settings, st)) text(d, body, 11.f, at(22, 324), rgba(muted), tr(hint));
     ImVec2 lm = measure(body, 11.f, tr("Log folder"));
-    ImVec2 la = at(22, 289), lb{la.x + lm.x, la.y + lm.y};
+    ImVec2 la = at(22, 345), lb{la.x + lm.x, la.y + lm.y};
     if (hit("logs", la, lb)) openLogs();
     bool hovered = ImGui::IsItemHovered();
     if (hovered) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
@@ -512,7 +523,7 @@ bool frame(HWND window, Settings& settings) {
     from = d->VtxBuffer.Size;
     if (in > 0.f) {
         ImGui::BeginDisabled(!settingsOpen);
-        settingsPanel(d, settings);
+        settingsPanel(d, settings, st);
         ImGui::EndDisabled();
         fade(d, from, in, 6.f * sc * (1.f - in));
     }

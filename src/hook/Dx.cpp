@@ -43,6 +43,8 @@ static std::atomic<bool> dead{false};
 static std::atomic<bool> retireAsked{false};
 static std::atomic<bool> retired{false};
 static std::atomic<double> lastOverlayMs{0.0};
+static std::atomic<bool> unsynced{false};
+static bool unsyncLogged = false;
 
 static ID3D11Device* d11 = nullptr;
 static ID3D11DeviceContext* ctx = nullptr;
@@ -474,15 +476,30 @@ static bool beforePresent(IDXGISwapChain* sc) {
     return drew;
 }
 
+// The game's VSync stays on in options.txt when the player wants improved input response without VSync, so its
+// Presents go out with sync interval 0 instead. The swapchain has no tearing flag, so a newer frame replaces a queued
+// one; a driver that forces VSync off can still let the image tear.
+static UINT syncFor(IDXGISwapChain* sc, UINT sync) {
+    if (sc != chain) return sync;
+    const bool on = unsynced.load(std::memory_order_relaxed);
+    if (on != unsyncLogged && (!on || sync)) {
+        unsyncLogged = on;
+        if (on) logger::info("vsync: off through facet, the game asked for sync interval {}", sync);
+        else logger::info("vsync: the game's own sync interval again");
+    }
+    return on ? 0 : sync;
+}
+
 static HRESULT presentVia(PresentFn next, IDXGISwapChain* sc, UINT sync, UINT flags) {
     hook::Active active;
     if (inPresent || (flags & DXGI_PRESENT_TEST)) return next(sc, sync, flags);
     inPresent = true;
     beforePresent(sc);
+    const UINT sent = syncFor(sc, sync);
     LARGE_INTEGER began;
     QueryPerformanceCounter(&began);
-    HRESULT hr = next(sc, sync, flags);
-    if (sc == chain) frames::presented(since(began), sync, flags);
+    HRESULT hr = next(sc, sent, flags);
+    if (sc == chain) frames::presented(since(began), sync, sent, flags);
     inPresent = false;
     return hr;
 }
@@ -494,10 +511,11 @@ static HRESULT present1Via(Present1Fn next, IDXGISwapChain1* sc, UINT sync, UINT
     const bool drew = beforePresent(sc);
     // the menu draws outside the rectangles the game marked as changed, so the whole frame goes out
     DXGI_PRESENT_PARAMETERS full{};
+    const UINT sent = syncFor(sc, sync);
     LARGE_INTEGER began;
     QueryPerformanceCounter(&began);
-    HRESULT hr = next(sc, sync, flags, drew ? &full : params);
-    if (sc == chain) frames::presented(since(began), sync, flags);
+    HRESULT hr = next(sc, sent, flags, drew ? &full : params);
+    if (sc == chain) frames::presented(since(began), sync, sent, flags);
     inPresent = false;
     return hr;
 }
@@ -593,6 +611,8 @@ bool unhookTables() {
 }
 
 void onImage(ImageHook hook) { imageHook = hook; }
+
+void unsync(bool on) { unsynced.store(on, std::memory_order_relaxed); }
 
 void onDeviceLost(void (*hook)()) {
     if (!hook) return;

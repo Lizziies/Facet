@@ -117,7 +117,7 @@ void load() {
         if (!offsetList.is_object()) offsetList = nlohmann::json::object();
         if (!sigList.is_object()) sigList = nlohmann::json::object();
         for (auto& [name, v] : offsetList.items())
-            if (v.is_number_integer() && v.get<int64_t>() >= -1 && v.get<int64_t>() < 0x10000000) offs[name] = int(v.get<int64_t>());
+            if (v.is_number_integer() && v.get<int64_t>() >= -1 && v.get<int64_t>() < 0x40000000) offs[name] = int(v.get<int64_t>());
         uintptr_t base = reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr));
         auto regions = scanner::codeRegions(base);
 #ifdef FACET_BASELINE

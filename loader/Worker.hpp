@@ -1,6 +1,9 @@
 #pragma once
 
+#include "core/Video.hpp"
+
 #include <filesystem>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -25,9 +28,12 @@ struct Status {
     bool versionMismatch = false;
     bool updatePending = false;
     int injections = 0;
+    // a VSync choice made while the game runs; options.txt gets it once the game is closed
+    bool videoPending = false;
 };
 
-void start(const std::filesystem::path& dll);
+// root is %LOCALAPPDATA%\Facet, where video.ini keeps the player's VSync choice
+void start(const std::filesystem::path& dll, const std::filesystem::path& root);
 void stop();
 Status status();
 
@@ -37,5 +43,8 @@ void cancel();
 void setAuto(bool on);
 // pauses auto-inject and manual inject while an update downloads and replaces the loader
 void setUpdatePending(bool on);
+// video.ini has a new choice: options.txt gets it now if the game is closed, otherwise once it is, and again after
+// every game session
+void videoChanged();
 
 }

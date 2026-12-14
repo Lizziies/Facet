@@ -5,6 +5,7 @@
 #include "core/Paths.hpp"
 #include "game/Gui.hpp"
 #include "game/Memory.hpp"
+#include "game/Options.hpp"
 #include "game/World.hpp"
 #include "hook/Dx.hpp"
 #include "hook/Hook.hpp"
@@ -77,6 +78,7 @@ ImVec2 centreOf(const Rect* rect) {
 
 void render(void* self, void* ctx, void* client, void* control, int pass, void* clip) {
     hook::Active active;
+    gameopts::seeClient(uintptr_t(client));
     Crosshair* x = owner.load();
     if (!x || !x->enabled()) return originalRender(self, ctx, client, control, pass, clip);
     if (!drawHooked) {

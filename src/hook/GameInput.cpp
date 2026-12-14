@@ -1,4 +1,5 @@
 #include "GameInput.hpp"
+#include "Frames.hpp"
 #include "Hook.hpp"
 #include "Input.hpp"
 #include "core/Client.hpp"
@@ -249,15 +250,21 @@ bool hasOffsetLocked() {
     return false;
 }
 
+bool stamped(bool ok) {
+    if (ok) frames::mouseRead();
+    return ok;
+}
+
 bool onMouse(int slot, void* self, uint8_t* state) {
     auto original = reinterpret_cast<MouseFn>(originals[slot]);
+    if (depth || !self) return original(self, state);
     bool blocked = ui::capturing();
-    bool hold = !blocked && !depth && input::holdingUse();
-    bool lock = !blocked && !depth && input::guardingClicks();
+    bool hold = !blocked && input::holdingUse();
+    bool lock = !blocked && input::guardingClicks();
     bool observe = !blocked && fov::tracking.load(std::memory_order_relaxed);
-    if (depth || !self || (!observe && !blocked && !hold && !lock && !adjusting.load(std::memory_order_acquire))) return original(self, state);
+    if (!observe && !blocked && !hold && !lock && !adjusting.load(std::memory_order_acquire)) return stamped(original(self, state));
     Nest nest;
-    bool ok = original(self, state);
+    bool ok = stamped(original(self, state));
     if (!ok || !state) return ok;
     guard::call("gameinput mouse", [&] {
         // Smooth FOV only reads the motion counters; the reading itself stays as it is

@@ -5,8 +5,10 @@
 #include "Log.hpp"
 #include "Paths.hpp"
 #include "Prefs.hpp"
+#include "Video.hpp"
 #include "game/Allocator.hpp"
 #include "game/Game.hpp"
+#include "game/Options.hpp"
 #include "game/UiWork.hpp"
 #include "game/World.hpp"
 #include "hook/Dx.hpp"
@@ -36,6 +38,34 @@ static std::atomic<bool> unloadAsked{false};
 static std::atomic<bool> unloadWaits{false};
 static std::atomic<bool> leaving{false};
 
+// -1 without a choice, else bit 0 VSync and bit 1 improved input response
+static std::atomic<int> videoBits{-1};
+// the same for what options.txt held when Facet started
+static std::atomic<int> gameBits{-1};
+
+static int bitsOf(std::optional<video::Choice> c) { return c ? int(c->vsync) | int(c->inputResponse) << 1 : -1; }
+
+static std::optional<video::Choice> choiceOf(int bits) {
+    if (bits < 0) return std::nullopt;
+    return video::Choice{bool(bits & 1), bool(bits & 2)};
+}
+
+static void applyVideo(std::optional<video::Choice> choice) {
+    videoBits.store(bitsOf(choice), std::memory_order_relaxed);
+    dx::unsync(choice && video::presentsUnsynced(*choice));
+    if (choice) gameopts::want(video::gameVsync(*choice), choice->inputResponse);
+}
+
+// The loader keeps the player's VSync choice in video.ini. With VSync off there, options.txt may still have the
+// game's VSync on, which the game needs for improved input response, so Facet takes the sync out of the Presents.
+static void watchVideo() {
+    static ULONGLONG next = 0;
+    const ULONGLONG now = GetTickCount64();
+    if (now < next) return;
+    next = now + 2000;
+    applyVideo(video::load(paths::root()));
+}
+
 static void boot() {
     paths::init(self);
     logger::open();
@@ -58,11 +88,14 @@ static void boot() {
 #endif
     game::init();
     world::init();
+    gameopts::init();
 #if defined(FACET_PLAYTEST) && !defined(FACET_BASELINE)
     uiwork::install();
 #endif
     prefs::init(paths::root(), [](std::string_view m) { logger::write("info", m); }, [](std::string_view m) { logger::write("warn", m); });
     modules::init();
+    gameBits.store(bitsOf(video::fromGame()), std::memory_order_relaxed);
+    watchVideo();
     if (!dx::install()) logger::error("overlay hooks failed, the menu stays off");
     logger::info("facet ready, press Right Shift in game");
 }
@@ -115,6 +148,7 @@ static DWORD WINAPI run(void*) {
         gameinput::tick();
         config::tick();
         settingsguard::tick();
+        watchVideo();
         i18n::tick();
         icons::flushDisk();
         frames::flushLog();
@@ -160,5 +194,14 @@ void requestUnload() {
 bool unloadWaiting() { return unloadWaits && !unloadAsked; }
 bool unloading() { return leaving; }
 HMODULE module() { return self; }
+
+std::optional<video::Choice> videoChoice() { return choiceOf(videoBits.load(std::memory_order_relaxed)); }
+
+std::optional<video::Choice> gameVideo() { return choiceOf(gameBits.load(std::memory_order_relaxed)); }
+
+void chooseVideo(video::Choice c) {
+    if (!video::save(paths::root(), c)) logger::warn("video: video.ini could not be written");
+    applyVideo(c);
+}
 
 }

@@ -4,6 +4,9 @@ on:
   push:
     branches: ["main"]
     tags: ["v*"]
+  # a release made by hand on github (its tag made with it) gets its files from here
+  release:
+    types: [published]
   workflow_dispatch:
 
 permissions:
@@ -165,6 +168,17 @@ jobs:
           $flags = @()
           # a prerelease never becomes releases/latest, so stable launchers only see it through the offer
           if ($beta) { $flags += "--prerelease" }
-          gh release create $tag out/Facet.dll out/FacetLoader.exe out/SHA256SUMS.txt `
-            --title "Facet $tag" `
-            --notes $notes @flags
+          gh release view $tag *> $null
+          if ($LASTEXITCODE -eq 0) {
+            # made by hand on github, or by the other run of this tag: fill it in
+            $global:LASTEXITCODE = 0
+            gh release upload $tag out/Facet.dll out/FacetLoader.exe out/SHA256SUMS.txt --clobber
+            if ($LASTEXITCODE -ne 0) { throw "could not upload the release files" }
+            gh release edit $tag --title "Facet $tag" --notes $notes "--prerelease=$($beta.ToString().ToLower())"
+            if ($LASTEXITCODE -ne 0) { throw "could not edit the release" }
+          } else {
+            $global:LASTEXITCODE = 0
+            gh release create $tag out/Facet.dll out/FacetLoader.exe out/SHA256SUMS.txt `
+              --title "Facet $tag" `
+              --notes $notes @flags
+          }

@@ -1,11 +1,10 @@
 #include <windows.h>
 #include "FacetVersion.h"
 
-1 RCDATA "../loader/fonts/InstrumentSerif-Italic.ttf"
 2 RCDATA "../loader/fonts/BricolageGrotesque-Regular.ttf"
 3 RCDATA "../loader/fonts/BricolageGrotesque-SemiBold.ttf"
 4 RCDATA "../loader/fonts/JetBrainsMono-Regular.ttf"
-5 RCDATA "../loader/hero.png"
+6 RCDATA "../CHANGELOG.md"
 
 VS_VERSION_INFO VERSIONINFO
 FILEVERSION FACET_VERSION_RC

@@ -68,14 +68,28 @@ std::vector<Region> codeRegions(uintptr_t base) {
     return out;
 }
 
+// Pick an uncommon fixed byte as memchr anchor to avoid false hits on frequent x64 bytes (0x00, 0x48, 0x89, 0x8B, 0xFF).
+static size_t bestAnchor(const Pattern& p) {
+    auto common = [](uint8_t b) {
+        return b == 0x00 || b == 0x48 || b == 0x89 || b == 0x8B || b == 0xFF || b == 0x24 || b == 0xCC || b == 0x0F || b == 0x4C;
+    };
+    size_t best = p.bytes.size();
+    for (size_t i = 0; i < p.bytes.size(); i++) {
+        if (!p.mask[i]) continue;
+        if (best == p.bytes.size()) best = i;
+        if (!common(p.bytes[i])) return i;
+    }
+    return best;
+}
+
 std::vector<uintptr_t> find(const Pattern& p, const std::vector<Region>& regions, size_t limit) {
     std::vector<uintptr_t> hits;
     size_t n = p.bytes.size();
     if (n == 0 || limit == 0) return hits;
-    // a pattern may start with wildcards, for a prologue another client could have hooked already
     size_t lead = firstKnown(p);
     if (lead >= n) return hits;
-    uint8_t first = p.bytes[lead];
+    size_t anchor = bestAnchor(p);
+    uint8_t anchorByte = p.bytes[anchor];
 
     for (auto& r : regions) {
         auto* data = reinterpret_cast<const uint8_t*>(r.start);
@@ -83,11 +97,11 @@ std::vector<uintptr_t> find(const Pattern& p, const std::vector<Region>& regions
         const uint8_t* end = data + r.size - n + 1;
         const uint8_t* cur = data;
         while (cur < end) {
-            auto* at = static_cast<const uint8_t*>(std::memchr(cur + lead, first, size_t(end - cur)));
+            auto* at = static_cast<const uint8_t*>(std::memchr(cur + anchor, anchorByte, size_t(end - cur)));
             if (!at) break;
-            cur = at - lead;
+            cur = at - anchor;
             bool ok = true;
-            for (size_t k = lead + 1; k < n; k++) {
+            for (size_t k = lead; k < n; k++) {
                 if (p.mask[k] && cur[k] != p.bytes[k]) {
                     ok = false;
                     break;

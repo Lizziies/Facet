@@ -1,5 +1,6 @@
 #include "World.hpp"
 #include "Memory.hpp"
+#include "core/Cost.hpp"
 #include "core/Guard.hpp"
 #include "core/Log.hpp"
 #include "hook/Hook.hpp"
@@ -8,6 +9,7 @@
 
 #include <windows.h>
 
+#include <array>
 #include <atomic>
 #include <mutex>
 #include <vector>
@@ -29,7 +31,13 @@ std::mutex listenerLock;
 std::atomic<unsigned long long> tickCount{0};
 std::atomic<DWORD> tickThreadId{0};
 std::atomic<unsigned> tickCpu{0};
-std::vector<std::function<void(uintptr_t)>> listeners;
+struct Listener {
+    std::function<void(uintptr_t)> fn;
+    const char* who;
+};
+constexpr size_t maxListeners = 64;
+std::array<Listener, maxListeners> listeners{};
+std::atomic<size_t> listenerCount{0};
 
 bool inGame(uintptr_t fn) {
     for (auto& r : code)
@@ -64,13 +72,16 @@ void tick(void* player) {
         PROCESSOR_NUMBER cpu;
         GetCurrentProcessorNumberEx(&cpu);
         tickCpu.store(unsigned(cpu.Group) << 8 | cpu.Number, std::memory_order_relaxed);
-        // copied out, so no lock is held while listeners call into the game; a fault there skips the unwind
-        decltype(listeners) now;
-        {
-            std::scoped_lock g(listenerLock);
-            now = listeners;
+        // append-only: a slot is written before the count that publishes it, so the tick reads without a lock
+        size_t n = listenerCount.load(std::memory_order_acquire);
+        for (size_t i = 0; i < n; i++) {
+            auto& l = listeners[i];
+            LARGE_INTEGER a, b;
+            QueryPerformanceCounter(&a);
+            l.fn(reinterpret_cast<uintptr_t>(player));
+            QueryPerformanceCounter(&b);
+            cost::add(l.who, b.QuadPart - a.QuadPart);
         }
-        for (auto& l : now) l(reinterpret_cast<uintptr_t>(player));
     });
 }
 
@@ -88,8 +99,8 @@ void init() {
     code = scanner::codeRegions(reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr)));
     exact = !s.game.empty() && s.game == s.matched;
     if (!exact) logger::warn("player tick: signatures are for {}, not {}, block reads (anchor charge, glowstone guard) stay off", s.matched, s.game);
-    installed = hook::install("LocalPlayer::normalTick", reinterpret_cast<void*>(target), tick, &originalTick);
-    if (installed) logger::info("player tick hook installed");
+    installed = hook::create("LocalPlayer::normalTick", reinterpret_cast<void*>(target), tick, &originalTick);
+    if (installed) logger::info("player tick hook created");
 }
 
 bool hooked() { return installed; }
@@ -102,9 +113,15 @@ unsigned tickProcessor() { return tickCpu.load(std::memory_order_relaxed); }
 
 bool blocksReadable() { return installed && exact; }
 
-void onTick(std::function<void(uintptr_t)> listener) {
+void onTick(std::function<void(uintptr_t)> listener, const char* who) {
     std::scoped_lock g(listenerLock);
-    listeners.push_back(std::move(listener));
+    size_t n = listenerCount.load(std::memory_order_relaxed);
+    if (n >= maxListeners) {
+        logger::warn("world::onTick limit reached");
+        return;
+    }
+    listeners[n] = {std::move(listener), who};
+    listenerCount.store(n + 1, std::memory_order_release);
 }
 
 int hitType(uintptr_t player) {

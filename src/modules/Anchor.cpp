@@ -33,8 +33,9 @@ struct Metrics {
     float padX, padY, pipW, pipH, space, round, gap, textSize;
 };
 
-Metrics metrics(float k) {
-    return {11.f * k, 5.f * k, std::round(15.f * k), std::round(8.f * k), std::round(3.f * k), 2.f * k, 9.f * k, 15.f * k};
+Metrics metrics(float k, float numMul) {
+    return {11.f * k, 5.f * k, std::round(15.f * k), std::round(8.f * k), std::round(3.f * k), 2.f * k, 9.f * k,
+            15.f * k * numMul};
 }
 
 // the anchor goes off from its block centre; the player's box centre is a good stand-in for where the blast hits
@@ -53,23 +54,18 @@ AnchorCharge::AnchorCharge()
              "you see right away if it's ready, without reading the texture. Facet only reads what your game already "
              "knows and sends nothing.") {
     present("Anchor Charge", "Crystal", "anchor", "How charged the anchor under your crosshair is.");
-    size_ = std::clamp(setting("size", 100), 60, 200);
+    world::onTick([this](uintptr_t player) { tick(player); }, "Anchor Charge tick");
+    hud::add({this, &place_, [this](float k) { return measure(k); }, [this](ImVec2 size) { return spot(size); },
+              [this](ImDrawList* d, ImVec2 at, float k, float alpha) { paint(d, at, k, 3.f, 3, alpha, 0.f); }});
+}
+
+void AnchorCharge::readSettings() {
     gap_ = std::clamp(setting("gap", 34), 10, 200);
     warn_ = setting("warn", true);
     blast_ = std::clamp(setting("blast", 6), 2, 10);
     guard_ = setting("glowstoneGuard", false);
     place_.load(settings());
-    world::onTick([this](uintptr_t player) { tick(player); });
-    hud::add({"Anchor Charge", &place_, [this] { return available(); }, [this] { return enabled(); }, [this] { return scale(); }, [this](float k) { return measure(k); },
-              [this](ImVec2 size) { return spot(size); },
-              [this](ImDrawList* d, ImVec2 at, float k, float alpha) { paint(d, at, k, 3.f, 3, alpha, 0.f); },
-              [this] {
-                  place_.store(settings());
-                  saved();
-              }});
 }
-
-float AnchorCharge::scale() const { return ui::scale() * float(size_.load()) / 100.f; }
 
 ImVec2 AnchorCharge::spot(ImVec2 size) const {
     auto& io = ImGui::GetIO();
@@ -89,7 +85,7 @@ bool AnchorCharge::stray(uintptr_t player, uintptr_t block, int charge) const {
 
 bool AnchorCharge::available() const { return world::blocksReadable(); }
 
-bool AnchorCharge::draws() const { return fade_ > 0.f || current() >= 0; }
+bool AnchorCharge::draws() const { return place_.visible() && (fade_ > 0.f || current() >= 0); }
 
 void AnchorCharge::onDisable() {
     input::holdUse(false);
@@ -127,14 +123,14 @@ void AnchorCharge::tick(uintptr_t player) {
 int AnchorCharge::current() const { return GetTickCount64() - seen_.load() > staleMs ? -1 : charge_.load(); }
 
 ImVec2 AnchorCharge::measure(float k) const {
-    Metrics m = metrics(k);
+    Metrics m = metrics(k, place_.numberMul());
     ImVec2 text = theme::bold()->CalcTextSizeA(m.textSize, FLT_MAX, 0.f, "4/4");
     float pips = m.pipW * fullCharge + m.space * (fullCharge - 1);
     return {std::round(m.padX * 2.f + pips + m.gap + text.x), std::round(std::max(m.pipH, text.y) + m.padY * 2.f)};
 }
 
 void AnchorCharge::paint(ImDrawList* draw, ImVec2 p, float k, float fill, int charge, float alpha, float danger) const {
-    Metrics m = metrics(k);
+    Metrics m = metrics(k, place_.numberMul());
     ImVec2 size = measure(k), q{p.x + size.x, p.y + size.y};
     float a = alpha * alpha * (3.f - 2.f * alpha);
     float r = std::floor(size.y * 0.5f);
@@ -163,6 +159,7 @@ void AnchorCharge::paint(ImDrawList* draw, ImVec2 p, float k, float fill, int ch
 }
 
 void AnchorCharge::onFrame(ImDrawList* draw) {
+    if (!place_.visible()) return;
     int charge = current();
     float dt = ImGui::GetIO().DeltaTime;
     fade_ = approach(fade_, charge >= 0 ? 1.f : 0.f, dt / 0.12f);
@@ -170,7 +167,7 @@ void AnchorCharge::onFrame(ImDrawList* draw) {
     if (fade_ <= 0.f) return;
     fill_ += (float(last_) - fill_) * std::min(1.f, dt * 14.f);
     danger_ = approach(danger_, charge > 0 && close_ ? 1.f : 0.f, dt / 0.12f);
-    float k = scale();
+    float k = place_.scale();
     ImVec2 size = measure(k);
     int from = draw->VtxBuffer.Size;
     paint(draw, place_.at(size, spot(size)), k, fill_, last_, fade_, danger_);
@@ -178,20 +175,11 @@ void AnchorCharge::onFrame(ImDrawList* draw) {
 }
 
 void AnchorCharge::drawSettings() {
-    int size = size_;
-    if (theme::slider("Size", &size, 60, 200, "%d %%")) {
-        size_ = size;
-        settings()["size"] = size;
-        saved();
-    }
+    hud::settings(place_);
     int gap = gap_;
-    if (!place_.moved() && theme::slider("Distance to crosshair", &gap, 10, 200, "%d px")) {
+    if (!place_.moved() && hud::slider(place_, "Distance to crosshair", &gap, 10, 200, "%d px")) {
         gap_ = gap;
         settings()["gap"] = gap;
-        saved();
-    }
-    if (hud::settings(place_)) {
-        place_.store(settings());
         saved();
     }
     theme::hint("It shows up as soon as you look at an anchor and goes away when you look elsewhere.");
@@ -222,7 +210,7 @@ void AnchorCharge::drawSettings() {
                           : "Not available on this Minecraft version.");
     ImGui::Spacing();
     // the menu covers the crosshair, so the preview runs inside the page and walks through every charge
-    float k = ui::scale() * float(size) / 100.f;
+    float k = place_.scale();
     ImVec2 box = measure(k);
     int demo = int(ImGui::GetTime() / 0.9) % (fullCharge + 1);
     demoFill_ += (float(demo) - demoFill_) * std::min(1.f, ImGui::GetIO().DeltaTime * 14.f);
@@ -249,7 +237,6 @@ static const i18n::Entry german[] = {
      "Zeigt unter dem Fadenkreuz, wie weit der Anker geladen ist, auf den du gerade schaust (0 bis 4 Glowstone). So siehst "
      "du auch mitten im Kampf sofort, ob er schon geladen ist, ohne die Textur zu lesen. Facet liest nur, was dein Spiel "
      "ohnehin weiß, und sendet nichts."},
-    {"Size", "Größe"},
     {"Distance to crosshair", "Abstand zum Fadenkreuz"},
     {"It shows up as soon as you look at an anchor and goes away when you look elsewhere.",
      "Die Anzeige erscheint, sobald du auf einen Anker schaust, und verschwindet wieder, wenn du wegschaust."},

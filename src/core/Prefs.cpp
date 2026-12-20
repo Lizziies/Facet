@@ -144,7 +144,10 @@ void loadProfile(Profile& p) {
     if (s.starts_with("restores=")) p.restores = std::atoi(s.c_str() + 9);
 }
 
+fs::path usersOverride;
+
 fs::path gameData() {
+    if (!usersOverride.empty()) return usersOverride;
     PWSTR roaming = nullptr;
     fs::path dir;
     if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_RoamingAppData, 0, nullptr, &roaming))) dir = fs::path(roaming) / L"Minecraft Bedrock" / L"Users";
@@ -246,13 +249,16 @@ int packCount(const std::string& text) {
     return n;
 }
 
+// a profile that never changed its packs has no list at all
+std::string packWords(int n) { return n < 0 ? std::string("none") : std::format("{} packs", n); }
+
 // The game sometimes drops only the global pack list, with options.txt untouched. An empty or broken list while the
 // copy has packs is taken as such a reset; a player who really wants no packs keeps that with "Keep current settings".
 void checkPacks(Profile& p, int index, bool inGame, bool due) {
     std::string packs = readAll(p.dir / packsName);
     std::string copy = readAll(p.store / packsName);
     int now = packCount(packs), had = packCount(copy);
-    if (now != p.packs) say(info, std::format("settings guard: pack list of profile {} has {} packs, copy {}", index, now, had));
+    if (now != p.packs) say(info, std::format("settings guard: pack list of profile {}: {} (copy: {})", index, packWords(now), packWords(had)));
     p.packs = now;
     if (now <= 0 && had > 0) {
         if (!allowed(p, index, inGame) || !writeAll(p.dir / packsName, copy)) return;
@@ -303,9 +309,10 @@ void refreshStatus() {
 
 }
 
-void init(const fs::path& root, Sink infoSink, Sink warnSink) {
+void init(const fs::path& root, Sink infoSink, Sink warnSink, const fs::path& gameUsers) {
     if (root.empty()) return;
     std::lock_guard g(lock);
+    usersOverride = gameUsers;
     info = infoSink;
     warn = warnSink;
     storeRoot = root / L"settings";

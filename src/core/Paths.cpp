@@ -3,6 +3,7 @@
 #include <windows.h>
 #include <shlobj.h>
 
+#include <string>
 #include <vector>
 
 namespace paths {
@@ -36,5 +37,45 @@ void init(void* module) {
 
 const std::filesystem::path& root() { return rootDir; }
 const std::filesystem::path& dllDir() { return moduleDir; }
+
+namespace {
+
+struct Show {
+    std::wstring folder;
+    HMODULE held;
+};
+
+// keeps Facet loaded until Explorer has started
+DWORD WINAPI showThread(void* p) {
+    auto* job = static_cast<Show*>(p);
+    std::error_code ec;
+    std::filesystem::create_directories(job->folder, ec);
+    std::wstring cmd = L"explorer.exe \"" + job->folder + L"\"";
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    PROCESS_INFORMATION pi{};
+    if (CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi)) {
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+    }
+    HMODULE held = job->held;
+    delete job;
+    FreeLibraryAndExitThread(held, 0);
+}
+
+}
+
+void show(const std::filesystem::path& folder) {
+    HMODULE held = nullptr;
+    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, reinterpret_cast<LPCWSTR>(&showThread), &held)) return;
+    auto* job = new Show{folder.wstring(), held};
+    HANDLE t = CreateThread(nullptr, 0, showThread, job, 0, nullptr);
+    if (t) {
+        CloseHandle(t);
+        return;
+    }
+    delete job;
+    FreeLibrary(held);
+}
 
 }

@@ -20,5 +20,19 @@ std::string itemId(uintptr_t item);
 // these two from world::onTick
 bool ready(const game::Ref& self);
 Hand offhand(const game::Ref& player);
+// the ItemStack in the player's offhand slot, or 0; only after ready()
+uintptr_t offhandStack(const game::Ref& player);
+// the ItemStack in armor slot 0..3 (0 helmet, 1 chest, 2 legs, 3 boots), or 0; only after ready()
+uintptr_t armorStack(const game::Ref& player, int slot);
+// the vtable every ItemStack starts with, as ready() found it in the hand slots; 0 before
+uintptr_t stackTable();
+
+struct Durability {
+    int current = 0;
+    int max = 0;
+    bool valid = false;
+};
+// reads remaining/max durability of an armor or tool ItemStack from its CompoundTag "Damage" entry; safe on any stack
+Durability durability(uintptr_t stack);
 
 }

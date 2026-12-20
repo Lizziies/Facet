@@ -22,6 +22,7 @@ static std::vector<std::string> pending, batch;
 static std::atomic<bool> accepting{false};
 static std::atomic<unsigned> dropped{0};
 static thread_local bool busy = false;
+static std::atomic<void (*)(std::string_view)> watcher{nullptr};
 
 struct Reset {
     ~Reset() { busy = false; }
@@ -47,9 +48,11 @@ void flush() {
     }
     const auto lost = dropped.exchange(0, std::memory_order_relaxed);
     if (batch.empty() && !lost) return;
+    const auto seen = watcher.load(std::memory_order_acquire);
     for (const auto& line : batch) {
         if (file.is_open()) file << line;
         OutputDebugStringA(line.c_str());
+        if (seen) seen(line);
     }
     if (lost) {
         auto line = std::format("[warn] {} log messages dropped to avoid blocking gameplay\n", lost);
@@ -88,6 +91,8 @@ void write(std::string_view level, std::string_view msg) {
     }
     pending.push_back(std::move(line));
 }
+
+void watch(void (*fn)(std::string_view)) { watcher.store(fn, std::memory_order_release); }
 
 std::string narrow(std::wstring_view w) {
     if (w.empty()) return {};

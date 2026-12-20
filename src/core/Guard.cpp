@@ -1,11 +1,14 @@
 #include "Guard.hpp"
+#include "Cost.hpp"
 #include "Log.hpp"
 #include "game/Memory.hpp"
 
 #include <windows.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
+#include <cstring>
 #include <format>
 
 namespace guard {
@@ -21,6 +24,9 @@ static thread_local int timedDepth = 0;
 
 unsigned long long spentTicks() { return spent.load(std::memory_order_relaxed); }
 
+Untimed::Untimed() { timedDepth++; }
+Untimed::~Untimed() { timedDepth--; }
+
 // MSVC refuses __try next to objects with destructors, so the timing is a plain enter/leave pair
 static long long enter() {
     if (timedDepth++) return 0;
@@ -29,17 +35,45 @@ static long long enter() {
     return now.QuadPart;
 }
 
-static void leave(long long start) {
+static void leave(long long start, const char* where) {
     timedDepth--;
     if (!start) return;
     LARGE_INTEGER now;
     QueryPerformanceCounter(&now);
     spent.fetch_add(static_cast<unsigned long long>(now.QuadPart - start), std::memory_order_relaxed);
+    cost::add(where, now.QuadPart - start);
+}
+
+struct SiteCount {
+    std::atomic<uint64_t> hash{0};
+    std::atomic<int> hits{0};
+};
+static std::array<SiteCount, 32> siteCounts{};
+
+static uint64_t hashSite(const char* where) {
+    uint64_t h = 0xcbf29ce484222325ull;
+    if (!where) return 1;
+    for (const unsigned char* p = reinterpret_cast<const unsigned char*>(where); *p; ++p) h = (h ^ *p) * 0x100000001b3ull;
+    return h ? h : 1;
 }
 
 void report(const char* where, const char* what) {
     failed = true;
-    if (faults++ < 50) logger::error("fault in {}: {}", where, what);
+    uint64_t h = hashSite(where);
+    int siteHits = -1;
+    for (auto& s : siteCounts) {
+        uint64_t cur = s.hash.load(std::memory_order_acquire);
+        if (cur == h) {
+            siteHits = s.hits.fetch_add(1, std::memory_order_relaxed);
+            break;
+        }
+        if (cur == 0 && s.hash.compare_exchange_strong(cur, h, std::memory_order_acq_rel)) {
+            siteHits = s.hits.fetch_add(1, std::memory_order_relaxed);
+            break;
+        }
+    }
+    if (faults.fetch_add(1, std::memory_order_relaxed) < 128 && (siteHits < 0 || siteHits < 5))
+        logger::error("fault in {}: {}", where ? where : "unknown", what);
 }
 
 #ifdef _MSC_VER
@@ -67,7 +101,7 @@ bool run(const char* where, void (*fn)(void*), void* ctx) {
     guardedDepth--;
     ok = ok && !failed;
     failed = outer;
-    leave(start);
+    leave(start, where);
     return ok;
 }
 #else
@@ -163,7 +197,7 @@ bool run(const char* where, void (*fn)(void*), void* ctx) {
     if (code) report(where, std::format("exception 0x{:08X}", unsigned(code)).c_str());
     bool ok = !code && !failed;
     failed = outer;
-    leave(start);
+    leave(start, where);
     return ok;
 }
 #endif

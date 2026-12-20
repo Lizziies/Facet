@@ -11,8 +11,9 @@ namespace prefs {
 
 using Sink = void (*)(std::string_view);
 
-// root is %LOCALAPPDATA%\Facet; the copies live in root\settings
-void init(const std::filesystem::path& root, Sink info, Sink warn);
+// root is %LOCALAPPDATA%\Facet; the copies live in root\settings. gameUsers replaces the game's folder of account
+// profiles in its roaming data and is only for tools/prefstest, which must never touch the real one.
+void init(const std::filesystem::path& root, Sink info, Sink warn, const std::filesystem::path& gameUsers = {});
 // cheap to call often: it looks at the files every two seconds. inGame is true inside the game process.
 void tick(bool inGame);
 

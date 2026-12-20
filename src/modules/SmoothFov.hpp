@@ -5,7 +5,10 @@ class SmoothFov final : public Module {
 public:
     SmoothFov();
     bool available() const override;
+    bool yields() const override;
+    std::string yieldNote() const override;
     void drawSettings() override;
+    void readSettings() override;
     void onEnable() override;
     void onDisable() override;
 };

@@ -9,7 +9,9 @@ public:
     UiBoost();
     bool available() const override;
     bool startsEnabled() const override { return true; }
+    bool inProfiles() const override { return false; }
     void drawSettings() override;
+    void readSettings() override;
 };
 
 namespace uiboost {

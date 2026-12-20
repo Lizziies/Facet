@@ -9,6 +9,7 @@ public:
     CrystalOptimizer();
     bool available() const override;
     void drawSettings() override;
+    void readSettings() override;
     void onDisable() override;
 
 private:

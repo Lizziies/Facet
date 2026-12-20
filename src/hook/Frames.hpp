@@ -37,4 +37,11 @@ struct Live {
 };
 Live live();
 
+// Last completed minute, accessed on the render thread only.
+struct Summary {
+    unsigned intervals{}, slow{}, samples{};
+    double fps{}, p99{}, mouse{}, handover{};
+};
+Summary summary();
+
 }

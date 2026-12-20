@@ -1,14 +1,22 @@
 #include "Ui.hpp"
+#include "About.hpp"
+#include "Bind.hpp"
+#include "Frost.hpp"
 #include "Hud.hpp"
 #include "Theme.hpp"
+#include "Toast.hpp"
 #include "core/Client.hpp"
+#include "core/Clipboard.hpp"
+#include "core/Config.hpp"
 #include "core/Lang.hpp"
 #include "core/Log.hpp"
+#include "hook/Display.hpp"
 #include "hook/Input.hpp"
 #include "modules/Module.hpp"
 
 #include <d3d11.h>
 #include <imgui.h>
+#include <imgui_internal.h>
 #include <imgui_impl_dx11.h>
 #include <imgui_impl_win32.h>
 
@@ -40,6 +48,7 @@ ID3D11Device* currentDevice = nullptr;
 std::atomic<bool> ready{false};
 std::atomic<bool> bound{false};
 std::atomic<bool> open{false};
+std::atomic<bool> closing{false};
 std::atomic<bool> textInput{false};
 std::atomic<bool> closeReset{false};
 std::atomic<bool> skipCloseFade{false};
@@ -122,13 +131,13 @@ void welcome() {
     else welcomeFade = std::min(1.f, welcomeFade + frameDt / welcomeIn);
     float alpha = welcomeDismissed ? welcomeFade * welcomeFade : ease(welcomeFade);
     float left = 1.f - std::clamp((welcomeAt - welcomeIn) / welcomeHold, 0.f, 1.f);
-    if (alpha > 0.f) theme::welcome(alpha, left);
+    if (alpha > 0.f) theme::welcome(alpha, left, welcomeAt);
     welcoming = !welcomeDismissed || welcomeFade > 0.f;
 }
 
 void trackMouse() {
     auto& io = ImGui::GetIO();
-    if (!open) {
+    if (!open && !display::confirmPending()) {
         io.MouseDrawCursor = false;
         return;
     }
@@ -142,6 +151,8 @@ void trackMouse() {
 }
 
 void prepare() {
+    theme::prefetchFonts();
+    frost::install();
     if (!ImGui_ImplDX11_PrepareShaders()) logger::warn("menu shaders could not be compiled ahead, the overlay tries again when it attaches");
 }
 
@@ -171,6 +182,7 @@ bool init(HWND window, ID3D11Device* device, ID3D11DeviceContext* context) {
         ImGui::DestroyContext();
         return false;
     }
+    clip::install();
     currentDevice = device;
     QueryPerformanceFrequency(&qpf);
     QueryPerformanceCounter(&last);
@@ -193,17 +205,28 @@ bool frame() {
     auto& io = ImGui::GetIO();
     io.DeltaTime = std::clamp(io.DeltaTime, 1e-4f, 0.1f);
     trackMouse();
+    // A fault the crash guard caught in the MinGW build jumps past the catch below, so that frame never ended;
+    // EndFrame's error recovery pops what it left pushed before the next frame starts.
+    if (ImGui::GetCurrentContext()->WithinFrameScope) ImGui::EndFrame();
     ImGui::NewFrame();
     // an exception out of a module would leave windows and the font pushed; EndFrame unwinds ImGui's stacks so the
     // next NewFrame starts clean
     try {
         ImGui::PushFont(theme::regular(), 15.f * currentScale);
-        // the editor shows samples of every pill, so the live ones stay out of the way meanwhile
+        theme::frame();
+        about::greet();
+        for (Module* m : modules::applyToggles()) toast::switched(m);
+        // the editor shows samples of every display, so the live ones stay out of the way meanwhile, and so does the
+        // one a menu slider shows at its spot
         bool editing = open && hud::editing();
-        if (!editing) modules::frame(ImGui::GetBackgroundDrawList());
-        if (welcoming) welcome();
         hud::frame();
+        if (!editing) modules::frame(ImGui::GetBackgroundDrawList(), hud::previewing());
+        if (welcoming) welcome();
         if (shown > 0.f && !editing) theme::menu(ease(shown));
+        else frost::rest();
+        display::drawConfirmOverlay();
+        bind::endFrame();
+        toast::frame();
         if (client::unloadWaiting()) theme::notice(i18n::tr("Press Esc and Facet unloads without turning your view"));
         ImGui::PopFont();
     } catch (...) {
@@ -211,6 +234,7 @@ bool frame() {
         throw;
     }
     ImGui::Render();
+    config::flushSnapshot(!open || !ImGui::IsMouseDown(ImGuiMouseButton_Left));
     textInput.store(open && io.WantTextInput, std::memory_order_relaxed);
     ImDrawData* dd = ImGui::GetDrawData();
     vertices.store(dd ? dd->TotalVtxCount : 0, std::memory_order_relaxed);
@@ -230,7 +254,6 @@ void shutdown() {
     if (ready.exchange(false)) {
         textInput.store(false, std::memory_order_relaxed);
         unbind();
-        theme::unload();
         ImGui_ImplWin32_Shutdown();
         ImGui::DestroyContext();
     }
@@ -238,7 +261,8 @@ void shutdown() {
 }
 
 bool wantsFrame() {
-    bool want = ready && bound && (open || shown > 0.f || welcoming || modules::anyDraws() || client::unloadWaiting());
+    bool want = ready && bound &&
+                (open || shown > 0.f || welcoming || display::confirmPending() || modules::anyDraws() || modules::togglesPending() || toast::active() || client::unloadWaiting());
     if (!want) {
         vertices.store(0, std::memory_order_relaxed);
         QueryPerformanceCounter(&last);
@@ -247,7 +271,7 @@ bool wantsFrame() {
 }
 
 bool menuOpen() { return open; }
-bool capturing() { return open; }
+bool capturing() { return open || closing || display::confirmPending(); }
 bool typing() { return textInput.load(std::memory_order_relaxed); }
 
 void toggleMenu(bool on) {
@@ -257,21 +281,28 @@ void toggleMenu(bool on) {
         if (!std::exchange(told, true)) logger::warn("menu key pressed, but the overlay has not drawn a frame yet");
         return;
     }
-    bool expected = !on;
-    if (!open.compare_exchange_strong(expected, on)) return;
     if (on) {
+        if (closing.load(std::memory_order_acquire)) return;
+        bool expected = false;
+        if (!open.compare_exchange_strong(expected, true)) return;
         skipCloseFade.store(false, std::memory_order_relaxed);
         static bool told = false;
         if (!std::exchange(told, true)) logger::info("menu opened");
         input::freeCursor();
         return;
     }
+    if (!open.load(std::memory_order_acquire)) return;
+    if (closing.exchange(true, std::memory_order_acq_rel)) return;
     textInput.store(false, std::memory_order_relaxed);
     if (hud::editing()) skipCloseFade.store(true, std::memory_order_relaxed);
     input::captureKey(nullptr);
+    // Restore cursor position and clip while the menu still counts as open, so the game never sees a
+    // frame with released input and an unclipped cursor.
     input::returnCursor();
     hud::edit(false);
     closeReset.store(true, std::memory_order_release);
+    open.store(false, std::memory_order_release);
+    closing.store(false, std::memory_order_release);
 }
 
 bool wndProc(HWND, UINT msg, WPARAM wp, LPARAM lp) {
@@ -282,18 +313,18 @@ bool wndProc(HWND, UINT msg, WPARAM wp, LPARAM lp) {
         push(msg, wp, lp);
         return false;
     }
-    if (!open) return false;
+    if (!open && !display::confirmPending()) return false;
     if (mouse) legacyMouseAt = GetTickCount64();
     if (mouse || key) push(msg, wp, lp);
     return mouse || key || msg == WM_INPUT;
 }
 
 void mouseButton(int button, bool down) {
-    if (open && !legacyMouse()) push(rawButton, WPARAM(button), down);
+    if ((open || display::confirmPending()) && !legacyMouse()) push(rawButton, WPARAM(button), down);
 }
 
 void mouseWheel(float notches) {
-    if (open && !legacyMouse()) push(rawWheel, WPARAM(intptr_t(notches * 120.f)), 0);
+    if ((open || display::confirmPending()) && !legacyMouse()) push(rawWheel, WPARAM(intptr_t(notches * 120.f)), 0);
 }
 
 int lastVertices() { return vertices.load(std::memory_order_relaxed); }

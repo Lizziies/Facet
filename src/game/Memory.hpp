@@ -149,4 +149,13 @@ bool write(uintptr_t address, const T& value) {
     return copyGuarded(reinterpret_cast<void*>(address), &value, sizeof(T));
 }
 
+// For addresses the game itself writes every frame, taken from its live structures just now (the world matrix on top
+// of its stack). VirtualQuery walks the whole run of equal pages around an address, 113 us in a 64 MB one, and two
+// pages that share a cache slot asked again on every write: 0.36 ms per dropped item. The fault handler alone covers
+// a page that is gone or read-only.
+template <class T>
+bool writeLive(uintptr_t address, const T& value) {
+    return readable(address, sizeof(T)) && copyGuarded(reinterpret_cast<void*>(address), &value, sizeof(T));
+}
+
 }

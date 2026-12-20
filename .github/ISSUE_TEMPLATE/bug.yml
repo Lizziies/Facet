@@ -1,0 +1,48 @@
+name: Something doesn't work
+description: A module, the launcher or the menu does something it shouldn't.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for taking the time. The log helps most: `%LOCALAPPDATA%\Facet\latest.log` for the game, `loader.log` for the launcher. Facet only writes its own state there, but read it once before you paste it and remove anything personal.
+  - type: input
+    id: facet
+    attributes:
+      label: Facet version
+      description: The menu (Right Shift) and the launcher show it.
+      placeholder: "0.3.13"
+    validations:
+      required: true
+  - type: input
+    id: minecraft
+    attributes:
+      label: Minecraft version
+      placeholder: "1.26.65"
+    validations:
+      required: true
+  - type: dropdown
+    id: client
+    attributes:
+      label: Main client
+      description: The client Facet runs next to, if any.
+      options:
+        - None, Facet on its own
+        - OderSo
+        - Flarial
+        - Another client
+    validations:
+      required: true
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: What you did, what you expected and what happened instead. A screenshot or clip helps with anything you can see.
+    validations:
+      required: true
+  - type: textarea
+    id: log
+    attributes:
+      label: Log
+      description: The lines of latest.log around the problem.
+      render: text

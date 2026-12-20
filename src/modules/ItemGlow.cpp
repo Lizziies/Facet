@@ -4,6 +4,7 @@
 #include "core/Guard.hpp"
 #include "core/Lang.hpp"
 #include "core/Log.hpp"
+#include "game/ClientInstance.hpp"
 #include "game/Gui.hpp"
 #include "game/Memory.hpp"
 #include "hook/Hook.hpp"
@@ -35,14 +36,24 @@ struct KindInfo {
     int color;
     // the game's own texture under data/resource_packs/vanilla, without the extension
     const char* vanilla;
+    // a block's top texture; the slot shows it as a cube with `vanilla` on the sides
+    const char* top = nullptr;
 };
 
-constexpr KindInfo kinds[ItemGlow::KindCount] = {
+constexpr KindInfo kinds[ItemGlow::IconCount] = {
     {"totem_of_undying", "Totems", "totem", true, 0, "textures/items/totem"},
     {"end_crystal", "End Crystals", "crystal", false, 2, "textures/items/end_crystal"},
-    {"respawn_anchor", "Respawn Anchors", "anchor", false, 6, "textures/blocks/respawn_anchor_side0"},
-    {"glowstone", "Glowstone", "glowstone", false, 3, "textures/blocks/glowstone"},
-    {"obsidian", "Obsidian", "obsidian", false, 5, "textures/blocks/obsidian"},
+    {"respawn_anchor", "Respawn Anchors", "anchor", false, 6, "textures/blocks/respawn_anchor_side0", "textures/blocks/respawn_anchor_top_off"},
+    {"glowstone", "Glowstone", "glowstone", false, 3, "textures/blocks/glowstone", "textures/blocks/glowstone"},
+    {"obsidian", "Obsidian", "obsidian", false, 5, "textures/blocks/obsidian", "textures/blocks/obsidian"},
+    {"ender_pearl", "Ender Pearls", "pearl", false, 0, "textures/items/ender_pearl"},
+    {"golden_apple", "Golden Apples", "gapple", false, 0, "textures/items/apple_golden"},
+    {"enchanted_golden_apple", "Enchanted Apples", "egapple", false, 0, "textures/items/apple_golden"},
+    {"experience_bottle", "XP Bottles", "xp", false, 0, "textures/items/experience_bottle"},
+    {"arrow", "Arrows", "arrow", false, 0, "textures/items/arrow"},
+    {"firework_rocket", "Firework Rockets", "rocket", false, 0, "textures/items/fireworks"},
+    {"wind_charge", "Wind Charges", "wind", false, 0, "textures/items/wind_charge"},
+    {"web", "Cobwebs", "web", false, 0, "textures/blocks/web"},
 };
 
 constexpr const char* styleNames[] = {"Glow", "Frame", "Fill"};
@@ -78,7 +89,7 @@ int kindOfName(std::string_view name) {
         if (name.substr(0, colon) != "minecraft") return -1;
         name.remove_prefix(colon + 1);
     }
-    for (int k = 0; k < ItemGlow::KindCount; k++)
+    for (int k = 0; k < ItemGlow::IconCount; k++)
         if (name == kinds[k].id) return k;
     return -1;
 }
@@ -93,7 +104,7 @@ int offStackItem = -1;
 int offControlPos = -1;
 int offControlSize = -1;
 
-// The item's full name sits in a HashedString at Item+0x120 (hash, then the string at +0x128); the game compares
+// The item's full name follows the HashedString hash (+0x130 on 1.26.71). The game compares
 // it there when it checks a slot. If an update moves it, the first identifier-shaped string in the item is used.
 int classify(uintptr_t item) {
     std::string s;
@@ -143,6 +154,7 @@ void collect(ItemGlow& glow, bool highlight, bool lock, unsigned preview, uintpt
 
 void render(void* self, void* ctx, void* client, void* control, int pass, void* clip) {
     hook::Active active;
+    if (client) gameclient::see(uintptr_t(client));
     originalRender(self, ctx, client, control, pass, clip);
     ItemGlow* glow = owner.load();
     if (!glow) return;
@@ -159,17 +171,32 @@ void install() {
         logger::warn("item glow: signature InventoryItemRenderer::render missing, module stays grey");
         return;
     }
-    hooked = hook::install("InventoryItemRenderer::render", reinterpret_cast<void*>(target), render, &originalRender);
-    if (hooked) logger::info("item glow hook installed");
+    hooked = hook::create("InventoryItemRenderer::render", reinterpret_cast<void*>(target), render, &originalRender);
+    if (hooked) logger::info("item glow hook created");
 }
 
 }
+
+int ItemGlow::iconKind(std::string_view name) { return kindOfName(name); }
 
 ItemGlow::ItemGlow()
     : Module("Totem Highlight",
              "Totems glow in every slot: hotbar, inventory, offhand and chests, so you find the next one right away when "
              "you re-totem. Crystals, anchors, glowstone and obsidian too if you want, each in its own color.") {
     present("Item Highlight", "Totem", "highlight", "Totems and crystals glow in every slot.");
+    icons::Kind list[IconCount];
+    for (int k = 0; k < IconCount; k++) list[k] = {kinds[k].key, kinds[k].vanilla, kinds[k].top};
+    offItemName = sigs::offset("item.name");
+    offStack = sigs::offset("itemRenderer.stack");
+    offStackItem = sigs::offset("stack.item");
+    offControlPos = sigs::offset("control.pos");
+    offControlSize = sigs::offset("control.size");
+    icons::install(list, IconCount);
+    install();
+    owner = this;
+}
+
+void ItemGlow::readSettings() {
     auto& s = settings();
     for (int k = 0; k < KindCount; k++) {
         // s[key] would insert a null for every kind that was never saved, and that null ends up in config.json
@@ -177,22 +204,14 @@ ItemGlow::ItemGlow()
         bool stored = it != s.end() && it->is_object();
         if (it != s.end() && !stored) s.erase(it);
         on_[k] = stored ? config::read(*it, "on", kinds[k].on) : kinds[k].on;
-        color_[k] = std::clamp(stored ? config::read(*it, "color", kinds[k].color) : kinds[k].color, 0, swatchCount - 1);
+        color_[k] = std::clamp(stored ? config::read(*it, "color", kinds[k].color) : kinds[k].color, 0, swatchCount);
+        own_[size_t(k)] = {};
+        if (stored) own_[size_t(k)].load(*it, "custom");
     }
     style_ = std::clamp(config::read(s, "style", int(Glow)), 0, 2);
     strength_ = std::clamp(config::read(s, "strength", 80), 20, 100);
     pulse_ = config::read(s, "pulse", true);
     sparkle_ = config::read(s, "sparkle", false);
-    icons::Kind list[KindCount];
-    for (int k = 0; k < KindCount; k++) list[k] = {kinds[k].key, kinds[k].vanilla};
-    offItemName = sigs::offset("item.name");
-    offStack = sigs::offset("itemRenderer.stack");
-    offStackItem = sigs::offset("stack.item");
-    offControlPos = sigs::offset("control.pos");
-    offControlSize = sigs::offset("control.size");
-    icons::install(list, KindCount);
-    install();
-    owner = this;
 }
 
 ItemGlow::~ItemGlow() { owner = nullptr; }
@@ -222,9 +241,17 @@ void ItemGlow::add(const Slot& s) {
     }
 }
 
+unsigned ItemGlow::colorOf(int kind) const {
+    int c = color_[kind];
+    return c < swatchCount ? swatches[c].rgb : own_[size_t(kind)].rgb();
+}
+
 void ItemGlow::save() {
     auto& s = settings();
-    for (int k = 0; k < KindCount; k++) s[kinds[k].key] = {{"on", on_[k].load()}, {"color", color_[k].load()}};
+    for (int k = 0; k < KindCount; k++) {
+        s[kinds[k].key] = {{"on", on_[k].load()}, {"color", color_[k].load()}};
+        if (color_[k] == swatchCount) own_[size_t(k)].store(s[kinds[k].key], "custom");
+    }
     s["style"] = style_.load();
     s["strength"] = strength_.load();
     s["pulse"] = pulse_.load();
@@ -245,7 +272,7 @@ void ItemGlow::onFrame(ImDrawList* draw) {
     }
     if (shown_.empty()) return;
     float t = float(GetTickCount64() % 100000) / 1000.f;
-    for (auto& s : shown_) paint(draw, s, swatches[color_[s.kind]].rgb, t);
+    for (auto& s : shown_) paint(draw, s, colorOf(s.kind), t);
 }
 
 void ItemGlow::paint(ImDrawList* draw, const Slot& s, ImU32 rgb, float t) const {
@@ -290,8 +317,8 @@ void ItemGlow::preview() {
     int shown[] = {Totem, -1, Crystal, -1, Totem};
     for (int i = 0; i < 5; i++) {
         ImVec2 a{p.x + i * (slot + gap), p.y}, b{a.x + slot, a.y + slot};
-        d->AddRectFilled(a, b, IM_COL32(58, 52, 66, 255), 4.f * sc);
-        d->AddRect(a, b, IM_COL32(24, 20, 28, 255), 4.f * sc, 0, 2.f * sc);
+        d->AddRectFilled(a, b, IM_COL32(58, 52, 66, 255), theme::corner());
+        d->AddRect(a, b, IM_COL32(24, 20, 28, 255), theme::corner(), 0, 2.f * sc);
         int kind = shown[i];
         if (kind < 0) continue;
         ImVec2 c{(a.x + b.x) * 0.5f, (a.y + b.y) * 0.5f};
@@ -299,7 +326,7 @@ void ItemGlow::preview() {
         if (ImTextureID tex = icons::texture(kind)) theme::pixelImage(d, tex, {c.x - half, c.y - half}, {c.x + half, c.y + half});
         if (!on_[kind]) continue;
         Slot s{a.x + 4.f * sc, a.y + 4.f * sc, slot - 8.f * sc, slot - 8.f * sc, slot / 18.f, kind};
-        paint(d, s, swatches[color_[kind]].rgb, t);
+        paint(d, s, colorOf(kind), t);
     }
     ImGui::Dummy({5.f * slot + 4.f * gap, slot + 4.f * sc});
     if (!icons::fromPack(Totem) || !icons::fromPack(Crystal))
@@ -321,7 +348,7 @@ void ItemGlow::kindRow(int kind) {
     }
     ImGui::SetCursorScreenPos({p.x, p.y + 26.f * sc});
     int color = color_[kind];
-    if (theme::swatches("color", swatches, color, on_[kind])) {
+    if (theme::ownSwatches("color", swatches, color, own_[size_t(kind)], on_[kind])) {
         color_[kind] = color;
         save();
     }

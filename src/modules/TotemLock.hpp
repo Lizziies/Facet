@@ -5,9 +5,12 @@
 #include <atomic>
 #include <cstdint>
 
-// While a game screen shows totems, only Shift+click moves items: a totem always (into an empty offhand first), and
-// once the offhand holds a totem, crossbows and XP bottles too, and crystals, anchors, glowstone and obsidian from the
-// inventory into the hotbar.
+// Inventory Lock (config key "Totem Lock" preserved for seamless migration):
+// Three independent safety locks in one module:
+//  1. Drop Lock: prevents accidental Q/drop key presses in gameplay and inventory screens.
+//  2. Container Hotbar & Hover Lock: replaces the InventoryL resource pack by blocking hotbar keys 1-9
+//     and accidental non-Shift container hover swaps while keeping Shift+click intact.
+//  3. Clutch Lock: the original Totem Lock — when totems are visible, only Shift+click moves items, offhand totem first.
 class TotemLock : public Module {
 public:
     TotemLock();
@@ -18,11 +21,17 @@ public:
     void onDisable() override;
     void onFrame(ImDrawList* draw) override;
     void drawSettings() override;
+    void readSettings() override;
 
 private:
     void tick(uintptr_t player);
+    void syncInput();
     void save();
 
+    std::atomic<bool> dropLock_{false};
+    std::atomic<int> dropKey_{'Q'};
+    std::atomic<bool> hotbarLock_{false};
+    std::atomic<bool> clutchLock_{true};
     std::atomic<bool> flash_{true};
 };
 
@@ -32,7 +41,7 @@ struct Rect {
     float x, y, w, h, px;
 };
 
-// true while the module wants to know where totems sit: it is on and a game screen is open
+// true while Inventory Lock wants live slot bounds from InventoryItemRenderer::render
 bool listening();
 // an item slot the game just drew, in overlay pixels, with its Item* (0 when empty) and Item Highlight's kind
 void seen(const Rect& r, uintptr_t item, int glowKind);

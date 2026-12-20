@@ -15,20 +15,19 @@ public:
     bool draws() const override;
     void onFrame(ImDrawList* draw) override;
     void drawSettings() override;
+    void readSettings() override;
     void onDisable() override;
 
 private:
     void tick(uintptr_t player);
     bool stray(uintptr_t player, uintptr_t block, int charge) const;
     int current() const;
-    float scale() const;
     ImVec2 spot(ImVec2 size) const;
     ImVec2 measure(float k) const;
     void paint(ImDrawList* draw, ImVec2 at, float k, float fill, int charge, float alpha, float danger) const;
 
     std::atomic<int> charge_{-1};
     std::atomic<ULONGLONG> seen_{0};
-    std::atomic<int> size_{100};
     std::atomic<int> gap_{34};
     std::atomic<bool> warn_{true};
     std::atomic<int> blast_{6};
@@ -41,5 +40,5 @@ private:
     float danger_ = 0.f;
     int last_ = 0;
     float demoFill_ = 0.f;
-    hud::Place place_;
+    hud::Place place_{60, 200, hud::HasNumbers};
 };

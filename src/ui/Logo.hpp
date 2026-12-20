@@ -20,6 +20,32 @@ inline ImU32 color(unsigned hex, float alpha) {
     return IM_COL32((hex >> 16) & 0xFF, (hex >> 8) & 0xFF, hex & 0xFF, a);
 }
 
+// the A on its own, a faceted pink crystal 0.9 times as wide as it is tall; Facet's mark on toasts and the module list
+inline void crystal(ImDrawList* d, ImVec2 origin, float h, float alpha, bool monochrome = false, ImU32 monoCol = 0) {
+    auto pt = [&](float px, float py) -> ImVec2 { return {origin.x + px * h, origin.y + py * h}; };
+    ImVec2 top = pt(0.45f, -0.04f);
+    ImVec2 bl = pt(0.00f, 1.00f), bli = pt(0.24f, 1.00f);
+    ImVec2 mid = pt(0.45f, 0.46f);
+    ImVec2 bri = pt(0.66f, 1.00f), br = pt(0.90f, 1.00f);
+    if (monochrome) {
+        d->AddQuadFilled(top, mid, bli, bl, monoCol);
+        d->AddQuadFilled(top, br, bri, mid, monoCol);
+        return;
+    }
+    ImVec2 lRidge = pt(0.36f, 0.38f), lBase = pt(0.11f, 1.00f);
+    ImVec2 rRidge = pt(0.54f, 0.38f), rBase = pt(0.79f, 1.00f);
+    ImU32 leftInner = color(0xF5A5C6, alpha);
+    ImU32 leftOuter = color(0xFFD2E4, alpha);
+    ImU32 rightInner = color(0xC45A88, alpha);
+    ImU32 rightOuter = color(0x9C3C68, alpha);
+    d->AddQuadFilled(top, lRidge, lBase, bl, leftOuter);
+    d->AddTriangleFilled(top, mid, lRidge, leftInner);
+    d->AddQuadFilled(lRidge, mid, bli, lBase, leftInner);
+    d->AddQuadFilled(top, br, rBase, rRidge, rightOuter);
+    d->AddTriangleFilled(top, rRidge, mid, rightInner);
+    d->AddQuadFilled(rRidge, rBase, bri, mid, rightInner);
+}
+
 inline void drawPass(ImDrawList* d, ImVec2 origin, float h, float alpha, bool monochrome, ImU32 monoCol) {
     ImU32 white = monochrome ? monoCol : color(0xF2EFF5, alpha);
     auto rect = [&](float x0, float y0, float x1, float y1, ImU32 c) {
@@ -35,28 +61,7 @@ inline void drawPass(ImDrawList* d, ImVec2 origin, float h, float alpha, bool mo
     x += wF + gFA;
 
     // A: four-plane faceted pink crystal (disjoint facets)
-    auto pt = [&](float px, float py) -> ImVec2 { return {origin.x + (x + px) * h, origin.y + py * h}; };
-    ImVec2 top = pt(0.45f, -0.04f);
-    ImVec2 bl = pt(0.00f, 1.00f), bli = pt(0.24f, 1.00f);
-    ImVec2 mid = pt(0.45f, 0.46f);
-    ImVec2 bri = pt(0.66f, 1.00f), br = pt(0.90f, 1.00f);
-    if (monochrome) {
-        d->AddQuadFilled(top, mid, bli, bl, monoCol);
-        d->AddQuadFilled(top, br, bri, mid, monoCol);
-    } else {
-        ImVec2 lRidge = pt(0.36f, 0.38f), lBase = pt(0.11f, 1.00f);
-        ImVec2 rRidge = pt(0.54f, 0.38f), rBase = pt(0.79f, 1.00f);
-        ImU32 leftInner = color(0xF5A5C6, alpha);
-        ImU32 leftOuter = color(0xFFD2E4, alpha);
-        ImU32 rightInner = color(0xC45A88, alpha);
-        ImU32 rightOuter = color(0x9C3C68, alpha);
-        d->AddQuadFilled(top, lRidge, lBase, bl, leftOuter);
-        d->AddTriangleFilled(top, mid, lRidge, leftInner);
-        d->AddQuadFilled(lRidge, mid, bli, lBase, leftInner);
-        d->AddQuadFilled(top, br, rBase, rRidge, rightOuter);
-        d->AddTriangleFilled(top, rRidge, mid, rightInner);
-        d->AddQuadFilled(rRidge, rBase, bri, mid, rightInner);
-    }
+    crystal(d, {origin.x + x * h, origin.y}, h, alpha, monochrome, monoCol);
     x += wA + gAC;
 
     // C: one stroked arc, so no antialiased seams show between segments

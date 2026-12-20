@@ -60,13 +60,16 @@ constexpr int offhandSlot = 1;
 
 struct Items {
     int component = 0, at = -1, stride = 0;
+    uintptr_t table = 0;
 };
 
-std::atomic<bool> broken{false};
+std::atomic<bool> gaveUp{false};
 std::mutex itemsLock;
 Items items;
-// the local player's containers can still be empty right after joining, so a miss is only final after this many tries
-int attemptsLeft = 200;
+// The local player's containers can still be empty right after joining. Several modules ask every tick, so only
+// one try per tick counts; after 200 misses (10 s) the next round of tries starts 30 s later.
+std::atomic<ULONGLONG> nextTry{0};
+std::atomic<int> attemptsLeft{200};
 
 bool inImage(uintptr_t p) {
     static uintptr_t base = reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr));
@@ -110,6 +113,7 @@ bool learnSlots(uintptr_t component, Items& out) {
     logger::info("equipment: hand slots at +0x{:X}, item stack is 0x{:X} bytes", found, stride);
     out.at = found;
     out.stride = stride;
+    out.table = mem::pointer(mem::pointer(hand + found));
     return true;
 }
 
@@ -177,11 +181,14 @@ game::Ref refOf(uintptr_t actor) {
 }
 
 bool ready(const game::Ref& self) {
-    if (broken || !self.registry) return false;
+    if (!self.registry) return false;
     {
         std::scoped_lock g(itemsLock);
         if (items.at >= 0) return true;
     }
+    const ULONGLONG now = GetTickCount64();
+    ULONGLONG due = nextTry.load();
+    if (now < due || !nextTry.compare_exchange_strong(due, now + 45)) return false;
     // learn() touches game memory and logs, so it runs without holding itemsLock
     Items found;
     if (learn(self, found)) {
@@ -189,33 +196,169 @@ bool ready(const game::Ref& self) {
         if (items.at < 0) items = found;
         return true;
     }
-    if (--attemptsLeft > 0) return false;
-    broken = true;
-    logger::warn("equipment: hand slots not found, the offhand stays unknown");
+    if (attemptsLeft.fetch_sub(1) > 1) return false;
+    attemptsLeft = 200;
+    nextTry = now + 30000;
+    if (!gaveUp.exchange(true)) logger::warn("equipment: hand slots not found yet, the offhand stays unknown until they are");
     return false;
 }
 
-Hand offhand(const game::Ref& player) {
-    if (broken || !player.registry) return Hand::Unknown;
+uintptr_t offhandStack(const game::Ref& player) {
+    if (!player.registry) return 0;
     Items it;
     {
         std::scoped_lock g(itemsLock);
-        if (items.at < 0) return Hand::Unknown;
+        if (items.at < 0) return 0;
         it = items;
     }
     auto l = ecs::layout();
-    int handAt = sigs::offset("equipment.hand"), itemAt = sigs::offset("stack.item");
-    if (handAt < 0 || itemAt < 0) return Hand::Unknown;
+    int handAt = sigs::offset("equipment.hand");
+    if (handAt < 0) return 0;
     uintptr_t component = ecs::component(l, ecs::pool(l, player.registry, equipmentComponent), player.id, it.component);
-    if (!component) return Hand::Unknown;
+    if (!component) return 0;
     uintptr_t hand = mem::pointer(component + handAt);
     uintptr_t b = mem::pointer(hand + it.at), e = mem::pointer(hand + it.at + 8);
-    if (!hand || !b || e < b || e - b != uintptr_t(it.stride) * 2) return Hand::Unknown;
-    uintptr_t item = mem::pointer(mem::pointer(b + uintptr_t(offhandSlot) * it.stride + itemAt));
+    if (!hand || !b || e < b || e - b != uintptr_t(it.stride) * 2) return 0;
+    return b + uintptr_t(offhandSlot) * it.stride;
+}
+
+uintptr_t stackTable() {
+    std::scoped_lock g(itemsLock);
+    return items.at >= 0 ? items.table : 0;
+}
+
+Hand offhand(const game::Ref& player) {
+    uintptr_t stack = offhandStack(player);
+    int itemAt = sigs::offset("stack.item");
+    if (!stack || itemAt < 0) return Hand::Unknown;
+    uintptr_t item = mem::pointer(mem::pointer(stack + itemAt));
     if (!item) return Hand::Empty;
     std::string id = itemId(item);
     if (id.empty()) return Hand::Unknown;
     return id == "minecraft:totem_of_undying" ? Hand::Totem : id == "minecraft:air" ? Hand::Empty : Hand::Other;
+}
+
+uintptr_t armorStack(const game::Ref& player, int slot) {
+    if (!player.registry || slot < 0 || slot > 3) return 0;
+    Items it;
+    {
+        std::scoped_lock g(itemsLock);
+        if (items.at < 0) return 0;
+        it = items;
+    }
+    auto l = ecs::layout();
+    int armorAt = sigs::offset("equipment.armor");
+    if (armorAt < 0) return 0;
+    uintptr_t component = ecs::component(l, ecs::pool(l, player.registry, equipmentComponent), player.id, it.component);
+    if (!component) return 0;
+    uintptr_t armor = mem::pointer(component + armorAt);
+    uintptr_t b = armor ? mem::pointer(armor + it.at) : 0;
+    uintptr_t e = armor ? mem::pointer(armor + it.at + 8) : 0;
+    if (!b || e <= b) return 0;
+    size_t count = (e - b) / uintptr_t(it.stride);
+    if ((e - b) % uintptr_t(it.stride) != 0 || count < 4 || count > 6) return 0;
+    return b + uintptr_t(slot) * uintptr_t(it.stride);
+}
+
+namespace {
+
+int maxDurabilityFor(std::string_view id) {
+    if (id.starts_with("minecraft:")) id.remove_prefix(10);
+    // Armor
+    if (id == "leather_helmet") return 55;
+    if (id == "leather_chestplate") return 80;
+    if (id == "leather_leggings") return 75;
+    if (id == "leather_boots") return 65;
+    if (id == "golden_helmet") return 77;
+    if (id == "golden_chestplate") return 112;
+    if (id == "golden_leggings") return 105;
+    if (id == "golden_boots") return 91;
+    if (id == "chainmail_helmet" || id == "iron_helmet") return 165;
+    if (id == "chainmail_chestplate" || id == "iron_chestplate") return 240;
+    if (id == "chainmail_leggings" || id == "iron_leggings") return 225;
+    if (id == "chainmail_boots" || id == "iron_boots") return 195;
+    if (id == "turtle_helmet") return 275;
+    if (id == "diamond_helmet") return 363;
+    if (id == "diamond_chestplate") return 528;
+    if (id == "diamond_leggings") return 495;
+    if (id == "diamond_boots") return 429;
+    if (id == "netherite_helmet") return 407;
+    if (id == "netherite_chestplate") return 592;
+    if (id == "netherite_leggings") return 555;
+    if (id == "netherite_boots") return 481;
+    if (id == "elytra") return 432;
+    // Weapons & Tools
+    if (id == "bow") return 384;
+    if (id == "crossbow") return 465;
+    if (id == "shield") return 336;
+    if (id == "trident") return 250;
+    if (id == "mace") return 500;
+    if (id == "shears") return 238;
+    if (id == "flint_and_steel") return 64;
+    if (id == "fishing_rod") return 384;
+    if (id == "brush") return 64;
+    auto endsWith = [&](std::string_view suf) { return id.size() >= suf.size() && id.substr(id.size() - suf.size()) == suf; };
+    if (endsWith("_sword") || endsWith("_pickaxe") || endsWith("_axe") || endsWith("_shovel") || endsWith("_hoe")) {
+        if (id.starts_with("wooden_")) return 59;
+        if (id.starts_with("golden_")) return 32;
+        if (id.starts_with("stone_")) return 131;
+        if (id.starts_with("iron_")) return 250;
+        if (id.starts_with("diamond_")) return 1561;
+        if (id.starts_with("netherite_")) return 2031;
+    }
+    return 0;
+}
+
+bool readStdString(uintptr_t s, std::string& out) {
+    size_t sz = mem::get<size_t>(s + 0x10, ~size_t(0)), cap = mem::get<size_t>(s + 0x18, 0);
+    if (sz == 0 || sz > 64 || cap < sz || cap > 4096) return false;
+    uintptr_t ptr = cap >= 16 ? mem::pointer(s) : s;
+    if (!ptr) return false;
+    out.resize(sz);
+    return mem::readBytes(ptr, out.data(), sz);
+}
+
+// Walks CompoundTag's MSVC std::map<std::string, CompoundTagVariant> for key "Damage" (IntTag / ShortTag).
+int readDamageTag(uintptr_t compoundTag, int maxDur) {
+    if (!compoundTag) return 0;
+    uintptr_t head = mem::pointer(compoundTag + 8);
+    if (!head) return 0;
+    uintptr_t node = mem::pointer(head + 8);
+    std::string key;
+    for (int depth = 0; node && node != head && depth < 48; depth++) {
+        if (mem::get<uint8_t>(node + 0x19, 1) != 0) break;
+        if (!readStdString(node + 0x20, key)) break;
+        int cmp = key.compare("Damage");
+        if (cmp == 0) {
+            // CompoundTagVariant holds an inline Tag subclass (vtable at +0x40, value at +0x48)
+            int32_t dmg = mem::get<int32_t>(node + 0x48, 0);
+            if (dmg >= 0 && dmg <= maxDur) return dmg;
+            int16_t sdmg = mem::get<int16_t>(node + 0x48, 0);
+            if (sdmg >= 0 && sdmg <= maxDur) return sdmg;
+            return 0;
+        }
+        node = mem::pointer(node + (cmp < 0 ? 0x10 : 0x00));
+    }
+    return 0;
+}
+
+}
+
+Durability durability(uintptr_t stack) {
+    int itemAt = sigs::offset("stack.item", 8);
+    int tagAt = sigs::offset("stack.tag", 16);
+    if (!stack || itemAt < 0) return {};
+    uintptr_t item = mem::pointer(mem::pointer(stack + uintptr_t(itemAt)));
+    if (!item) return {};
+    std::string id = itemId(item);
+    int maxDur = maxDurabilityFor(id);
+    if (maxDur <= 0) return {};
+    int dmg = 0;
+    if (tagAt >= 0) {
+        uintptr_t tag = mem::pointer(stack + uintptr_t(tagAt));
+        if (tag) dmg = readDamageTag(tag, maxDur);
+    }
+    return {std::clamp(maxDur - dmg, 0, maxDur), maxDur, true};
 }
 
 }

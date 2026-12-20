@@ -18,11 +18,11 @@ public:
     TotemPop();
     bool available() const override;
     void drawSettings() override;
+    void readSettings() override;
 
     Style style();
 
 private:
-    void load();
     void store(const Style& st);
     void preview(const Style& st);
 
@@ -30,3 +30,12 @@ private:
     Style style_;
     double previewStart_ = -100.0;
 };
+
+// The start of every totem pop the game shows, which is the local player's own, told from the pop's render hook.
+namespace totempop {
+
+bool hooked();
+// up to four listeners, each called once per pop on the render thread; they must return at once
+void onPop(void (*listener)());
+
+}

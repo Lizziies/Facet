@@ -7,6 +7,8 @@ class SettingsGuard : public Module {
 public:
     SettingsGuard();
     bool startsEnabled() const override { return true; }
+    bool inProfiles() const override { return false; }
+    bool hasSettings() const override { return false; }
     bool draws() const override;
     void onFrame(ImDrawList*) override;
     void onDisable() override;

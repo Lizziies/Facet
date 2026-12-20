@@ -88,11 +88,11 @@ void apply(Hidden& h, uintptr_t shape) {
         std::memcpy(box, h.shape.data(), sizeof(box));
         float x = box[0], z = box[2];
         float away[6] = {x, -4096.f, z, x, -4096.f, z};
-        mem::write(shape, away);
+        mem::writeLive(shape, away);
     }
     if (flags && bit >= 0 && bit / 8 < flagStride) {
         uint8_t byte = 0;
-        if (mem::read(flags + bit / 8, byte)) mem::write<uint8_t>(flags + bit / 8, uint8_t(byte | (1u << (bit % 8))));
+        if (mem::read(flags + bit / 8, byte)) mem::writeLive<uint8_t>(flags + bit / 8, uint8_t(byte | (1u << (bit % 8))));
     }
 }
 
@@ -100,10 +100,10 @@ void restore(const Hidden& h, uintptr_t shape) {
     uintptr_t flags = at(h.ref, flagComponent, "ActorDataFlagComponent");
     int bit = sigs::offset("flag.invisible");
     int flagStride = sigs::offset("ActorDataFlagComponent");
-    if (shape) mem::write(shape, h.shape);
+    if (shape) mem::writeLive(shape, h.shape);
     if (flags && bit >= 0 && bit / 8 < flagStride && !h.hadFlag) {
         uint8_t byte = 0;
-        if (mem::read(flags + bit / 8, byte)) mem::write<uint8_t>(flags + bit / 8, uint8_t(byte & ~(1u << (bit % 8))));
+        if (mem::read(flags + bit / 8, byte)) mem::writeLive<uint8_t>(flags + bit / 8, uint8_t(byte & ~(1u << (bit % 8))));
     }
 }
 
@@ -155,7 +155,7 @@ void playerTick(uintptr_t player) {
 }
 
 void init() {
-    world::onTick(playerTick);
+    world::onTick(playerTick, "Crystal Optimizer tick");
     uintptr_t stub = sigs::address("SurvivalMode::attack");
     int jmp = sigs::offset("attack.jmp");
     if (!stub || jmp < 0 || mem::get<uint8_t>(stub + jmp) != 0xE9) {
@@ -163,8 +163,8 @@ void init() {
         return;
     }
     void* target = reinterpret_cast<void*>(scanner::resolveRip(stub + jmp, 1, 5));
-    hooked = hook::install("GameMode::attack", target, attack, &originalAttack);
-    if (hooked) logger::info("attack hook installed");
+    hooked = hook::create("GameMode::attack", target, attack, &originalAttack);
+    if (hooked) logger::info("attack hook created");
 }
 
 // The put-back runs in the next player tick. Without one (menu, world left) the registry may be gone, so whatever
@@ -190,10 +190,27 @@ bool isCrystal(const Ref& e) {
     return type && crystal >= 0 && mem::get<int>(type, -1) == crystal;
 }
 
+bool isPlayer(const Ref& e) {
+    uintptr_t type = at(e, typeComponent, "ActorTypeComponent");
+    int player = sigs::offset("type.player");
+    return type && player >= 0 && mem::get<int>(type, -1) == player;
+}
+
 bool center(const Ref& e, float out[3]) {
     float box[6];
-    uintptr_t shape = at(e, shapeComponent, "AABBShapeComponent");
-    if (!shape || !mem::read(shape, box)) return false;
+    bool saved = false;
+    {
+        // a crystal Crystal Optimizer moved away still has its real box here
+        std::scoped_lock g(hiddenLock);
+        for (const auto& h : hidden)
+            if (h.ref == e) {
+                std::memcpy(box, h.shape.data(), sizeof(box));
+                saved = true;
+                break;
+            }
+    }
+    uintptr_t shape = saved ? 0 : at(e, shapeComponent, "AABBShapeComponent");
+    if (!saved && (!shape || !mem::read(shape, box))) return false;
     for (int i = 0; i < 3; i++) out[i] = (box[i] + box[i + 3]) * 0.5f;
     return std::isfinite(out[0]) && std::isfinite(out[1]) && std::isfinite(out[2]);
 }

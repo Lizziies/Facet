@@ -1,31 +1,58 @@
 #include "Client.hpp"
+#include "Clipboard.hpp"
 #include "Config.hpp"
 #include "Guard.hpp"
 #include "Lang.hpp"
 #include "Log.hpp"
+#include "MainClient.hpp"
+#include "Scheme.hpp"
 #include "Paths.hpp"
 #include "Prefs.hpp"
+#include "Sound.hpp"
 #include "Video.hpp"
 #include "game/Allocator.hpp"
+#include "game/Camera.hpp"
+#include "game/Chat.hpp"
+#include "game/ClientInstance.hpp"
 #include "game/Game.hpp"
+#include "game/Gui.hpp"
 #include "game/Options.hpp"
+#include "game/Render3D.hpp"
+#include "game/RenderHooks.hpp"
 #include "game/UiWork.hpp"
 #include "game/World.hpp"
+#include "hook/Display.hpp"
 #include "hook/Dx.hpp"
 #include "hook/Frames.hpp"
 #include "hook/GameInput.hpp"
 #include "hook/Hook.hpp"
 #include "hook/Input.hpp"
+#include "hook/Net.hpp"
+#include "hook/PostFx.hpp"
 #include "hook/Seconds.hpp"
 #include "hook/Stalls.hpp"
 #include "modules/ItemIcons.hpp"
 #include "modules/Module.hpp"
+#include "modules/Profiles.hpp"
 #include "modules/SettingsGuard.hpp"
+#ifdef FACET_SELFTEST
+#include "SelfTest.hpp"
+#endif
 #include "sig/Sigs.hpp"
 #include "ui/Theme.hpp"
 #include "ui/Ui.hpp"
 
+#include <windows.h>
+#include <psapi.h>
+
+#include <algorithm>
 #include <atomic>
+#include <cwctype>
+#include <iterator>
+#include <mutex>
+#include <optional>
+#include <string>
+#include <utility>
 
 #ifndef FACET_VERSION
 #define FACET_VERSION "dev"
@@ -42,6 +69,14 @@ static std::atomic<bool> leaving{false};
 static std::atomic<int> videoBits{-1};
 // the same for what options.txt held when Facet started
 static std::atomic<int> gameBits{-1};
+// the main client in bits 0 and 1, Facet's own camera and input in bit 2; -1 before client.ini was read
+static std::atomic<int> mainBits{-1};
+// the accent in bits 0 to 3, the rainbow in bit 4 and the animations in bit 5; -1 before look.ini was read
+static std::atomic<long long> schemeBits{-1};
+static std::atomic<bool> schemeUnsaved{false};
+// a pick on the Info page waits here until Facet's worker has written video.ini
+static std::mutex videoLock;
+static bool videoUnsaved = false;
 
 static int bitsOf(std::optional<video::Choice> c) { return c ? int(c->vsync) | int(c->inputResponse) << 1 : -1; }
 
@@ -52,18 +87,99 @@ static std::optional<video::Choice> choiceOf(int bits) {
 
 static void applyVideo(std::optional<video::Choice> choice) {
     videoBits.store(bitsOf(choice), std::memory_order_relaxed);
-    dx::unsync(choice && video::presentsUnsynced(*choice));
-    if (choice) gameopts::want(video::gameVsync(*choice), choice->inputResponse);
+    // a main client in charge of the camera gets the Presents and the game's options as they come
+    const bool own = facetFeel();
+    dx::unsync(own && choice && video::presentsUnsynced(*choice));
+    if (own && choice) gameopts::want(video::gameVsync(*choice), choice->inputResponse);
+    else gameopts::leave();
 }
 
-// The loader keeps the player's VSync choice in video.ini. With VSync off there, options.txt may still have the
-// game's VSync on, which the game needs for improved input response, so Facet takes the sync out of the Presents.
-static void watchVideo() {
+// Runtime coexistence detection: when no other main client is loaded in this Minecraft process, Facet runs
+// standalone and C/F/L keys and camera/input belong to Facet. When Flarial or OderSo is actually present, Facet
+// detects it automatically and yields duplicate keys and modules.
+static mainclient::Kind detectMainRuntime() {
+    if (GetModuleHandleW(L"Flarial.Client.Release.dll") || GetModuleHandleW(L"Flarial.Client.Beta.dll"))
+        return mainclient::Kind::flarial;
+    if (HANDLE m = OpenMutexW(SYNCHRONIZE, FALSE, L"Flarial")) {
+        CloseHandle(m);
+        return mainclient::Kind::flarial;
+    }
+    if (GetModuleHandleW(L"pacer.dll")) return mainclient::Kind::oderso;
+    // the loader's test: OderSo's dll carries its name or is named after the game version, e.g. 1.26.65.dll
+    HMODULE mods[1024];
+    DWORD need = 0;
+    if (!K32EnumProcessModules(GetCurrentProcess(), mods, sizeof(mods), &need)) return mainclient::Kind::none;
+    const DWORD count = std::min<DWORD>(need / sizeof(HMODULE), DWORD(std::size(mods)));
+    for (DWORD i = 0; i < count; i++) {
+        wchar_t name[MAX_PATH]{};
+        if (!K32GetModuleBaseNameW(GetCurrentProcess(), mods[i], name, MAX_PATH)) continue;
+        std::wstring n(name);
+        for (auto& ch : n) ch = wchar_t(towlower(ch));
+        if (n.find(L"oderso") != n.npos || (n.starts_with(L"1.2") && n.ends_with(L".dll"))) return mainclient::Kind::oderso;
+    }
+    return mainclient::Kind::none;
+}
+
+// Flarial hooks Present again from the swapchain table of every swapchain the game makes, and its kiero copies the
+// table when Flarial loads; an entry pointing into Facet would have it hook Facet and call itself in a circle. A
+// Flarial picked in the loader counts too, because it may load after Facet.
+static bool flarialNear(mainclient::Choice picked, mainclient::Kind live) {
+    return picked.main == mainclient::Kind::flarial || live == mainclient::Kind::flarial;
+}
+
+static void applyMain(mainclient::Choice fileChoice) {
+    const mainclient::Kind live = detectMainRuntime();
+    mainclient::Choice c = fileChoice;
+    if (live != mainclient::Kind::none) {
+        c.main = live;
+    } else {
+        // No other client is injected into this process -> standalone mode!
+        c.main = mainclient::Kind::none;
+    }
+    const int bits = int(c.main) | int(c.own) << 2;
+    const int tables = flarialNear(fileChoice, live) ? 0 : 1;
+    static int tablesNow = -1;
+    if (std::exchange(tablesNow, tables) != tables) {
+        dx::tables(tables == 1);
+        if (!tables) logger::info("overlay: swapchain table left alone next to flarial, present stays hooked inline");
+    }
+    if (mainBits.exchange(bits, std::memory_order_relaxed) == bits) return;
+    input::refreshMenuKey();
+    if (c.main == mainclient::Kind::none) logger::info("main client: none (standalone), facet owns camera, input and hotkeys");
+    else logger::info("main client: {} detected in process, camera and input from {}", mainclient::key(c.main), c.own ? "facet" : mainclient::key(c.main));
+}
+
+// the accent in the low four bits (8 is the own colour), the switches above it and the own colour from bit 8
+static long long bitsOf(scheme::Choice c) { return c.accent | int(c.rainbow) << 4 | int(c.motion) << 5 | (long long)(c.own & 0xFFFFFF) << 8; }
+
+// The loader keeps the player's main client in client.ini and the VSync choice in video.ini. With VSync off there,
+// options.txt may still have the game's VSync on, which the game needs for improved input response, so Facet takes
+// the sync out of the Presents. The accent comes from look.ini, which the loader's settings write as well.
+static void watchChoices() {
+    // a pick on the Look page is written here, so the menu never touches a file while it draws
+    if (schemeUnsaved.exchange(false) && !scheme::save(paths::root(), schemeChoice()))
+        logger::warn("look: look.ini could not be written");
+    std::optional<video::Choice> picked;
+    {
+        std::scoped_lock g(videoLock);
+        if (std::exchange(videoUnsaved, false)) picked = videoChoice();
+    }
+    if (picked && !video::save(paths::root(), *picked)) logger::warn("video: video.ini could not be written");
     static ULONGLONG next = 0;
     const ULONGLONG now = GetTickCount64();
     if (now < next) return;
     next = now + 2000;
-    applyVideo(video::load(paths::root()));
+    applyMain(mainclient::load(paths::root()).value_or(mainclient::Choice{}));
+    const auto fromFile = video::load(paths::root());
+    {
+        // a pick that is not written yet wins over the file; applied again for a main client that changed
+        std::scoped_lock g(videoLock);
+        applyVideo(videoUnsaved ? videoChoice() : fromFile);
+    }
+    // a pick on the Look page that is not written yet, or comes while the file is read, wins over the file
+    long long seen = schemeBits.load();
+    if (schemeUnsaved.load()) return;
+    schemeBits.compare_exchange_strong(seen, bitsOf(scheme::load(paths::root()).value_or(scheme::Choice{})));
 }
 
 static void boot() {
@@ -73,9 +189,12 @@ static void boot() {
     guard::installNet();
     i18n::german();
     config::load();
+    input::menuKeyClash(theme::keyConflict);
     input::setMenuKey(config::read(config::root(), "menuKey", 0));
-    theme::preloadHero();
     ui::prepare();
+    postfx::prepare();
+    // Detect runtime main client before initializing hooks and modules so coexistence yields cleanly from frame 0.
+    applyMain(mainclient::load(paths::root()).value_or(mainclient::Choice{}));
     sigs::load();
     if (!hook::init()) {
         logger::error("minhook init failed");
@@ -89,14 +208,24 @@ static void boot() {
     game::init();
     world::init();
     gameopts::init();
+    camera::init();
+    gamechat::init();
+    gui::init();
+    render3d::init();
+    renderhooks::init();
 #if defined(FACET_PLAYTEST) && !defined(FACET_BASELINE)
     uiwork::install();
 #endif
     prefs::init(paths::root(), [](std::string_view m) { logger::write("info", m); }, [](std::string_view m) { logger::write("warn", m); });
     modules::init();
+    profiles::init();
+#ifdef FACET_SELFTEST
+    selftest::start();
+#endif
     gameBits.store(bitsOf(video::fromGame()), std::memory_order_relaxed);
-    watchVideo();
+    // dx::install() creates DXGI hooks and calls hook::enableAll() once for all created hooks (single thread suspend).
     if (!dx::install()) logger::error("overlay hooks failed, the menu stays off");
+    watchChoices();
     logger::info("facet ready, press Right Shift in game");
 }
 
@@ -105,12 +234,18 @@ static void boot() {
 static bool teardown() {
     leaving = true;
     ui::toggleMenu(false);
+    display::shutdown();
     modules::shutdown();
+    renderhooks::shutdown();
+    gameopts::shutdown();
     game::shutdown();
+    gameclient::clear();
     if (!dx::retire(1000)) logger::info("no frame to take the overlay down in, releasing it from facet's thread");
     bool tablesFree = dx::unhookTables();
     // disable and park relays before draining so other overlays copying our prologues stop entering Facet
     hook::shutdown();
+    net::stop();
+    bool soundFree = sound::stop();
     bool windowFree = input::uninstall();
     // freeing the dll under a thread that is still in a detour (a long Present, a nested window procedure) would
     // return it into unmapped code
@@ -123,12 +258,17 @@ static bool teardown() {
     dx::release();
     icons::flushDisk();
     config::save();
+    profiles::tick();
     if (!windowFree) {
         logger::warn("another program hooked the game window after facet; facet stays loaded but does nothing");
         return false;
     }
     if (!tablesFree) {
         logger::warn("another program patched the swapchain table after facet; facet stays loaded but does nothing");
+        return false;
+    }
+    if (!soundFree) {
+        logger::warn("the sound thread is still running; facet stays loaded but does nothing");
         return false;
     }
     guard::removeNet();
@@ -145,13 +285,20 @@ static DWORD WINAPI run(void*) {
     ULONGLONG nextLog = GetTickCount64() + 250;
     while (!unloadAsked) {
         input::poll();
+        display::tick();
         gameinput::tick();
         config::tick();
+        clip::tick(ui::menuOpen());
+        profiles::tick();
+        modules::work();
         settingsguard::tick();
-        watchVideo();
+        watchChoices();
         i18n::tick();
         icons::flushDisk();
         frames::flushLog();
+#ifdef FACET_SELFTEST
+        selftest::tick();
+#endif
 #ifdef FACET_PLAYTEST
         stalls::watch();
         seconds::tick();
@@ -197,11 +344,31 @@ HMODULE module() { return self; }
 
 std::optional<video::Choice> videoChoice() { return choiceOf(videoBits.load(std::memory_order_relaxed)); }
 
+mainclient::Choice mainChoice() {
+    const int bits = mainBits.load(std::memory_order_relaxed);
+    if (bits < 0) return {};
+    return {mainclient::Kind(bits & 3), bool(bits & 4)};
+}
+
+bool facetFeel() { return mainclient::facetFeel(mainChoice()); }
+
+scheme::Choice schemeChoice() {
+    const long long bits = schemeBits.load(std::memory_order_relaxed);
+    if (bits < 0) return {};
+    return {std::clamp(int(bits & 15), 0, scheme::count), bool(bits & 16), bool(bits & 32), unsigned(bits >> 8) & 0xFFFFFF};
+}
+
+void chooseScheme(scheme::Choice c) {
+    schemeUnsaved.store(true);
+    schemeBits.store(bitsOf(c));
+}
+
 std::optional<video::Choice> gameVideo() { return choiceOf(gameBits.load(std::memory_order_relaxed)); }
 
 void chooseVideo(video::Choice c) {
-    if (!video::save(paths::root(), c)) logger::warn("video: video.ini could not be written");
+    std::scoped_lock g(videoLock);
     applyVideo(c);
+    videoUnsaved = true;
 }
 
 }

@@ -1,5 +1,6 @@
 #include "Frames.hpp"
 #include "Input.hpp"
+#include "core/Cost.hpp"
 #include "core/Guard.hpp"
 #include "core/Log.hpp"
 #include "game/World.hpp"
@@ -33,8 +34,9 @@ struct Share {
 
 struct Minute {
     double fps = 0.0, overlayAvg = 0.0, overlayWorst = 0.0, p99 = 0.0, facetPerFrame = 0.0, facetMost = 0.0, presentMost = 0.0;
+    double presentMs = 0.0;
     unsigned slow = 0, intervals = 0, hitchCount = 0, presents = 0, unsynced = 0, askedSync = 0, tearing = 0;
-    double inputMs = 0.0, inputP99 = 0.0;
+    double inputMs = 0.0, inputP99 = 0.0, handedMs = 0.0, handedP99 = 0.0;
     unsigned inputFrames = 0, reads = 0;
     Share worst;
     std::array<Share, maxHitches> hitches{};
@@ -48,8 +50,11 @@ DWORD faultsAt = 0;
 unsigned frameCount = 0, lastMode = ~0u, modeLines = 0;
 double overlayTotal = 0.0, lastPresent = 0.0;
 Minute cur;
+Summary completed;
 using Histogram = std::array<unsigned, 201>;
-Histogram histogram{}, inputHistogram{};
+Histogram histogram{}, inputHistogram{}, handedHistogram{};
+// the mouse reading the frame being presented can show, until the Present call returns
+long long frameRead = 0;
 
 std::mutex lock;
 Minute ready;
@@ -132,6 +137,7 @@ void reset(LARGE_INTEGER at) {
     cur = Minute{};
     histogram.fill(0);
     inputHistogram.fill(0);
+    handedHistogram.fill(0);
     facetSince = guard::spentTicks();
 }
 
@@ -151,15 +157,28 @@ double percentile99(const Histogram& h, unsigned total) {
 // The latest mouse reading before a Present is the newest input that frame can show. Only frames while the game
 // holds the mouse count: on its own screens and in the menu the camera does not follow the mouse.
 void inputLag(LARGE_INTEGER start) {
+    frameRead = 0;
     const unsigned n = reads.exchange(0, std::memory_order_acquire);
     if (!n || !input::gameMouse()) return;
     const long long at = readAt.load(std::memory_order_relaxed);
     if (!at || start.QuadPart < at) return;
+    frameRead = at;
     const double lag = ms(start.QuadPart - at);
     bucket(inputHistogram, lag);
     ++cur.inputFrames;
     cur.inputMs += lag;
     cur.reads += n;
+}
+
+// Everything between the game's last mouse reading and the return of the Present call (Facet's overlay, a main
+// client's drawing and its waits, the swapchain taking the frame) is time the frame waits before it can be shown.
+void handedOver() {
+    if (!frameRead) return;
+    LARGE_INTEGER now;
+    QueryPerformanceCounter(&now);
+    const double lag = ms(now.QuadPart - std::exchange(frameRead, 0));
+    bucket(handedHistogram, lag);
+    cur.handedMs += lag;
 }
 
 // A long interval while the game is not in front is the game resting, not a hitch.
@@ -182,15 +201,20 @@ void interval(const Share& s, HWND window) {
 
 }
 
+Summary summary() { return completed; }
+
 void restart() {
+    completed = {};
     previous = {};
     since = {};
     lastPresent = 0.0;
 }
 
 void presented(double ms, UINT asked, UINT sync, UINT flags) {
+    handedOver();
     lastPresent = ms;
     ++cur.presents;
+    cur.presentMs += ms;
     if (!sync) ++cur.unsynced;
     if (asked) ++cur.askedSync;
     smooth(liveUnsynced, sync ? 0.f : 1.f);
@@ -261,6 +285,10 @@ void present(LARGE_INTEGER start, double overlayMs, HWND window) {
     cur.facetPerFrame = ms(facet - facetSince) / frameCount;
     cur.p99 = percentile99(histogram, cur.intervals);
     cur.inputP99 = percentile99(inputHistogram, cur.inputFrames);
+    cur.handedP99 = percentile99(handedHistogram, cur.inputFrames);
+    completed = {cur.intervals, cur.slow, cur.inputFrames, cur.fps, cur.p99,
+                 cur.inputFrames ? cur.inputMs / cur.inputFrames : 0.,
+                 cur.inputFrames ? cur.handedMs / cur.inputFrames : 0.};
     {
         std::scoped_lock g(lock);
         ready = cur;
@@ -291,13 +319,16 @@ void flushLog() {
     }
     logger::info("frames: {:.0f} fps, overlay {:.2f} ms average, {:.2f} ms worst; present interval p99 bucket {:.1f} ms "
                  "(100 ms capped), worst {:.2f} ms, >12 ms: {}/{}; facet {:.3f} ms per frame, at most {:.2f} ms in one "
-                 "interval; longest present call {:.1f} ms; sync interval 0 on {}/{} presents (the game asked for vsync on {}), "
-                 "tearing allowed on {}",
+                 "interval; present call {:.2f} ms average, {:.1f} ms at most; sync interval 0 on {}/{} presents (the game asked "
+                 "for vsync on {}), tearing allowed on {}",
                  m.fps, m.overlayAvg, m.overlayWorst, m.p99, m.worst.ms, m.slow, m.intervals, m.facetPerFrame, m.facetMost,
-                 m.presentMost, m.unsynced, m.presents, m.askedSync, m.tearing);
+                 m.presents ? m.presentMs / m.presents : 0.0, m.presentMost, m.unsynced, m.presents, m.askedSync, m.tearing);
     if (m.inputFrames)
-        logger::info("input: mouse read to present avg {:.2f} ms, p99 {:.1f} ms, {:.1f} reads per frame over {} frames",
-                     m.inputMs / m.inputFrames, m.inputP99, double(m.reads) / m.inputFrames, m.inputFrames);
+        logger::info("input: mouse read to present avg {:.2f} ms, p99 {:.1f} ms; to the frame handed over avg {:.2f} ms, p99 {:.1f} ms; "
+                     "{:.1f} reads per frame over {} frames",
+                     m.inputMs / m.inputFrames, m.inputP99, m.handedMs / m.inputFrames, m.handedP99,
+                     double(m.reads) / m.inputFrames, m.inputFrames);
+    cost::flush(unsigned(m.intervals));
     logMemory();
     for (size_t i = 0; i < m.kept; i++) {
         const Share& h = m.hitches[i];

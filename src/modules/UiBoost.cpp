@@ -2,6 +2,7 @@
 #include "core/Guard.hpp"
 #include "core/Lang.hpp"
 #include "core/Log.hpp"
+#include "game/Chat.hpp"
 #include "game/Memory.hpp"
 #ifdef FACET_PLAYTEST
 #include "game/UiWork.hpp"
@@ -57,6 +58,10 @@ struct Wrapper {
 
 std::atomic<unsigned> wrapped{0};
 bool wrappedOnce = false;
+// Wrappers alive on this thread. The callee frees both before it returns; one still alive afterwards sits in a bag
+// and points into Facet, so wrapping stops and Facet stays mapped after an unload.
+thread_local int alive = 0;
+std::atomic<bool> trusted{false};
 
 uintptr_t copy(Wrapper* w, uintptr_t where);
 uintptr_t call(Wrapper* w, uintptr_t a, uintptr_t b, uintptr_t c, uintptr_t d);
@@ -74,6 +79,7 @@ uintptr_t copy(Wrapper* w, uintptr_t where) {
     if (!w->owns) return reinterpret_cast<Copy>(slot(w->closure, 0))(w->closure, where);
     w->owns = false;
     if (w->hands) return w->closure;
+    ++alive;
     return reinterpret_cast<uintptr_t>(new Wrapper{wrapperTable, w->closure, true, true});
 }
 
@@ -86,6 +92,7 @@ uintptr_t targetType(Wrapper* w) { return reinterpret_cast<Plain>(slot(w->closur
 void destroy(Wrapper* w, bool) {
     if (w->owns) reinterpret_cast<Delete>(slot(w->closure, 4))(w->closure, true);
     delete w;
+    --alive;
 }
 
 uintptr_t get(Wrapper* w) { return reinterpret_cast<Plain>(slot(w->closure, 5))(w->closure); }
@@ -95,7 +102,7 @@ RegisterFn original = nullptr;
 bool installed = false;
 UiBoost* self = nullptr;
 uintptr_t imageStart = 0, imageEnd = 0;
-ULONGLONG nextLog = 0;
+std::atomic<ULONGLONG> nextLog{0};
 
 bool inImage(uintptr_t a) { return a >= imageStart && a < imageEnd; }
 
@@ -108,6 +115,7 @@ void wrap(uintptr_t fn) {
     uintptr_t first = 0;
     if (!mem::read(table0, first) || !inImage(first)) return;
     auto* w = new Wrapper{wrapperTable, impl, true, false};
+    ++alive;
     *reinterpret_cast<uintptr_t*>(fn + implSlot) = reinterpret_cast<uintptr_t>(w);
     wrapped.fetch_add(1, std::memory_order_relaxed);
     if (!wrappedOnce) {
@@ -364,10 +372,8 @@ void noteRequest(const char* name, long long ticks) {
 
 void report() {
     const ULONGLONG now = GetTickCount64();
-    if (now < nextLog) return;
-    const bool first = !nextLog;
-    nextLog = now + 60000;
-    if (first) return;
+    ULONGLONG due = nextLog.load();
+    if (now < due || !nextLog.compare_exchange_strong(due, now + 60000) || !due) return;
     logger::info("ui boost: {} view bindings set up with two copies fewer in the last minute", wrapped.exchange(0));
     if (counts[popup].built || counts[popup].repeats || counts[popup].hidden || counts[tip].built || counts[tip].hidden)
         logger::info("ui boost: {} popup texts built, {} repeats skipped, {} hidden; {} tips built, {} hidden",
@@ -440,49 +446,17 @@ void request(uintptr_t closure, uintptr_t name, uintptr_t data) {
 // froze the game for 100 to 180 ms in 0.3.8-test12. Lines past the first few milliseconds of a frame are kept and
 // built by the next hud ticks of the same controller, in order; a line never waits longer than maxWait. The hud
 // tick clears and re-adds every chat line when its reset flag (+0x1115) is set, so kept lines of that controller
-// are dropped first. Only lines a hud tick adds while the hud keeps ticking are spread: a reset, the first tick
-// after the hud was not ticked for a while and the re-add when the hud opens (+0x4B6FB02) build at once, as the
-// game does, because there the player looks at a chat that would fill line by line (0.3.8-test13). A line is built
-// from a copy of its text in MSVC's std::string layout, which the callee only reads.
-using AddChatFn = void (*)(uintptr_t controller, uintptr_t text, float seconds);
-using TickFn = unsigned long long (*)(uintptr_t controller, uintptr_t a, uintptr_t b, uintptr_t c);
-AddChatFn originalAddChat = nullptr;
-TickFn originalTick = nullptr;
+// are dropped first. 1.26.70 added a second flag (+0x11B0) that only rebuilds the chat the same way; three chat
+// options set it through a listener the controller registers. Only lines a hud tick adds while the hud keeps
+// ticking are spread: a reset, the first tick after the hud was not ticked for a while and the re-add when the hud
+// opens (+0x4B6FB02) build at once, as the game does, because there the player looks at a chat that would fill line
+// by line (0.3.8-test13). A line is built from a copy of its text in MSVC's std::string layout, which the callee
+// only reads.
 bool chatHooked = false;
 std::atomic<bool> paceChat{true};
-int chatReset = -1;
 
 constexpr ULONGLONG maxWait = 1000;
 constexpr size_t maxKept = 256;
-constexpr ULONGLONG idleMs = 250;
-
-// the controller whose tick is running on this thread, and whether that tick only catches up
-struct Ticking {
-    uintptr_t controller = 0;
-    bool catchUp = false;
-};
-thread_local Ticking ticking;
-
-struct LastTick {
-    uintptr_t controller = 0;
-    ULONGLONG at = 0;
-};
-std::array<LastTick, 8> lastTicks{};
-
-// true when this controller ticked within idleMs before now
-bool tickedRecently(uintptr_t controller, ULONGLONG now) {
-    LastTick* slot = &lastTicks[0];
-    for (auto& t : lastTicks) {
-        if (t.controller == controller) {
-            const bool recent = now - t.at <= idleMs;
-            t.at = now;
-            return recent;
-        }
-        if (t.at < slot->at) slot = &t;
-    }
-    *slot = {controller, now};
-    return false;
-}
 
 struct Line {
     uintptr_t controller = 0;
@@ -491,24 +465,6 @@ struct Line {
     ULONGLONG at = 0;
 };
 std::deque<Line> kept;
-
-struct MsvcString {
-    union {
-        char inline_[16];
-        const char* heap;
-    } data{};
-    size_t size = 0, capacity = 15;
-
-    explicit MsvcString(const std::string& s) : size(s.size()) {
-        if (s.size() < 16) {
-            std::memcpy(data.inline_, s.c_str(), s.size() + 1);
-        } else {
-            data.heap = s.c_str();
-            capacity = s.size();
-        }
-    }
-};
-static_assert(sizeof(MsvcString) == 32);
 
 LARGE_INTEGER chatQpf{};
 long long budgetTicks = 0;
@@ -524,7 +480,6 @@ long long qpc() {
     return t.QuadPart;
 }
 
-// a new frame once the swapchain presented again, or after 16 ms when Facet sees no Presents
 bool room(long long now) {
     const unsigned frame = frames::count();
     if (frame != budget.frame || now - budget.start > chatQpf.QuadPart / 60) budget = {frame, now, 0, 0};
@@ -549,54 +504,6 @@ bool readText(uintptr_t s, std::string& out) {
 
 void buildKept(uintptr_t controller, bool all);
 
-bool pacing(uintptr_t controller) {
-    return self && self->enabled() && paceChat.load(std::memory_order_relaxed) &&
-           ticking.controller == controller && !ticking.catchUp;
-}
-
-void addChat(uintptr_t controller, uintptr_t text, float seconds) {
-    hook::Active hold;
-    bool keep = false;
-    if (!pacing(controller)) {
-        bool any = false;
-        guard::call("ui boost", [&] {
-            any = std::any_of(kept.begin(), kept.end(), [&](const Line& l) { return l.controller == controller; });
-            if (self && self->enabled() && paceChat.load(std::memory_order_relaxed)) ++chat.atOnce;
-        });
-        if (any) buildKept(controller, true);
-    } else {
-        guard::call("ui boost", [&] {
-            const long long now = qpc();
-            const ULONGLONG ms = GetTickCount64();
-            // a controller that has not ticked for this long is gone, and its lines would have run out anyway
-            while (!kept.empty() && ms - kept.front().at > 30000) {
-                kept.pop_front();
-                ++chat.dropped;
-            }
-            bool waiting = false;
-            for (auto& l : kept)
-                if (l.controller == controller) {
-                    waiting = true;
-                    break;
-                }
-            if (!waiting && room(now)) return;
-            if (kept.size() >= maxKept) return;
-            Line l{controller, {}, seconds, ms};
-            if (!readText(text, l.text)) return;
-            kept.push_back(std::move(l));
-            ++chat.paced;
-            chat.kept = std::max<unsigned>(chat.kept, unsigned(kept.size()));
-            keep = true;
-        });
-    }
-    if (keep) return;
-    const long long start = qpc();
-    originalAddChat(controller, text, seconds);
-    const long long end = qpc();
-    guard::call("ui boost", [&] { spend(start, end); });
-}
-
-// takes the oldest kept line of this controller that may be built now
 bool nextLine(uintptr_t controller, bool all, Line& out) {
     bool found = false;
     guard::call("ui boost", [&] {
@@ -617,52 +524,73 @@ bool nextLine(uintptr_t controller, bool all, Line& out) {
 void buildKept(uintptr_t controller, bool all) {
     Line line;
     while (nextLine(controller, all, line)) {
-        const MsvcString text(line.text);
         const long long start = qpc();
-        originalAddChat(controller, reinterpret_cast<uintptr_t>(&text), line.seconds);
+        gamechat::emitVanilla(controller, line.text, line.seconds);
         const long long end = qpc();
         guard::call("ui boost", [&] { spend(start, end); });
     }
 }
 
-unsigned long long tick(uintptr_t controller, uintptr_t a, uintptr_t b, uintptr_t c) {
-    hook::Active hold;
-    bool any = false, all = false, catchUp = false;
-    guard::call("ui boost", [&] {
-        unsigned char reset = 0;
-        const bool resetting = chatReset >= 0 && mem::read(controller + uintptr_t(chatReset), reset) && reset == 1;
-        catchUp = !tickedRecently(controller, GetTickCount64()) || resetting;
-        any = std::any_of(kept.begin(), kept.end(), [&](const Line& l) { return l.controller == controller; });
-        if (any && resetting) {
-            const auto before = kept.size();
-            std::erase_if(kept, [&](const Line& l) { return l.controller == controller; });
-            chat.dropped += unsigned(before - kept.size());
-            any = false;
+bool paceAddChat(uintptr_t controller, uintptr_t text, float seconds, bool catchUp) {
+    const bool activePace = self && self->enabled() && paceChat.load(std::memory_order_relaxed) && !catchUp;
+    if (!activePace) {
+        bool any = std::any_of(kept.begin(), kept.end(), [&](const Line& l) { return l.controller == controller; });
+        if (self && self->enabled() && paceChat.load(std::memory_order_relaxed)) ++chat.atOnce;
+        if (any) buildKept(controller, true);
+        return false;
+    }
+    const long long now = qpc();
+    const ULONGLONG ms = GetTickCount64();
+    while (!kept.empty() && ms - kept.front().at > 30000) {
+        kept.pop_front();
+        ++chat.dropped;
+    }
+    bool waiting = false;
+    for (auto& l : kept)
+        if (l.controller == controller) {
+            waiting = true;
+            break;
         }
-        all = catchUp || !(self && self->enabled() && paceChat.load(std::memory_order_relaxed));
-    });
-    if (any) buildKept(controller, all);
-    const Ticking outer = ticking;
-    ticking = {controller, catchUp};
-#ifdef FACET_PLAYTEST
-    const long long start = qpc();
-    const auto result = originalTick(controller, a, b, c);
-    uiwork::hudTick(start, qpc());
-#else
-    const auto result = originalTick(controller, a, b, c);
-#endif
-    ticking = outer;
-    return result;
+    if (!waiting && room(now)) return false;
+    if (kept.size() >= maxKept) return false;
+    Line l{controller, {}, seconds, ms};
+    if (!readText(text, l.text)) return false;
+    kept.push_back(std::move(l));
+    ++chat.paced;
+    chat.kept = std::max<unsigned>(chat.kept, unsigned(kept.size()));
+    return true;
+}
+
+void paceHudTick(uintptr_t controller, bool resetting, bool catchUp) {
+    bool any = std::any_of(kept.begin(), kept.end(), [&](const Line& l) { return l.controller == controller; });
+    if (any && resetting) {
+        const auto before = kept.size();
+        std::erase_if(kept, [&](const Line& l) { return l.controller == controller; });
+        chat.dropped += unsigned(before - kept.size());
+        any = false;
+    }
+    if (!any) return;
+    const bool all = catchUp || !(self && self->enabled() && paceChat.load(std::memory_order_relaxed));
+    buildKept(controller, all);
 }
 
 uintptr_t registerNotification(uintptr_t bag, uintptr_t source, uintptr_t target, uintptr_t control, uintptr_t fn) {
     hook::Active hold;
-    if (self && self->enabled())
+    const int before = alive;
+    if (self && self->enabled() && trusted.load(std::memory_order_relaxed))
         guard::call("ui boost", [&] {
             wrap(fn);
             report();
         });
-    return original(bag, source, target, control, fn);
+    const uintptr_t result = original(bag, source, target, control, fn);
+    if (alive != before && trusted.exchange(false)) {
+        HMODULE pinned = nullptr;
+        GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+                           reinterpret_cast<LPCWSTR>(&destroy), &pinned);
+        logger::warn("ui boost: a view binding kept facet's wrapper, bindings are set up as usual from now on and "
+                     "facet stays loaded after an unload");
+    }
+    return result;
 }
 
 }
@@ -673,45 +601,45 @@ UiBoost::UiBoost()
              "row, which shows up as dropped frames. Server Lag Fix lets Minecraft set those elements up with fewer "
              "copies, spreads bursts of chat lines over a few frames and skips popup texts that only repeat the one "
              "already on screen. What you see stays the same.") {
-    present("Server Lag Fix", "Visual", "boost", "Fewer frame drops from heavy server UIs.");
+    present("Server Lag Fix", "Utility", "boost", "Fewer frame drops from heavy server UIs.");
     self = this;
     const auto base = reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr));
     auto* nt = reinterpret_cast<IMAGE_NT_HEADERS64*>(base + reinterpret_cast<IMAGE_DOS_HEADER*>(base)->e_lfanew);
     imageStart = base;
     imageEnd = base + nt->OptionalHeader.SizeOfImage;
+    // the copies the callee makes were read on the versions with their own entry
+    const auto s = sigs::stats();
+    trusted = !s.game.empty() && s.game == s.matched;
     const char* name = "UIPropertyBag::registerForPropertyChangedNotification";
     const uintptr_t fn = sigs::address(name);
     if (!fn) {
         logger::warn("ui boost: signature not found, the module stays grey");
         return;
     }
-    installed = hook::install(name, reinterpret_cast<void*>(fn), registerNotification, &original);
-    if (installed) logger::info("ui boost hook installed");
-    hidePopups = setting("hidePopups", false);
+    installed = hook::create(name, reinterpret_cast<void*>(fn), registerNotification, &original);
+    if (installed) logger::info("ui boost hook created");
 #ifdef FACET_PLAYTEST
     QueryPerformanceFrequency(&qpf);
 #endif
     const char* requestName = "UIScene::factoryRequest";
     if (const uintptr_t at = sigs::address(requestName)) {
-        requestsHooked = hook::install(requestName, reinterpret_cast<void*>(at), request, &originalRequest);
-        if (requestsHooked) logger::info("ui boost: popup hook installed");
+        requestsHooked = hook::create(requestName, reinterpret_cast<void*>(at), request, &originalRequest);
+        if (requestsHooked) logger::info("ui boost: popup hook created");
     } else {
         logger::warn("ui boost: no signature for factory requests, popups are built as usual");
     }
-    paceChat = setting("paceChat", true);
     QueryPerformanceFrequency(&chatQpf);
     budgetTicks = chatQpf.QuadPart * 2 / 1000;
-    chatReset = sigs::offset("hud.chatReset");
-    const char* addName = "HudScreenController::addChatMessage";
-    const char* tickName = "HudScreenController::tick";
-    const uintptr_t addAt = sigs::address(addName), tickAt = sigs::address(tickName);
-    if (!addAt || !tickAt) {
-        logger::warn("ui boost: no signature for {}, chat lines are built as usual", addAt ? tickName : addName);
-        return;
+    chatHooked = gamechat::hooked();
+    if (chatHooked) {
+        gamechat::setPacer(paceAddChat, paceHudTick);
+        logger::info("ui boost: chat pacing attached to shared chat hooks");
     }
-    if (!hook::install(tickName, reinterpret_cast<void*>(tickAt), tick, &originalTick)) return;
-    chatHooked = hook::install(addName, reinterpret_cast<void*>(addAt), addChat, &originalAddChat);
-    if (chatHooked) logger::info("ui boost: chat hook installed");
+}
+
+void UiBoost::readSettings() {
+    hidePopups = setting("hidePopups", false);
+    paceChat = setting("paceChat", true);
 }
 
 bool UiBoost::available() const { return installed; }

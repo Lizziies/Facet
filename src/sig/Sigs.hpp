@@ -3,8 +3,16 @@
 #include <cstdint>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace sigs {
+
+struct Result {
+    std::string name;
+    // -1 for a pattern that does not parse
+    int hits = 0;
+    uintptr_t rva = 0;
+};
 
 struct Stats {
     std::string game;
@@ -19,5 +27,9 @@ void load();
 uintptr_t address(std::string_view name);
 int offset(std::string_view name, int fallback = -1);
 Stats stats();
+// true when sigs.json has an entry for this exact Minecraft version
+bool exact();
+// every signature of the picked entry, as load() found it
+std::vector<Result> results();
 
 }

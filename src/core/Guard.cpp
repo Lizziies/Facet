@@ -1,11 +1,14 @@
 #include "Guard.hpp"
+#include "Cost.hpp"
 #include "Log.hpp"
 #include "game/Memory.hpp"
 
 #include <windows.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
+#include <cstring>
 #include <format>
 
 namespace guard {
@@ -21,6 +24,9 @@ static thread_local int timedDepth = 0;
 
 unsigned long long spentTicks() { return spent.load(std::memory_order_relaxed); }
 
+Untimed::Untimed() { timedDepth++; }
+Untimed::~Untimed() { timedDepth--; }
+
 // MSVC refuses __try next to objects with destructors, so the timing is a plain enter/leave pair
 static long long enter() {
     if (timedDepth++) return 0;
@@ -29,17 +35,84 @@ static long long enter() {
     return now.QuadPart;
 }
 
-static void leave(long long start) {
+static void leave(long long start, const char* where) {
     timedDepth--;
     if (!start) return;
     LARGE_INTEGER now;
     QueryPerformanceCounter(&now);
     spent.fetch_add(static_cast<unsigned long long>(now.QuadPart - start), std::memory_order_relaxed);
+    cost::add(where, now.QuadPart - start);
+}
+
+unsigned long long Rest::now() { return GetTickCount64(); }
+
+void Rest::result(const char* where, bool ok) {
+    if (ok) {
+        if (failures_ >= limit) logger::info("{} works again", where);
+        failures_ = 0;
+        return;
+    }
+    if (++failures_ < limit) return;
+    if (failures_ == limit) logger::warn("{} failed {} times in a row and rests, tried again every 5 s", where, limit);
+    retryAt_ = now() + 5000;
+}
+
+struct SiteCount {
+    std::atomic<uint64_t> hash{0};
+    std::atomic<int> hits{0};
+};
+static std::array<SiteCount, 32> siteCounts{};
+
+static uint64_t hashSite(const char* where) {
+    uint64_t h = 0xcbf29ce484222325ull;
+    if (!where) return 1;
+    for (const unsigned char* p = reinterpret_cast<const unsigned char*>(where); *p; ++p) h = (h ^ *p) * 0x100000001b3ull;
+    return h ? h : 1;
 }
 
 void report(const char* where, const char* what) {
     failed = true;
-    if (faults++ < 50) logger::error("fault in {}: {}", where, what);
+    uint64_t h = hashSite(where);
+    int siteHits = -1;
+    for (auto& s : siteCounts) {
+        uint64_t cur = s.hash.load(std::memory_order_acquire);
+        if (cur == h) {
+            siteHits = s.hits.fetch_add(1, std::memory_order_relaxed);
+            break;
+        }
+        if (cur == 0 && s.hash.compare_exchange_strong(cur, h, std::memory_order_acq_rel)) {
+            siteHits = s.hits.fetch_add(1, std::memory_order_relaxed);
+            break;
+        }
+    }
+    if (faults.fetch_add(1, std::memory_order_relaxed) < 128 && (siteHits < 0 || siteHits < 5))
+        logger::error("fault in {}: {}", where ? where : "unknown", what);
+}
+
+struct Fault {
+    DWORD code = 0;
+    uintptr_t at = 0;
+    bool access = false;
+    ULONG_PTR kind = 0, touched = 0;
+
+    void take(const EXCEPTION_RECORD& r) {
+        code = r.ExceptionCode;
+        at = reinterpret_cast<uintptr_t>(r.ExceptionAddress);
+        access = code == EXCEPTION_ACCESS_VIOLATION && r.NumberParameters >= 2;
+        if (access) kind = r.ExceptionInformation[0], touched = r.ExceptionInformation[1];
+    }
+};
+
+static std::string place(uintptr_t at) {
+    if (selfBase && at >= selfBase && at < selfEnd) return std::format("facet+0x{:X}", at - selfBase);
+    if (mem::inImage(at)) return std::format("game+0x{:X}", at - reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr)));
+    return std::format("0x{:X}", at);
+}
+
+static void report(const char* where, const Fault& f) {
+    std::string what = std::format("exception 0x{:08X} at {}", unsigned(f.code), place(f.at));
+    if (f.access) what += std::format(", {} 0x{:X}", f.kind == 0 ? "reading" : f.kind == 1 ? "writing" : "running", f.touched);
+    report(where, what.c_str());
 }
 
 #ifdef _MSC_VER
@@ -47,8 +120,10 @@ static thread_local int guardedDepth = 0;
 
 bool trapping() { return true; }
 
-static int filter(unsigned code, const char* where) {
-    report(where, std::format("exception 0x{:08X}", code).c_str());
+static int filter(const EXCEPTION_POINTERS* info, const char* where) {
+    Fault f;
+    f.take(*info->ExceptionRecord);
+    report(where, f);
     return EXCEPTION_EXECUTE_HANDLER;
 }
 
@@ -61,13 +136,13 @@ bool run(const char* where, void (*fn)(void*), void* ctx) {
     guardedDepth++;
     __try {
         fn(ctx);
-    } __except (filter(GetExceptionCode(), where)) {
+    } __except (filter(GetExceptionInformation(), where)) {
         ok = false;
     }
     guardedDepth--;
     ok = ok && !failed;
     failed = outer;
-    leave(start);
+    leave(start, where);
     return ok;
 }
 #else
@@ -78,6 +153,7 @@ bool run(const char* where, void (*fn)(void*), void* ctx) {
 struct Trap {
     void* buf[5];
     Trap* prev;
+    Fault* out;
     DWORD code;
 };
 
@@ -108,6 +184,7 @@ static LONG CALLBACK catcher(EXCEPTION_POINTERS* info) {
     if (!t || !recoverable(code)) return EXCEPTION_CONTINUE_SEARCH;
     TlsSetValue(slot, t->prev);
     t->code = code;
+    if (t->out) t->out->take(*info->ExceptionRecord);
     // continue in escape(t) on fresh stack below the faulting frame, as if it had been called (rsp + 8 aligned)
     auto* c = info->ContextRecord;
     c->Rsp = ((c->Rsp - 0x400) & ~DWORD64(15)) - 8;
@@ -130,7 +207,7 @@ static void removeTrap() {
     }
 }
 
-__attribute__((noinline)) DWORD attempt(void (*fn)(void*), void* ctx) {
+__attribute__((noinline)) static DWORD attempt(void (*fn)(void*), void* ctx, Fault* out) {
     if (!trapHandle || slot == TLS_OUT_OF_INDEXES) {
         fn(ctx);
         return 0;
@@ -140,6 +217,7 @@ __attribute__((noinline)) DWORD attempt(void (*fn)(void*), void* ctx) {
         ~ActiveScope() { activeTraps.fetch_sub(1, std::memory_order_relaxed); }
     } active;
     Trap t{};
+    t.out = out;
     t.prev = static_cast<Trap*>(TlsGetValue(slot));
     if (__builtin_setjmp(t.buf)) return t.code ? t.code : 1;
     struct Restore {
@@ -153,17 +231,20 @@ __attribute__((noinline)) DWORD attempt(void (*fn)(void*), void* ctx) {
     return 0;
 }
 
+DWORD attempt(void (*fn)(void*), void* ctx) { return attempt(fn, ctx, nullptr); }
+
 bool trapping() { return trapHandle != nullptr; }
 
 bool run(const char* where, void (*fn)(void*), void* ctx) {
     const long long start = enter();
     bool outer = failed;
     failed = false;
-    DWORD code = attempt(fn, ctx);
-    if (code) report(where, std::format("exception 0x{:08X}", unsigned(code)).c_str());
+    Fault fault;
+    DWORD code = attempt(fn, ctx, &fault);
+    if (code) report(where, fault);
     bool ok = !code && !failed;
     failed = outer;
-    leave(start);
+    leave(start, where);
     return ok;
 }
 #endif

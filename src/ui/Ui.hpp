@@ -18,6 +18,8 @@ void shutdown();
 bool wantsFrame();
 
 bool menuOpen();
+// how often the menu was opened
+unsigned timesOpened();
 // the menu takes mouse and keyboard; false again the moment it starts closing
 bool capturing();
 // true while an ImGui text input field is focused

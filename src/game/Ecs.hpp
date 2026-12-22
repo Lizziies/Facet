@@ -45,6 +45,32 @@ inline uintptr_t pool(const Layout& l, uintptr_t reg, uint32_t hash) {
     return 0;
 }
 
+// The packed vector contains live IDs up to end, then unused capacity. Invalid offsets fail closed.
+struct Packed {
+    uintptr_t begin = 0;
+    size_t count = 0;
+};
+
+inline Packed packed(uintptr_t pool, int offset) {
+    if (!pool || offset < 0) return {};
+    uintptr_t v[3]{};
+    if (!mem::read(pool + uintptr_t(offset), v) || !v[0] || v[1] < v[0] || v[2] < v[1] ||
+        ((v[0] | v[1] | v[2]) & 3) || (v[1] - v[0]) / 4 > 0x40000) return {};
+    return {v[0], (v[1] - v[0]) / 4};
+}
+
+inline bool contains(const Layout& l, uintptr_t pool, uint32_t id) {
+    if (!pool || !l.ok()) return false;
+    uint32_t entity = id & 0x3ffff;
+    uintptr_t s0 = mem::pointer(pool + l.sparse), s1 = mem::pointer(pool + l.sparse + 8);
+    size_t page = entity / uint32_t(l.sparsePage);
+    if (!s0 || s1 < s0 || page >= (s1 - s0) / 8) return false;
+    uintptr_t sparse = mem::pointer(s0 + page * 8);
+    if (!sparse) return false;
+    uint32_t entry = mem::get<uint32_t>(sparse + (entity % uint32_t(l.sparsePage)) * 4, ~0u);
+    return (entry ^ (id & 0xfffc0000u)) <= 0x3fffeu;
+}
+
 inline uintptr_t component(const Layout& l, uintptr_t pool, uint32_t id, int stride) {
     if (!pool || stride <= 0 || !l.ok()) return 0;
     uint32_t entity = id & 0x3ffff;

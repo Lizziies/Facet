@@ -1,6 +1,7 @@
 #include "Inject.hpp"
 
 #include <aclapi.h>
+#include <psapi.h>
 #include <sddl.h>
 #include <tlhelp32.h>
 
@@ -20,36 +21,24 @@ std::wstring lower(std::wstring s) {
     return s;
 }
 
-// the other names are guesses from the clients' download pages; OderSo is also matched by its dll name below
+// Flarial's launcher injects Flarial.Client.Release.dll (or .Beta.dll); the other names are guesses from the clients'
+// download pages; OderSo is also matched by its dll name below
 struct Known {
     const char* name;
     const wchar_t* needle;
 };
 constexpr Known known[] = {{"OderSo", L"oderso"}, {"Flarial", L"flarial"}, {"Latite", L"latite"}, {"Onix", L"onix"}, {"Horion", L"horion"}};
 
-struct Processes {
-    DWORD game = 0;
-    // clients whose launcher or injector is running
-    std::vector<std::string> tools;
-};
-
-Processes processes() {
-    Processes found;
+DWORD gamePid() {
+    DWORD pid = 0;
     HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-    if (snap == INVALID_HANDLE_VALUE) return found;
+    if (snap == INVALID_HANDLE_VALUE) return pid;
     PROCESSENTRY32W e{};
     e.dwSize = sizeof(e);
-    for (BOOL ok = Process32FirstW(snap, &e); ok; ok = Process32NextW(snap, &e)) {
-        if (_wcsicmp(e.szExeFile, L"Minecraft.Windows.exe") == 0) {
-            if (!found.game) found.game = e.th32ProcessID;
-            continue;
-        }
-        std::wstring exe = lower(e.szExeFile);
-        for (auto& k : known)
-            if (exe.find(k.needle) != exe.npos && std::ranges::find(found.tools, k.name) == found.tools.end()) found.tools.push_back(k.name);
-    }
+    for (BOOL ok = Process32FirstW(snap, &e); ok && !pid; ok = Process32NextW(snap, &e))
+        if (_wcsicmp(e.szExeFile, L"Minecraft.Windows.exe") == 0) pid = e.th32ProcessID;
     CloseHandle(snap);
-    return found;
+    return pid;
 }
 
 bool hasWindow(DWORD pid) {
@@ -74,20 +63,9 @@ struct Modules {
     std::vector<std::wstring> names;
     // FNV-1a over the names in load order, changes whenever a dll comes or goes
     size_t hash = 0;
-    // a system dll loaded from outside the Windows folder: how OderSo and similar loaders get into the game
-    bool proxy = false;
 };
 
-bool proxyName(std::wstring_view m) { return m == L"dxgi.dll" || m == L"d3d11.dll" || m == L"dinput8.dll" || m == L"winmm.dll" || m == L"version.dll"; }
-
-std::wstring windowsDir() {
-    wchar_t dir[MAX_PATH]{};
-    GetWindowsDirectoryW(dir, MAX_PATH);
-    return lower(dir);
-}
-
 std::optional<Modules> modules(DWORD pid, bool& denied) {
-    static const std::wstring windows = windowsDir();
     denied = false;
     Modules mods;
     mods.hash = 14695981039346656037ull;
@@ -111,7 +89,6 @@ std::optional<Modules> modules(DWORD pid, bool& denied) {
         auto& name = mods.names.emplace_back(lower(m.szModule));
         for (wchar_t c : name) mods.hash = (mods.hash ^ size_t(c)) * 1099511628211ull;
         mods.hash = (mods.hash ^ size_t('/')) * 1099511628211ull;
-        if (proxyName(name) && !windows.empty() && !lower(m.szExePath).starts_with(windows)) mods.proxy = true;
     }
     CloseHandle(snap);
     return mods;
@@ -127,6 +104,16 @@ std::vector<std::string> clients(const std::vector<std::wstring>& mods) {
                 break;
             }
     return found;
+}
+
+// Flarial makes a message-only window of this class once it has hooked the game; its own launcher looks for it too
+bool flarialReady(DWORD pid) {
+    for (HWND w = FindWindowExW(HWND_MESSAGE, nullptr, L"Flarial Client", nullptr); w; w = FindWindowExW(HWND_MESSAGE, w, L"Flarial Client", nullptr)) {
+        DWORD owner = 0;
+        GetWindowThreadProcessId(w, &owner);
+        if (owner == pid) return true;
+    }
+    return false;
 }
 
 bool hasFacet(const std::vector<std::wstring>& mods) {
@@ -167,8 +154,7 @@ std::string fileVersion(DWORD pid) {
 }
 
 std::optional<Game> scan() {
-    auto running = processes();
-    DWORD pid = running.game;
+    DWORD pid = gamePid();
     if (!pid) return std::nullopt;
     static DWORD versionPid = 0;
     static std::string version;
@@ -189,15 +175,32 @@ std::optional<Game> scan() {
         return g;
     }
     g.clients = clients(mods->names);
+    if (std::ranges::find(g.clients, "Flarial") != g.clients.end() && !flarialReady(pid)) g.starting.push_back("Flarial");
     g.facet = g.facet || hasFacet(mods->names);
     g.modules = mods->hash;
-    for (auto& t : running.tools)
-        if (std::ranges::find(g.clients, t) == g.clients.end()) {
-            g.pending = t;
-            break;
-        }
-    if (g.pending.empty() && mods->proxy && g.clients.empty()) g.pending = "client";
     return g;
+}
+
+std::optional<Activity> activity(DWORD pid) {
+    HANDLE p = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!p) return std::nullopt;
+    auto join = [](FILETIME f) { return (uint64_t(f.dwHighDateTime) << 32) | f.dwLowDateTime; };
+    FILETIME created{}, exited{}, kernel{}, user{}, now{};
+    IO_COUNTERS io{};
+    PROCESS_MEMORY_COUNTERS_EX mem{};
+    mem.cb = sizeof(mem);
+    bool ok = GetProcessTimes(p, &created, &exited, &kernel, &user) && GetProcessIoCounters(p, &io) &&
+              GetProcessMemoryInfo(p, reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&mem), sizeof(mem));
+    CloseHandle(p);
+    // Wine answers with zeros for another process, which would look like a game that is never busy
+    if (!ok || !mem.PrivateUsage) return std::nullopt;
+    GetSystemTimeAsFileTime(&now);
+    Activity a;
+    a.io = io.ReadTransferCount + io.WriteTransferCount;
+    a.cpu = join(kernel) + join(user);
+    a.age = join(now) > join(created) ? join(now) - join(created) : 0;
+    a.committed = mem.PrivateUsage;
+    return a;
 }
 
 bool alive(DWORD pid) {

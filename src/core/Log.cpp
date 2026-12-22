@@ -22,6 +22,7 @@ static std::vector<std::string> pending, batch;
 static std::atomic<bool> accepting{false};
 static std::atomic<unsigned> dropped{0};
 static thread_local bool busy = false;
+static std::atomic<void (*)(std::string_view)> watcher{nullptr};
 
 struct Reset {
     ~Reset() { busy = false; }
@@ -30,7 +31,10 @@ struct Reset {
 void open() {
     auto dir = paths::root();
     std::error_code ec;
-    std::filesystem::rename(dir / L"latest.log", dir / L"previous.log", ec);
+    // a crash is often followed by a restart or two before anyone looks, so the last five sessions stay
+    auto older = [&](int n) { return dir / (n == 1 ? std::wstring(L"previous.log") : std::format(L"previous-{}.log", n)); };
+    for (int n = 5; n > 1; n--) std::filesystem::rename(older(n - 1), older(n), ec);
+    std::filesystem::rename(dir / L"latest.log", older(1), ec);
     file.open(dir / L"latest.log", std::ios::out | std::ios::trunc);
     pending.reserve(maxPending);
     batch.reserve(maxPending);
@@ -47,9 +51,11 @@ void flush() {
     }
     const auto lost = dropped.exchange(0, std::memory_order_relaxed);
     if (batch.empty() && !lost) return;
+    const auto seen = watcher.load(std::memory_order_acquire);
     for (const auto& line : batch) {
         if (file.is_open()) file << line;
         OutputDebugStringA(line.c_str());
+        if (seen) seen(line);
     }
     if (lost) {
         auto line = std::format("[warn] {} log messages dropped to avoid blocking gameplay\n", lost);
@@ -88,6 +94,8 @@ void write(std::string_view level, std::string_view msg) {
     }
     pending.push_back(std::move(line));
 }
+
+void watch(void (*fn)(std::string_view)) { watcher.store(fn, std::memory_order_release); }
 
 std::string narrow(std::wstring_view w) {
     if (w.empty()) return {};

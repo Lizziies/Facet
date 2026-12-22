@@ -11,10 +11,13 @@
 namespace config {
 
 void load();
+// config.json was there when Facet loaded, so this is not the first start
+bool existed();
 void save();
 // saves at most once a second, after something changed
 void tick();
 void touch();
+void flushSnapshot(bool force = false);
 
 nlohmann::json& module(const std::string& name);
 nlohmann::json& root();

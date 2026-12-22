@@ -20,8 +20,11 @@ bool attackHooked();
 void onAttack(std::function<void(const Ref&)> listener);
 
 bool isCrystal(const Ref& e);
-// the middle of the entity's box in world coordinates
+bool isPlayer(const Ref& e);
+// the middle of the entity's box in world coordinates, also for a crystal Crystal Optimizer moved away
 bool center(const Ref& e, float out[3]);
+// the entity's box as it is now: lowest x, y, z, then highest x, y, z
+bool box(const Ref& e, float out[6]);
 // end crystals the player struck that the game still holds: they are moved out of sight and reach on this
 // client only until the server removes them, or put back when it doesn't; game thread only (attack listeners)
 bool hide(const Ref& e, int ms);

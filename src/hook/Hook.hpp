@@ -2,6 +2,7 @@
 
 #include <initializer_list>
 #include <string>
+#include <vector>
 
 namespace hook {
 
@@ -37,11 +38,22 @@ Spec spec(const char* name, void* target, T* detour, T** original) {
 
 // several hooks behind one thread freeze instead of one each; returns how many are in
 int installAll(std::initializer_list<Spec> specs);
+int installAll(const std::vector<Spec>& specs);
 
 void remove(void* target);
 
 bool enableAll();
 void disableAll();
+
+struct Record {
+    std::string name;
+    void* target = nullptr;
+    bool in = false;
+    // MinHook's status when the hook could not be made or enabled, "removed" when it was taken out again
+    std::string error;
+};
+// every hook Facet tried to make, in order
+std::vector<Record> records();
 
 // Every detour holds one for its whole run, the call to the original included, so unload can wait until no
 // thread is inside Facet before the dll goes away.

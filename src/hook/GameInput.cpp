@@ -1,10 +1,12 @@
 #include "GameInput.hpp"
+#include "Movement.hpp"
 #include "Frames.hpp"
 #include "Hook.hpp"
 #include "Input.hpp"
 #include "core/Client.hpp"
 #include "core/Guard.hpp"
 #include "core/Log.hpp"
+#include "game/Camera.hpp"
 #include "modules/FovMotion.hpp"
 #include "ui/Ui.hpp"
 
@@ -13,6 +15,7 @@
 #include <array>
 #include <atomic>
 #include <bitset>
+#include <cmath>
 #include <cstring>
 #include <mutex>
 #include <string>
@@ -80,7 +83,11 @@ std::array<Known, 16> known{};
 std::atomic<int> knownCount{0};
 std::array<void*, maxHooks> originals{};
 std::array<void*, maxHooks> targets{};
+// Layout of the reading object behind each hooked slot. Stored at install time so a reading instance whose
+// vtable address differs from the one studied at attach still scales and filters instead of aborting.
+std::array<const Layout*, maxHooks> slotLayout{};
 int hookCount = 0;
+std::atomic<ULONGLONG> lastKeyReadAt{0};
 thread_local int depth = 0;
 
 struct Nest {
@@ -89,15 +96,6 @@ struct Nest {
 };
 
 ULONG release(void* o) { return reinterpret_cast<RefFn>(hook::vfunc(o, 2))(o); }
-
-const Known* knownOf(void* self) {
-    if (!self) return nullptr;
-    void** vt = *static_cast<void***>(self);
-    int n = knownCount.load(std::memory_order_acquire);
-    for (int i = 0; i < n; i++)
-        if (known[i].vtable == vt) return &known[i];
-    return nullptr;
-}
 
 std::mutex keyLock;
 std::bitset<256> stale;
@@ -131,34 +129,101 @@ uint32_t dropMenuKey(KeyState* keys, uint32_t n) {
 }
 
 // Keys still held when the menu closes stay hidden until they are let go, or the game would see half a press.
+// Also updates live key bitset for Keystrokes and applies Null Movement (SOCD) and Inventory Lock key filtering.
+uint8_t keyVk(const KeyState& k) {
+    if (k.virtualKey) return k.virtualKey;
+    UINT vk = k.scanCode ? MapVirtualKeyW(k.scanCode, MAPVK_VSC_TO_VK) : 0;
+    return vk < 256 ? uint8_t(vk) : 0;
+}
+
 uint32_t filter(KeyState* keys, uint32_t n) {
     std::scoped_lock g(keyLock);
+    // Track live pressed keys for zero-overhead Keystrokes HUD
+    static std::bitset<256> prevLive;
+    std::bitset<256> rawNow;
+    for (uint32_t i = 0; i < n; i++) rawNow.set(keyVk(keys[i]));
+    std::bitset<256> diff = rawNow ^ prevLive;
+    if (diff.any()) {
+        for (int vk = 0; vk < 256; vk++)
+            if (diff.test(size_t(vk))) input::setLiveKey(vk, rawNow.test(size_t(vk)));
+        prevLive = rawNow;
+    }
+
     if (ui::capturing()) {
         keysBlocked = true;
         keyFilterActive.store(true, std::memory_order_release);
         return 0;
     }
     n = dropMenuKey(keys, n);
+
+    // Null Movement (SOCD): update priority on real key transitions and keep single-key state aligned.
+    static movement::Axis horizontal, vertical;
+    if (input::nullMovementOn() && input::gameMouse() && !input::nullMovementPausedNow()) {
+
+        const bool neutral = input::nullMovementMode() == 1;
+        const bool aDown = rawNow.test('A'), dDown = rawNow.test('D');
+        const bool wDown = rawNow.test('W'), sDown = rawNow.test('S');
+        const bool adBoth = input::nullMovementAd() && aDown && dDown;
+        const bool wsBoth = input::nullMovementWs() && wDown && sDown;
+        int stripX = neutral ? 0 : horizontal.suppress(aDown, dDown, 'A', 'D', input::latestMovementKey(true));
+        int stripY = neutral ? 0 : vertical.suppress(wDown, sDown, 'W', 'S', input::latestMovementKey(false));
+        if (!input::nullMovementAd()) stripX = 0;
+        if (!input::nullMovementWs()) stripY = 0;
+        if (neutral) horizontal = vertical = {};
+        if (stripX || stripY || (neutral && (adBoth || wsBoth))) {
+            const auto before = n;
+            uint32_t w = 0;
+            for (uint32_t i = 0; i < n; i++) {
+                uint8_t vk = keyVk(keys[i]);
+                if (neutral && adBoth && (vk == 'A' || vk == 'D')) continue;
+                if (neutral && wsBoth && (vk == 'W' || vk == 'S')) continue;
+                if ((stripX && vk == stripX) || (stripY && vk == stripY)) continue;
+                keys[w++] = keys[i];
+            }
+            n = w;
+            if (n < before) {
+                if (adBoth) input::reportMovement(true);
+                if (wsBoth) input::reportMovement(false);
+            }
+        }
+    } else {
+        horizontal = vertical = {};
+    }
+
+    // Inventory Lock (Drop Lock Q + Container Hotbar 1-9 Lock)
+    if (input::hasKeyFilters()) {
+        uint32_t w = 0;
+        for (uint32_t i = 0; i < n; i++)
+            if (!input::shouldBlockKey(keyVk(keys[i]))) keys[w++] = keys[i];
+        n = w;
+    }
+
     std::bitset<256> present;
-    for (uint32_t i = 0; i < n; i++) present.set(keys[i].virtualKey);
+    for (uint32_t i = 0; i < n; i++) present.set(keyVk(keys[i]));
+    static bool toldFreeLookWalk = false;
+    if (!toldFreeLookWalk && camera::freeLooking() && (present.test('W') || present.test('A') || present.test('S') || present.test('D'))) {
+        toldFreeLookWalk = true;
+        logger::info("freelook: movement keys reach the game while looking around");
+    }
     if (keysBlocked) {
         keysBlocked = false;
         stale = present;
     }
     stale &= present;
     if (stale.none()) {
-        keyFilterActive.store(false, std::memory_order_release);
+        keyFilterActive.store(input::hasKeyFilters(), std::memory_order_release);
         return n;
     }
     uint32_t w = 0;
     for (uint32_t i = 0; i < n; i++)
-        if (!stale[keys[i].virtualKey]) keys[w++] = keys[i];
+        if (!stale[keyVk(keys[i])]) keys[w++] = keys[i];
     return w;
 }
 
 uint32_t onKeys(int slot, void* self, uint32_t max, KeyState* out) {
     auto original = reinterpret_cast<KeysFn>(originals[slot]);
     if (depth || !out || !self) return original(self, max, out);
+    lastKeyReadAt.store(GetTickCount64(), std::memory_order_relaxed);
     Nest nest;
     uint32_t result = 0;
     bool ok = guard::call("gameinput keys", [&] {
@@ -174,20 +239,26 @@ uint32_t onKeys(int slot, void* self, uint32_t max, KeyState* out) {
 uint32_t onCount(int slot, void* self) {
     auto original = reinterpret_cast<CountFn>(originals[slot]);
     if (depth || !self) return original(self);
-    if (!ui::capturing() && !keyFilterActive.load(std::memory_order_acquire)) {
+    lastKeyReadAt.store(GetTickCount64(), std::memory_order_relaxed);
+    if (!ui::capturing() && !keyFilterActive.load(std::memory_order_acquire) && !input::hasKeyFilters()) {
         uint32_t rawCount = original(self);
-        if (rawCount == 0) return 0;
+        if (rawCount == 0) {
+            // Ensure live keys clear cleanly when all keys are released
+            KeyState empty[1]{};
+            filter(empty, 0);
+            return 0;
+        }
     }
     Nest nest;
     uint32_t result = 0;
     bool ok = guard::call("gameinput count", [&] {
-        const Known* k = knownOf(self);
-        if (!k) {
+        const Layout* layout = slotLayout[slot];
+        if (!layout) {
             result = original(self);
             return;
         }
         KeyState keys[maxKeys];
-        auto read = reinterpret_cast<KeysFn>(hook::vfunc(self, k->layout->keys));
+        auto read = reinterpret_cast<KeysFn>(hook::vfunc(self, layout->keys));
         uint32_t n = std::min<uint32_t>(read(self, maxKeys, keys), maxKeys);
         result = filter(keys, n);
     });
@@ -203,6 +274,7 @@ struct Track {
     void* device = nullptr;
     bool primed = false, blockedBefore = false;
     int64_t shown[4]{}, raw[4]{};
+    double remX = 0.0, remY = 0.0;
     uint32_t staleButtons = 0;
 };
 
@@ -222,9 +294,9 @@ bool settled() {
     return true;
 }
 
-void* deviceOf(void* reading, const Known* k) {
+void* deviceOf(void* reading, const Layout* layout) {
     void* device = nullptr;
-    reinterpret_cast<DeviceFn>(hook::vfunc(reading, k->layout->device))(reading, &device);
+    reinterpret_cast<DeviceFn>(hook::vfunc(reading, layout->device))(reading, &device);
     // only the address is kept, as a key; GameInput holds the device for as long as it is connected
     if (device) release(device);
     return device;
@@ -261,11 +333,24 @@ bool onMouse(int slot, void* self, uint8_t* state) {
     bool blocked = ui::capturing();
     bool hold = !blocked && input::holdingUse();
     bool lock = !blocked && input::guardingClicks();
-    bool observe = !blocked && fov::tracking.load(std::memory_order_relaxed);
-    if (!observe && !blocked && !hold && !lock && !adjusting.load(std::memory_order_acquire)) return stamped(original(self, state));
+    bool playing = !blocked && input::gameMouse();
+    float flX = 1.f, flY = 1.f;
+    bool fl = playing && camera::freeLookScale(flX, flY);
+    bool zw = playing && input::zoomWheelActive();
+    float mScale = playing ? (camera::turnDeltaObserved() ? (camera::bowUsesTurn() ? 1.f : input::bowScale()) : input::mouseScale()) : 1.f;
+    bool scaleActive = std::fabs(mScale - 1.f) > 0.001f;
+    bool observe = !blocked && fov::tracking.load(std::memory_order_relaxed) && client::facetFeel();
     Nest nest;
     bool ok = stamped(original(self, state));
     if (!ok || !state) return ok;
+    // Update live mouse buttons for Keystrokes & Block Hit (3 atomic stores, zero locks)
+    {
+        uint32_t bmask = *reinterpret_cast<const uint32_t*>(state);
+        input::setLiveMouse(0, (bmask & leftButton) != 0);
+        input::setLiveMouse(1, (bmask & rightButton) != 0);
+        input::setLiveMouse(2, (bmask & 4u) != 0);
+    }
+    if (!observe && !blocked && !hold && !lock && !fl && !zw && !scaleActive && !adjusting.load(std::memory_order_acquire)) return ok;
     guard::call("gameinput mouse", [&] {
         // Smooth FOV only reads the motion counters; the reading itself stays as it is
         if (observe) {
@@ -281,25 +366,26 @@ bool onMouse(int slot, void* self, uint8_t* state) {
             if (!(buttons & bit)) input::releaseClick(b);
             else if (input::swallowClick(b)) buttons &= ~bit;
         }
-        if (!blocked && !adjusting.load(std::memory_order_acquire)) return;
-        const Known* k = knownOf(self);
-        if (!k) return;
-        void* device = deviceOf(self, k);
+        if (!blocked && !fl && !zw && !scaleActive && !adjusting.load(std::memory_order_acquire)) return;
+        const Layout* layout = slotLayout[slot];
+        if (!layout) return;
+        void* device = deviceOf(self, layout);
         // read caller memory before taking mouseLock so a fault never skips unlocking
         uint32_t curButtons = *reinterpret_cast<uint32_t*>(state);
         int64_t curV[4] = {
             *reinterpret_cast<int64_t*>(state + 8),
             *reinterpret_cast<int64_t*>(state + 16),
-            *reinterpret_cast<int64_t*>(state + k->layout->wheel),
-            *reinterpret_cast<int64_t*>(state + k->layout->wheel + 8),
+            *reinterpret_cast<int64_t*>(state + layout->wheel),
+            *reinterpret_cast<int64_t*>(state + layout->wheel + 8),
         };
         // on the game's own screens the mouse does not turn the camera, so the menu's share can go there unseen
-        bool screenReady = !blocked && input::gameScreen();
+        bool screenReady = !blocked && !fl && !zw && !scaleActive && input::gameScreen();
         uint32_t outButtons = curButtons;
         int64_t outV[4]{};
+        float zwNotch = 0.f;
         {
             std::scoped_lock g(mouseLock);
-            if (blocked) adjusting = true;
+            if (blocked || fl || zw || scaleActive) adjusting = true;
             bool settle = screenReady && hasOffsetLocked();
             if (settle) {
                 for (auto& each : tracks) each = Track{};
@@ -312,12 +398,46 @@ bool onMouse(int slot, void* self, uint8_t* state) {
                     t.primed = true;
                     for (int i = 0; i < 4; i++) t.shown[i] = t.raw[i] = curV[i];
                 }
+                int64_t d[4]{};
                 for (int i = 0; i < 4; i++) {
-                    int64_t delta = curV[i] - t.raw[i];
+                    d[i] = curV[i] - t.raw[i];
                     t.raw[i] = curV[i];
-                    if (!blocked) t.shown[i] += delta;
-                    outV[i] = t.shown[i];
                 }
+                if (!blocked) {
+                    if (fl) {
+                        // FreeLook's own sensitivity and inverted axes; the game still turns the camera
+                        double sx = double(d[0]) * double(flX) + t.remX;
+                        double sy = double(d[1]) * double(flY) + t.remY;
+                        int64_t ix = int64_t(std::trunc(sx)), iy = int64_t(std::trunc(sy));
+                        t.remX = sx - double(ix);
+                        t.remY = sy - double(iy);
+                        t.shown[0] += ix;
+                        t.shown[1] += iy;
+                    } else if (scaleActive) {
+                        if (d[0] || d[1]) {
+                            camera::noteDeviceScale();
+                            camera::reportBowMotion("GameInput");
+                        }
+                        double sx = double(d[0]) * double(mScale) + t.remX;
+                        double sy = double(d[1]) * double(mScale) + t.remY;
+                        int64_t ix = int64_t(std::trunc(sx)), iy = int64_t(std::trunc(sy));
+                        t.remX = sx - double(ix);
+                        t.remY = sy - double(iy);
+                        t.shown[0] += ix;
+                        t.shown[1] += iy;
+                    } else {
+                        t.remX = t.remY = 0.0;
+                        t.shown[0] += d[0];
+                        t.shown[1] += d[1];
+                    }
+                    if (zw) {
+                        zwNotch = float(d[3]) / 120.f;
+                    } else {
+                        t.shown[3] += d[3];
+                    }
+                    t.shown[2] += d[2];
+                }
+                for (int i = 0; i < 4; i++) outV[i] = t.shown[i];
                 if (blocked) {
                     t.blockedBefore = true;
                     outButtons = 0;
@@ -328,7 +448,7 @@ bool onMouse(int slot, void* self, uint8_t* state) {
                     }
                     t.staleButtons &= curButtons;
                     outButtons = curButtons & ~t.staleButtons;
-                    if (settled()) {
+                    if (!fl && !zw && !scaleActive && settled()) {
                         // fresh tracks next time, primed at the reading the menu opens on, so that moment shows no jump
                         for (auto& each : tracks) each = Track{};
                         adjusting = false;
@@ -336,11 +456,12 @@ bool onMouse(int slot, void* self, uint8_t* state) {
                 }
             }
         }
+        if (zwNotch != 0.f) input::fireZoomWheel(zwNotch);
         *reinterpret_cast<uint32_t*>(state) = outButtons;
         *reinterpret_cast<int64_t*>(state + 8) = outV[0];
         *reinterpret_cast<int64_t*>(state + 16) = outV[1];
-        *reinterpret_cast<int64_t*>(state + k->layout->wheel) = outV[2];
-        *reinterpret_cast<int64_t*>(state + k->layout->wheel + 8) = outV[3];
+        *reinterpret_cast<int64_t*>(state + layout->wheel) = outV[2];
+        *reinterpret_cast<int64_t*>(state + layout->wheel + 8) = outV[3];
     });
     return ok;
 }
@@ -373,15 +494,20 @@ std::array<void*, 3 * maxHooks> detourTable(std::integer_sequence<int, N...>) {
 
 const auto detours = detourTable(std::make_integer_sequence<int, maxHooks>{});
 
-bool hookOnce(void* target, Role role, const char* api) {
+std::array<std::string, maxHooks> hookNames;
+std::vector<hook::Spec> pending;
+
+// queued and enabled together in attach(): one by one, each enable froze the game's threads for about 30 ms
+bool hookOnce(void* target, Role role, const char* api, const Layout* layout) {
     for (int i = 0; i < hookCount; i++)
         if (targets[i] == target) return true;
     if (!target || hookCount >= maxHooks) return false;
     int slot = hookCount;
     static const char* names[] = {"GetKeyCount", "GetKeyState", "GetMouseState"};
-    std::string name = std::string("GameInput ") + api + " " + names[role];
-    if (!hook::install(name.c_str(), target, detours[role * maxHooks + slot], &originals[slot])) return false;
+    hookNames[slot] = std::string("GameInput ") + api + " " + names[role];
+    pending.push_back({hookNames[slot].c_str(), target, detours[role * maxHooks + slot], &originals[slot]});
     targets[slot] = target;
+    slotLayout[slot] = layout;
     hookCount++;
     return true;
 }
@@ -402,9 +528,9 @@ bool study(void* gi, unsigned kind, const Api& api) {
             const Layout& l = *api.layout;
             known[n] = {vt, api.layout};
             knownCount.store(n + 1, std::memory_order_release);
-            bool a = hookOnce(vt[l.count], RoleCount, api.name);
-            bool b = hookOnce(vt[l.keys], RoleKeys, api.name);
-            bool c = hookOnce(vt[l.mouse], RoleMouse, api.name);
+            bool a = hookOnce(vt[l.count], RoleCount, api.name, api.layout);
+            bool b = hookOnce(vt[l.keys], RoleKeys, api.name, api.layout);
+            bool c = hookOnce(vt[l.mouse], RoleMouse, api.name, api.layout);
             ok = a && b && c;
         }
         release(reading);
@@ -438,6 +564,10 @@ bool attach() {
             release(gi);
         }
         if (root) release(root);
+        const size_t queued = pending.size();
+        const int in = queued ? hook::installAll(pending) : 0;
+        pending.clear();
+        if (in < int(queued)) logger::warn("gameinput: only {} of {} hooks could be enabled", in, queued);
         if (!keyboard || !mouse) return;
         logger::info("gameinput: {} hooks, the menu blocks keyboard and mouse", hookCount);
         attached = true;
@@ -465,6 +595,11 @@ void tick() {
 }
 
 bool active() { return phase == Phase::Hooked; }
+
+bool keyPathActive() {
+    ULONGLONG at = lastKeyReadAt.load(std::memory_order_relaxed);
+    return at && GetTickCount64() - at <= 2000;
+}
 
 bool offset() {
     std::scoped_lock g(mouseLock);

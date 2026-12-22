@@ -24,6 +24,9 @@ ALLOWED_HIDDEN = {
     ".gitignore",
     ".gitleaks.toml",
     ".github/workflows/release.yml",
+    ".github/ISSUE_TEMPLATE/bug.yml",
+    ".github/ISSUE_TEMPLATE/idea.yml",
+    ".github/ISSUE_TEMPLATE/config.yml",
 }
 
 THIRD_PARTY_PREFIXES = ("lib/",)

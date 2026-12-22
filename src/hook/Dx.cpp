@@ -1,5 +1,7 @@
 #include "Dx.hpp"
 #include "Frames.hpp"
+#include "Input.hpp"
+#include "PostFx.hpp"
 #include "Stalls.hpp"
 #include "Hook.hpp"
 #include "core/Client.hpp"
@@ -64,9 +66,10 @@ struct Buffer {
     ID3D11RenderTargetView* rtv = nullptr;
 };
 static std::vector<Buffer> buffers;
-static std::atomic<ImageHook> imageHook{nullptr};
+static std::array<std::atomic<ImageHook>, 16> imageHooks{};
+static std::array<std::atomic<ImageHook>, 8> postImageHooks{};
 static std::mutex resetLock;
-static std::array<void (*)(), 8> resetHooks{};
+static std::array<void (*)(), 32> resetHooks{};
 static int resetHookCount = 0;
 static ID3D11RenderTargetView* rtv11 = nullptr;
 
@@ -81,8 +84,18 @@ static double since(LARGE_INTEGER start) {
     return double(now.QuadPart - start.QuadPart) * 1000.0 / double(qpf.QuadPart);
 }
 
+static void showImage(ID3D11Device* dev, ID3D11DeviceContext* context, ID3D11Resource* back) {
+    for (auto& slot : imageHooks)
+        if (auto hook = slot.load()) guard::call("image hook", [&] { hook(dev, context, back); });
+}
+
+static void showPostImage(ID3D11Device* dev, ID3D11DeviceContext* context, ID3D11Resource* back) {
+    for (auto& slot : postImageHooks)
+        if (auto hook = slot.load()) guard::call("post image hook", [&] { hook(dev, context, back); });
+}
+
 static void notifyDeviceLost() {
-    std::array<void (*)(), 8> copy{};
+    std::array<void (*)(), 32> copy{};
     int count = 0;
     {
         std::scoped_lock g(resetLock);
@@ -154,7 +167,8 @@ static ID3D12CommandQueue* findQueue(IDXGISwapChain* sc, ID3D12Device* d12) {
     static int noOwn = 0, wrongDevice = 0;
     ID3D12CommandQueue* q = nullptr;
     if (SUCCEEDED(sc->GetDevice(IID_PPV_ARGS(&q))) && q) return q;
-    once(noOwn, "swapchain gives no queue, waiting for the game's direct queue");
+    // the usual case next to another client, so it is no warning
+    if (!std::exchange(noOwn, 1)) logger::info("renderer: the swapchain is wrapped by another overlay, taking the game's own direct queue");
     q = seenQueue.load();
     if (!q) return nullptr;
     ID3D12Device* dev = nullptr;
@@ -320,7 +334,9 @@ static void adopt(IDXGISwapChain* sc) {
 // A new device for the same window (device removed, a graphics mode switch): everything made on the old one is let
 // go, and setup runs again on the next frame instead of the overlay staying off for good.
 static void rebuild() {
-    if (auto hook = imageHook.load()) guard::call("image hook", [&] { hook(nullptr, nullptr, nullptr); });
+    showImage(nullptr, nullptr, nullptr);
+    showPostImage(nullptr, nullptr, nullptr);
+    postfx::reset();
     notifyDeviceLost();
     dropTargets();
     ui::unbind();
@@ -412,8 +428,13 @@ static void draw(IDXGISwapChain* sc, bool& drew) {
         }
     }
     if (sc != chain && !follow(sc)) return;
-    mem::nextFrame();
-    if (!ui::wantsFrame()) return;
+    // a minimized game has nothing to show; under Wine its first overlay frame there stalled for seconds
+    if (hwnd && IsIconic(hwnd)) return;
+    postfx::setUiPaused(ui::menuOpen() || !input::gameMouse());
+    const bool wantPost = postfx::active();
+    if (!wantPost) postfx::rest();
+    const bool wantUi = ui::wantsFrame();
+    if (!wantPost && !wantUi) return;
 
     if (!dx12) {
         if (!rtv11) {
@@ -423,20 +444,27 @@ static void draw(IDXGISwapChain* sc, bool& drew) {
             back->Release();
             if (FAILED(hr)) return;
         }
-        if (auto hook = imageHook.load()) {
-            ID3D11Resource* back = nullptr;
-            rtv11->GetResource(&back);
-            guard::call("image hook", [&] { hook(d11, ctx, back); });
-            if (back) back->Release();
+        ID3D11Resource* back = nullptr;
+        rtv11->GetResource(&back);
+        if (wantUi) showImage(d11, ctx, back);
+        if (wantPost && back) {
+            guard::call("postfx", [&] {
+                postfx::apply(d11, ctx, back, rtv11);
+                drew = true;
+            });
         }
-        ID3D11RenderTargetView* prevRtv = nullptr;
-        ID3D11DepthStencilView* prevDsv = nullptr;
-        ctx->OMGetRenderTargets(1, &prevRtv, &prevDsv);
-        ctx->OMSetRenderTargets(1, &rtv11, nullptr);
-        timedFrame(drew);
-        ctx->OMSetRenderTargets(1, &prevRtv, prevDsv);
-        drop(prevRtv);
-        drop(prevDsv);
+        if (wantUi) showPostImage(d11, ctx, back);
+        if (back) back->Release();
+        if (wantUi) {
+            ID3D11RenderTargetView* prevRtv = nullptr;
+            ID3D11DepthStencilView* prevDsv = nullptr;
+            ctx->OMGetRenderTargets(1, &prevRtv, &prevDsv);
+            ctx->OMSetRenderTargets(1, &rtv11, nullptr);
+            timedFrame(drew);
+            ctx->OMSetRenderTargets(1, &prevRtv, prevDsv);
+            drop(prevRtv);
+            drop(prevDsv);
+        }
         return;
     }
     IDXGISwapChain3* sc3 = nullptr;
@@ -452,15 +480,26 @@ static void draw(IDXGISwapChain* sc, bool& drew) {
         return;
     }
     on12->AcquireWrappedResources(&b.wrapped, 1);
-    if (auto hook = imageHook.load()) guard::call("image hook", [&] { hook(d11, ctx, b.wrapped); });
-    ctx->OMSetRenderTargets(1, &b.rtv, nullptr);
-    timedFrame(drew);
-    ctx->OMSetRenderTargets(0, nullptr, nullptr);
+    if (wantUi) showImage(d11, ctx, b.wrapped);
+    if (wantPost) {
+        guard::call("postfx", [&] {
+            postfx::apply(d11, ctx, b.wrapped, b.rtv);
+            drew = true;
+        });
+    }
+    if (wantUi) {
+        showPostImage(d11, ctx, b.wrapped);
+        ctx->OMSetRenderTargets(1, &b.rtv, nullptr);
+        timedFrame(drew);
+        ctx->OMSetRenderTargets(0, nullptr, nullptr);
+    }
     on12->ReleaseWrappedResources(&b.wrapped, 1);
     ctx->Flush();
 }
 
 static bool beforePresent(IDXGISwapChain* sc) {
+    // the game hooks count frames by this, also while the overlay is not up or gave up
+    if (sc == chain || !chain) mem::nextFrame();
     if (dead && retired) return false;
     bool drew = false;
     LARGE_INTEGER a, b;
@@ -521,7 +560,11 @@ static HRESULT present1Via(Present1Fn next, IDXGISwapChain1* sc, UINT sync, UINT
 }
 
 static void beforeResize(IDXGISwapChain* sc) {
-    if (!retireAsked && !dead && sc == chain) guard::call("resize", [] { dropTargets(); });
+    if (!retireAsked && !dead && sc == chain)
+        guard::call("resize", [] {
+            postfx::reset();
+            dropTargets();
+        });
 }
 
 static HRESULT resizeVia(ResizeFn next, IDXGISwapChain* sc, UINT count, UINT w, UINT h, DXGI_FORMAT fmt, UINT flags) {
@@ -560,6 +603,7 @@ struct Slot {
     void** at = nullptr;
     void* original = nullptr;
     void* detour = nullptr;
+    bool patched = false;
 };
 static Slot sPresent, sPresent1, sResize, sResize1;
 
@@ -576,21 +620,32 @@ static HRESULT WINAPI resize1Table(IDXGISwapChain3* sc, UINT c, UINT w, UINT h, 
     return resize1Via(reinterpret_cast<Resize1Fn>(sResize1.original), sc, c, w, h, f, fl, n, q);
 }
 
-static void patch(void* object, int index, void* detour, Slot& slot) {
-    void** at = *static_cast<void***>(object) + index;
-    DWORD old = 0;
-    if (!VirtualProtect(at, sizeof(void*), PAGE_READWRITE, &old)) return;
-    slot.at = at;
+static std::mutex tableLock;
+static bool tablesWanted = false;
+
+static void locate(void* object, int index, void* detour, Slot& slot) {
+    slot.at = *static_cast<void***>(object) + index;
     slot.detour = detour;
-    slot.original = *at;
-    slot.original = InterlockedExchangePointer(at, detour);
-    VirtualProtect(at, sizeof(void*), old, &old);
+}
+
+static void patch(Slot& slot) {
+    DWORD old = 0;
+    if (!slot.at || slot.patched || !VirtualProtect(slot.at, sizeof(void*), PAGE_READWRITE, &old)) return;
+    // The original is in the record before the table points at the detour: a Present on the render thread can
+    // enter the table detour the moment the entry changes.
+    for (;;) {
+        void* current = *static_cast<void* volatile*>(slot.at);
+        InterlockedExchangePointer(&slot.original, current);
+        if (InterlockedCompareExchangePointer(slot.at, slot.detour, current) == current) break;
+    }
+    slot.patched = true;
+    VirtualProtect(slot.at, sizeof(void*), old, &old);
 }
 
 // The original stays in the slot record: a thread that read the table entry just before it was put back still
-// enters the table detour and calls through it.
+// enters the table detour and calls through it. A slot someone else patched over Facet's stays as it is.
 static bool restore(Slot& slot) {
-    if (!slot.at) return true;
+    if (!slot.patched) return true;
     bool free = false;
     DWORD old = 0;
     if (VirtualProtect(slot.at, sizeof(void*), PAGE_READWRITE, &old)) {
@@ -598,11 +653,21 @@ static bool restore(Slot& slot) {
         free = prev == slot.detour || prev == slot.original;
         VirtualProtect(slot.at, sizeof(void*), old, &old);
     }
-    slot.at = nullptr;
+    slot.patched = !free;
     return free;
 }
 
+void tables(bool on) {
+    std::scoped_lock g(tableLock);
+    tablesWanted = on;
+    for (Slot* slot : {&sPresent, &sResize, &sPresent1, &sResize1}) {
+        if (on) patch(*slot);
+        else restore(*slot);
+    }
+}
+
 bool unhookTables() {
+    std::scoped_lock g(tableLock);
     bool free = restore(sPresent);
     free &= restore(sPresent1);
     free &= restore(sResize);
@@ -610,7 +675,25 @@ bool unhookTables() {
     return free;
 }
 
-void onImage(ImageHook hook) { imageHook = hook; }
+void onImage(ImageHook hook) {
+    for (auto& slot : imageHooks)
+        if (slot.load() == hook) return;
+    for (auto& slot : imageHooks) {
+        ImageHook empty = nullptr;
+        if (slot.compare_exchange_strong(empty, hook)) return;
+    }
+    logger::warn("dx::onImage limit reached");
+}
+
+void onPostImage(ImageHook hook) {
+    for (auto& slot : postImageHooks)
+        if (slot.load() == hook) return;
+    for (auto& slot : postImageHooks) {
+        ImageHook empty = nullptr;
+        if (slot.compare_exchange_strong(empty, hook)) return;
+    }
+    logger::warn("dx::onPostImage limit reached");
+}
 
 void unsync(bool on) { unsynced.store(on, std::memory_order_relaxed); }
 
@@ -620,6 +703,7 @@ void onDeviceLost(void (*hook)()) {
     for (int i = 0; i < resetHookCount; i++)
         if (resetHooks[i] == hook) return;
     if (resetHookCount < int(resetHooks.size())) resetHooks[resetHookCount++] = hook;
+    else logger::warn("dx::onDeviceLost limit reached");
 }
 
 // Unload takes the overlay down on the render thread, between two of the game's frames. A game that presents
@@ -633,7 +717,11 @@ bool retire(unsigned timeoutMs) {
 void release() {
     dead = true;
     queuePending.store(false, std::memory_order_release);
-    if (auto hook = imageHook.exchange(nullptr)) guard::call("image hook", [&] { hook(nullptr, nullptr, nullptr); });
+    for (auto& slot : imageHooks)
+        if (auto hook = slot.exchange(nullptr)) guard::call("image hook", [&] { hook(nullptr, nullptr, nullptr); });
+    for (auto& slot : postImageHooks)
+        if (auto hook = slot.exchange(nullptr)) guard::call("post image hook", [&] { hook(nullptr, nullptr, nullptr); });
+    postfx::reset();
     notifyDeviceLost();
     dropTargets();
     if (auto* q = seenQueue.exchange(nullptr)) q->Release();
@@ -721,11 +809,11 @@ bool install() {
     if (hasSc3) hook::create("ResizeBuffers1", hook::vfunc(sc3, 39), resize1, &oResize1);
     if (ok) {
         hookQueue();
-        // patch swapchain vtable entries only after all hooks are created
-        patch(sc, 8, reinterpret_cast<void*>(presentTable), sPresent);
-        patch(sc, 13, reinterpret_cast<void*>(resizeTable), sResize);
-        if (hasSc1) patch(sc1, 22, reinterpret_cast<void*>(present1Table), sPresent1);
-        if (hasSc3) patch(sc3, 39, reinterpret_cast<void*>(resize1Table), sResize1);
+        // the table entries are patched by tables() once the hooks are in, and only where no client hooks from them
+        locate(sc, 8, reinterpret_cast<void*>(presentTable), sPresent);
+        locate(sc, 13, reinterpret_cast<void*>(resizeTable), sResize);
+        if (hasSc1) locate(sc1, 22, reinterpret_cast<void*>(present1Table), sPresent1);
+        if (hasSc3) locate(sc3, 39, reinterpret_cast<void*>(resize1Table), sResize1);
     }
     if (sc1) sc1->Release();
     if (sc3) sc3->Release();
@@ -734,7 +822,14 @@ bool install() {
     dev->Release();
     DestroyWindow(tmp);
     UnregisterClassW(wc.lpszClassName, wc.hInstance);
-    return ok && hook::enableAll();
+    bool enabled = ok && hook::enableAll();
+    if (enabled) {
+        std::scoped_lock g(tableLock);
+        if (tablesWanted) {
+            for (Slot* slot : {&sPresent, &sResize, &sPresent1, &sResize1}) patch(*slot);
+        }
+    }
+    return enabled;
 }
 
 HWND window() { return hwnd; }

@@ -25,7 +25,9 @@ static std::mutex lock;
 static std::map<std::string, uintptr_t, std::less<>> addresses;
 static std::map<std::string, int, std::less<>> offsets;
 static std::atomic<bool> ready{false};
+static std::atomic<bool> exactMatch{false};
 static Stats current;
+static std::vector<Result> scanned;
 
 static std::vector<int> parts(const std::string& v) {
     std::vector<int> out;
@@ -108,6 +110,7 @@ void load() {
 
     std::map<std::string, uintptr_t, std::less<>> found;
     std::map<std::string, int, std::less<>> offs;
+    std::vector<Result> res;
     int total = 0;
     if (!version.empty()) {
         auto& entry = versions[version];
@@ -128,9 +131,11 @@ void load() {
             auto p = v.is_string() ? scanner::parse(v.get<std::string>()) : std::nullopt;
             if (!p) {
                 logger::warn("sig {}: bad pattern", name);
+                res.push_back({name, -1, 0});
                 continue;
             }
             auto hits = scanner::find(*p, regions, 2);
+            res.push_back({name, int(hits.size()), hits.size() == 1 ? hits[0] - base : 0});
             if (hits.size() != 1) {
                 logger::warn("sig {}: {} hits", name, hits.size());
                 continue;
@@ -145,7 +150,9 @@ void load() {
         addresses = std::move(found);
         offsets = std::move(offs);
         current = {game, version, int(addresses.size()), total};
+        scanned = std::move(res);
     }
+    exactMatch.store(!game.empty() && game == version, std::memory_order_release);
     ready.store(true, std::memory_order_release);
 }
 
@@ -164,6 +171,13 @@ int offset(std::string_view name, int fallback) {
 Stats stats() {
     std::scoped_lock g(lock);
     return current;
+}
+
+bool exact() { return ready.load(std::memory_order_acquire) && exactMatch.load(std::memory_order_relaxed); }
+
+std::vector<Result> results() {
+    std::scoped_lock g(lock);
+    return scanned;
 }
 
 }

@@ -1,4 +1,5 @@
 #include "Update.hpp"
+#include "Channel.hpp"
 #include "Log.hpp"
 #include "Worker.hpp"
 
@@ -51,12 +52,9 @@ namespace update {
 
 namespace {
 
-struct Release {
-    std::string tag;
-    std::string version;
-    std::string loaderUrl;
-    std::string sumsUrl;
-};
+using channel::coreVersion;
+using channel::parseParts;
+using channel::Release;
 
 struct Handle {
     HINTERNET h = nullptr;
@@ -87,6 +85,9 @@ fs::path selfExe;
 HWND ownerWindow = nullptr;
 bool quit = false;
 bool beginRequested = false;
+bool recheck = false;
+bool betaOn = false;
+std::string declinedBeta;
 std::atomic<bool> restartFlag{false};
 
 std::mutex sessionLock;
@@ -166,68 +167,9 @@ std::wstring lowerWide(std::wstring s) {
     return s;
 }
 
-std::string coreVersion(std::string v) {
-    if (!v.empty() && (v[0] == 'v' || v[0] == 'V')) v.erase(0, 1);
-    if (auto suffix = v.find_first_of("-+"); suffix != std::string::npos) v.erase(suffix);
-    return v;
-}
-
-std::vector<int> parseParts(std::string v) {
-    if (!v.empty() && (v[0] == 'v' || v[0] == 'V')) v.erase(0, 1);
-    if (auto suffix = v.find_first_of("-+"); suffix != std::string::npos) {
-        auto extra = v.substr(suffix + 1);
-        if (extra.empty() || extra.front() == '.' || extra.back() == '.' || extra.find("..") != std::string::npos ||
-            extra.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.-+") != std::string::npos)
-            return {};
-        v.erase(suffix);
-    }
-    if (v.empty() || v.back() == '.') return {};
-    std::vector<int> out;
-    std::stringstream ss(v);
-    std::string item;
-    while (std::getline(ss, item, '.')) {
-        if (item.empty()) return {};
-        int value = 0;
-        auto parsed = std::from_chars(item.data(), item.data() + item.size(), value);
-        if (parsed.ec != std::errc{} || parsed.ptr != item.data() + item.size() || value < 0) return {};
-        out.push_back(value);
-    }
-    return out;
-}
-
-bool isNewer(const std::string& candidate, const std::string& installed) {
-    auto a = parseParts(candidate);
-    auto b = parseParts(installed);
-    if (a.empty()) return false;
-    if (b.empty()) b = {0};
-    size_t n = std::max(a.size(), b.size());
-    a.resize(n, 0);
-    b.resize(n, 0);
-    if (a != b) return std::lexicographical_compare(b.begin(), b.end(), a.begin(), a.end());
-    auto prerelease = [](const std::string& tag) {
-        auto end = tag.find('+');
-        auto dash = tag.find('-');
-        return dash < end ? tag.substr(dash + 1, end - dash - 1) : std::string();
-    };
-    auto first = prerelease(candidate);
-    auto second = prerelease(installed);
-    if (first.empty() || second.empty()) return first.empty() && !second.empty();
-    std::stringstream left(first), right(second);
-    std::string x, y;
-    while (std::getline(left, x, '.')) {
-        if (!std::getline(right, y, '.')) return true;
-        if (x == y) continue;
-        bool xn = x.find_first_not_of("0123456789") == std::string::npos;
-        bool yn = y.find_first_not_of("0123456789") == std::string::npos;
-        if (xn != yn) return !xn;
-        if (xn && x.size() != y.size()) return x.size() > y.size();
-        return x > y;
-    }
-    return false;
-}
-
-std::string latestApiUrl() {
-    return std::string("https://api.github.com/repos/") + FACET_REPO_OWNER + "/" + FACET_REPO_NAME + "/releases/latest";
+// the list holds betas too, which releases/latest leaves out; loaders up to 0.3.13 only ever ask for that one
+std::string releasesApiUrl() {
+    return std::string("https://api.github.com/repos/") + FACET_REPO_OWNER + "/" + FACET_REPO_NAME + "/releases?per_page=20";
 }
 
 std::string expectedDownloadPrefix() {
@@ -537,33 +479,42 @@ std::string parseExpectedHash(const std::string& sumsText, std::string_view file
     return matched;
 }
 
-std::optional<Release> parseReleaseJson(const std::string& body) {
+std::optional<Release> parseRelease(const json& j) {
+    if (!j.is_object()) return std::nullopt;
+    if (j.contains("draft") && (!j["draft"].is_boolean() || j["draft"].get<bool>())) return std::nullopt;
+    if (j.contains("prerelease") && !j["prerelease"].is_boolean()) return std::nullopt;
+    if (!j.contains("tag_name") || !j["tag_name"].is_string()) return std::nullopt;
+    if (!j.contains("assets") || !j["assets"].is_array()) return std::nullopt;
+
+    Release r;
+    r.tag = j["tag_name"].get<std::string>();
+    if (parseParts(r.tag).empty()) return std::nullopt;
+    r.version = coreVersion(r.tag);
+    r.prerelease = j.value("prerelease", false);
+
+    for (const auto& a : j["assets"]) {
+        if (!a.is_object() || !a.contains("name") || !a["name"].is_string() ||
+            !a.contains("browser_download_url") || !a["browser_download_url"].is_string())
+            continue;
+        std::string name = a["name"].get<std::string>();
+        std::string url = a["browser_download_url"].get<std::string>();
+        if (!isAllowedAssetUrl(url)) continue;
+        // releases still carry Facet.dll for loaders before 0.3.6; this one has it built in
+        if (name == "FacetLoader.exe") r.loaderUrl = url;
+        else if (name == "SHA256SUMS.txt" || (r.sumsUrl.empty() && name == "checksums.txt")) r.sumsUrl = url;
+    }
+    if (r.loaderUrl.empty() || r.sumsUrl.empty()) return std::nullopt;
+    return r;
+}
+
+std::optional<std::vector<Release>> parseReleaseList(const std::string& body) {
     try {
         json j = json::parse(body, nullptr, false);
-        if (j.is_discarded() || !j.is_object()) return std::nullopt;
-        if (j.contains("draft") && (!j["draft"].is_boolean() || j["draft"].get<bool>())) return std::nullopt;
-        if (j.contains("prerelease") && (!j["prerelease"].is_boolean() || j["prerelease"].get<bool>())) return std::nullopt;
-        if (!j.contains("tag_name") || !j["tag_name"].is_string()) return std::nullopt;
-        if (!j.contains("assets") || !j["assets"].is_array()) return std::nullopt;
-
-        Release r;
-        r.tag = j["tag_name"].get<std::string>();
-        if (parseParts(r.tag).empty()) return std::nullopt;
-        r.version = coreVersion(r.tag);
-
-        for (const auto& a : j["assets"]) {
-            if (!a.is_object() || !a.contains("name") || !a["name"].is_string() ||
-                !a.contains("browser_download_url") || !a["browser_download_url"].is_string())
-                continue;
-            std::string name = a["name"].get<std::string>();
-            std::string url = a["browser_download_url"].get<std::string>();
-            if (!isAllowedAssetUrl(url)) continue;
-            // releases still carry Facet.dll for loaders before 0.3.6; this one has it built in
-            if (name == "FacetLoader.exe") r.loaderUrl = url;
-            else if (name == "SHA256SUMS.txt" || (r.sumsUrl.empty() && name == "checksums.txt")) r.sumsUrl = url;
-        }
-        if (r.loaderUrl.empty() || r.sumsUrl.empty()) return std::nullopt;
-        return r;
+        if (j.is_discarded() || !j.is_array()) return std::nullopt;
+        std::vector<Release> out;
+        for (const auto& item : j)
+            if (auto r = parseRelease(item)) out.push_back(std::move(*r));
+        return out;
     } catch (const json::exception&) {
         return std::nullopt;
     }
@@ -724,41 +675,60 @@ void runUpdate(const Release& rel) {
     if (w) PostMessageW(w, WM_CLOSE, 0, 0);
 }
 
-void runThread() {
-    loaderlog::info(std::format("updater: checking latest release (current {})", FACET_VERSION));
+void check() {
+    bool beta;
+    std::string declined;
     {
         std::scoped_lock g(lock);
         current.state = State::checking;
+        beta = betaOn;
+        declined = declinedBeta;
     }
+    loaderlog::info(std::format("updater: checking releases (current {}, {})", FACET_VERSION, beta ? "betas too" : "stable only"));
 
-    auto body = httpsGetText(latestApiUrl(), true, 512 * 1024, 10000);
-    if (body) {
-        if (auto rel = parseReleaseJson(*body); rel && isNewer(rel->tag, FACET_VERSION)) {
-            loaderlog::info(std::format("updater: found newer release {}", rel->tag));
-            std::scoped_lock g(lock);
-            found = rel;
-            current.state = State::available;
-            current.tag = rel->tag;
-            current.version = rel->version;
-        } else {
-            loaderlog::info("updater: already up to date");
-            std::scoped_lock g(lock);
-            current.state = State::idle;
-        }
-    } else {
-        loaderlog::warn("updater: release check did not succeed");
-        std::scoped_lock g(lock);
+    channel::Choice choice;
+    auto body = httpsGetText(releasesApiUrl(), true, 2 * 1024 * 1024, 10000);
+    auto list = body ? parseReleaseList(*body) : std::nullopt;
+    if (list) choice = channel::choose(*list, FACET_VERSION, beta, declined);
+    else loaderlog::warn("updater: release check did not succeed");
+
+    std::scoped_lock g(lock);
+    if (choice.pick == channel::Pick::none) {
+        if (list) loaderlog::info("updater: already up to date");
+        found.reset();
         current.state = State::idle;
+        return;
     }
+    found = choice.release;
+    current.tag = found->tag;
+    current.version = found->version;
+    current.beta = found->prerelease;
+    if (choice.pick == channel::Pick::offer) {
+        loaderlog::info(std::format("updater: beta {} is out, offering it", found->tag));
+        current.state = State::offer;
+    } else {
+        loaderlog::info(std::format("updater: found newer release {}", found->tag));
+        current.state = State::available;
+    }
+}
 
+void runThread() {
+    check();
     for (;;) {
         std::optional<Release> todo;
+        bool again = false;
         {
             std::unique_lock g(lock);
-            wake.wait(g, [] { return quit || beginRequested; });
+            wake.wait(g, [] { return quit || beginRequested || recheck; });
             if (quit) return;
+            again = recheck && !beginRequested;
+            recheck = false;
+            if (beginRequested) todo = found;
             beginRequested = false;
-            todo = found;
+        }
+        if (again) {
+            check();
+            continue;
         }
         if (todo) {
             runUpdate(*todo);
@@ -766,7 +736,6 @@ void runThread() {
         }
     }
 }
-
 }
 
 void waitForProcess(DWORD waitedPid) {
@@ -801,7 +770,7 @@ void cleanupAfterStart(const fs::path& exePath, const fs::path& dllPath, const s
     }
 }
 
-void start(const fs::path& exePath, HWND window) {
+void start(const fs::path& exePath, HWND window, bool beta, const std::string& declined) {
     {
         std::scoped_lock g(sessionLock);
         sessionAborted = false;
@@ -813,6 +782,9 @@ void start(const fs::path& exePath, HWND window) {
         ownerWindow = window;
         quit = false;
         beginRequested = false;
+        recheck = false;
+        betaOn = beta;
+        declinedBeta = declined;
         current = {};
         found.reset();
     }
@@ -840,7 +812,7 @@ void begin() {
     {
         std::scoped_lock g(lock);
         if (!found) return;
-        if (current.state != State::available && current.state != State::failed) return;
+        if (current.state != State::available && current.state != State::offer && current.state != State::failed) return;
         current.state = State::downloading;
         current.progress = 0.f;
         current.error.clear();
@@ -850,9 +822,29 @@ void begin() {
     wake.notify_all();
 }
 
+void acceptBeta() {
+    {
+        std::scoped_lock g(lock);
+        betaOn = true;
+    }
+    begin();
+}
+
+void setBeta(bool on, const std::string& declined) {
+    {
+        std::scoped_lock g(lock);
+        declinedBeta = declined;
+        if (betaOn == on) return;
+        betaOn = on;
+        if (current.state == State::downloading || current.state == State::applying) return;
+        recheck = true;
+    }
+    wake.notify_all();
+}
+
 void dismiss() {
     std::scoped_lock g(lock);
-    if (current.state == State::available || current.state == State::failed) {
+    if (current.state == State::available || current.state == State::offer || current.state == State::failed) {
         current.state = State::dismissed;
         current.error.clear();
     }

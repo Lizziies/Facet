@@ -12,6 +12,8 @@
 #include "ui/Ui.hpp"
 
 #include <algorithm>
+#include <array>
+#include <atomic>
 #include <cfloat>
 #include <cmath>
 #include <iterator>
@@ -34,6 +36,10 @@ using PopFn = uintptr_t (*)(uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_
 PopFn original = nullptr;
 bool installed = false;
 TotemPop* self = nullptr;
+int ticksIndex = 11;
+std::array<std::atomic<void (*)()>, 4> popListeners{};
+// the ticks left in the last call; a pop starts when they go up, at the first call of its animation
+std::atomic<int> lastLeft{0};
 
 uintptr_t partialAt(uintptr_t ctx) {
     int indexAt = sigs::offset("pop.partialIndex"), partialAt = sigs::offset("pop.partial");
@@ -55,13 +61,27 @@ int argIndex(const char* name, int fallback) {
     return n >= 5 && n <= 13 ? n - 1 : fallback - 1;
 }
 
+void noticePop(uintptr_t ticksArg) {
+    int left = int(uint32_t(ticksArg));
+    if (left <= lastLeft.exchange(left, std::memory_order_relaxed)) return;
+    guard::call("totem pop listeners", [] {
+        for (auto& l : popListeners)
+            if (auto fn = l.load(std::memory_order_acquire)) fn();
+    });
+}
+
 uintptr_t render(uintptr_t a1, uintptr_t a2, uintptr_t a3, uintptr_t a4, uintptr_t a5, uintptr_t a6, uintptr_t a7, uintptr_t a8,
                  uintptr_t a9, uintptr_t a10, uintptr_t a11, uintptr_t a12, uintptr_t a13, uintptr_t a14) {
     hook::Active active;
     uintptr_t a[14]{a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14};
+    noticePop(a[ticksIndex]);
     if (!self || !self->enabled()) return call(a);
     TotemPop::Style st = self->style();
-    if (st.hide) return 0;
+    static std::atomic<bool> told{false};
+    if (st.hide) {
+        logger::once(told, "pop animation: first pop hidden");
+        return 0;
+    }
     if (st.vanilla()) return call(a);
 
     int rectAt = argIndex("pop.rectArg", 8), ticksAt = argIndex("pop.ticksArg", 12);
@@ -84,7 +104,7 @@ uintptr_t render(uintptr_t a1, uintptr_t a2, uintptr_t a3, uintptr_t a4, uintptr
                 return;
             }
             float whole = std::floor(elapsed);
-            if (mem::write(partial, elapsed - whole)) {
+            if (mem::writeLive(partial, elapsed - whole)) {
                 swapped = true;
                 a[ticksAt] = uintptr_t(uint32_t(int(ticks - whole)));
             }
@@ -95,11 +115,13 @@ uintptr_t render(uintptr_t a1, uintptr_t a2, uintptr_t a3, uintptr_t a4, uintptr
         }
         std::copy(std::begin(in), std::end(in), std::begin(shaped));
         pop::reshape(in, shaped, st.scale, st.x, st.y);
-        if (finite(in, 4) && finite(shaped, 4)) a[rectAt] = reinterpret_cast<uintptr_t>(shaped);
+        if (!finite(in, 4) || !finite(shaped, 4)) return;
+        a[rectAt] = reinterpret_cast<uintptr_t>(shaped);
+        logger::once(told, "pop animation: first pop changed");
     });
     if (skip) return 0;
     uintptr_t r = call(a);
-    if (swapped) guard::call("totem pop restore", [&] { mem::write(partial, saved); });
+    if (swapped) guard::call("totem pop restore", [&] { mem::writeLive(partial, saved); });
     return r;
 }
 
@@ -112,17 +134,30 @@ TotemPop::TotemPop()
              "Changes apply right away.") {
     present("Pop Animation", "Totem", "pop", "A smaller, shorter or hidden totem pop.");
     self = this;
-    load();
     uintptr_t fn = sigs::address("ItemActivation::render");
     if (!fn) {
         logger::warn("totem pop: signature not found, the module stays grey");
         return;
     }
+    ticksIndex = argIndex("pop.ticksArg", 12);
     installed = hook::install("ItemActivation::render", reinterpret_cast<void*>(fn), render, &original);
     if (installed) logger::info("totem pop hook installed");
 }
 
 bool TotemPop::available() const { return installed; }
+
+namespace totempop {
+
+bool hooked() { return installed; }
+
+void onPop(void (*listener)()) {
+    for (auto& l : popListeners) {
+        void (*none)() = nullptr;
+        if (l.compare_exchange_strong(none, listener)) return;
+    }
+}
+
+}
 
 bool TotemPop::Style::vanilla() const {
     auto same = [](float a, float b) { return std::fabs(a - b) < 0.001f; };
@@ -134,7 +169,7 @@ TotemPop::Style TotemPop::style() {
     return style_;
 }
 
-void TotemPop::load() {
+void TotemPop::readSettings() {
     auto& s = settings();
     std::scoped_lock g(lock_);
     style_.hide = config::read(s, "hide", false);
@@ -167,8 +202,8 @@ void TotemPop::preview(const Style& st) {
     ImVec2 a = ImGui::GetCursorScreenPos(), b{a.x + width, a.y + height};
     ImGui::InvisibleButton("preview", {width, height});
     if (ImGui::IsItemClicked()) previewStart_ = ImGui::GetTime();
-    d->AddRectFilled(a, b, theme::raised(1.f), 10.f * sc);
-    d->AddRect(a, b, theme::line(1.f), 10.f * sc, 0, 1.f);
+    d->AddRectFilled(a, b, theme::raised(1.f), theme::corner());
+    d->AddRect(a, b, theme::line(1.f), theme::corner(), 0, 1.f);
     ImTextureID totem = icons::texture(ItemGlow::Totem);
 
     float scaled = float(ImGui::GetTime() - previewStart_) * 20.f / st.duration;
@@ -197,9 +232,8 @@ void TotemPop::preview(const Style& st) {
         d->PopClipRect();
         return;
     }
-    d->AddRectFilled(p0, p1, theme::amber(0.95f * alpha), w * 0.18f);
-    d->AddRectFilled({p0.x + w * 0.2f, p0.y + h * 0.22f}, {p1.x - w * 0.2f, p0.y + h * 0.36f}, IM_COL32(40, 120, 60, int(230 * alpha)), 2.f * sc);
-    d->AddRectFilled({p0.x + w * 0.3f, p0.y + h * 0.5f}, {p1.x - w * 0.3f, p1.y - h * 0.12f}, IM_COL32(170, 110, 30, int(230 * alpha)), 2.f * sc);
+    // no totem picture yet: an empty slot, never a drawn stand-in
+    icons::draw(d, ItemGlow::Totem, {c.x - h * 0.5f, c.y - h * 0.5f}, h, alpha);
     d->PopClipRect();
 }
 

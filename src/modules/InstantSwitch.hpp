@@ -10,6 +10,7 @@ public:
     InstantSwitch();
     bool available() const override;
     void drawSettings() override;
+    void readSettings() override;
 
     bool mainHand() const { return main_; }
     bool offhand() const { return off_; }

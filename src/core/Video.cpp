@@ -35,7 +35,7 @@ bool writeAll(const fs::path& p, const std::string& data) {
         out.write(data.data(), std::streamsize(data.size()));
         if (!out) return false;
     }
-    if (MoveFileExW(temp.c_str(), p.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) return true;
+    if (MoveFileExW(temp.c_str(), p.c_str(), MOVEFILE_REPLACE_EXISTING)) return true;
     std::error_code ec;
     fs::remove(temp, ec);
     return false;

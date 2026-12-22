@@ -113,6 +113,16 @@ T get(uintptr_t address, T fallback = T{}) {
 
 inline uintptr_t pointer(uintptr_t address) { return get<uintptr_t>(address, 0); }
 
+// inside the game's exe, where its vtables and functions are
+inline bool inImage(uintptr_t p) {
+    static uintptr_t base = reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr));
+    static size_t size = [] {
+        auto dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
+        return size_t(reinterpret_cast<const IMAGE_NT_HEADERS*>(base + dos->e_lfanew)->OptionalHeader.SizeOfImage);
+    }();
+    return p >= base && p < base + size;
+}
+
 // a page that was writable when it was asked about can be gone a moment later, when another thread frees it
 inline bool copyGuarded(void* to, const void* from, size_t size) {
 #ifdef _MSC_VER
@@ -147,6 +157,15 @@ bool write(uintptr_t address, const T& value) {
     // never force PAGE_EXECUTE_READWRITE on non-writable memory; game heap objects are already writable
     if (!writable(address, sizeof(T))) return false;
     return copyGuarded(reinterpret_cast<void*>(address), &value, sizeof(T));
+}
+
+// For addresses the game itself writes every frame, taken from its live structures just now (the world matrix on top
+// of its stack). VirtualQuery walks the whole run of equal pages around an address, 113 us in a 64 MB one, and two
+// pages that share a cache slot asked again on every write: 0.36 ms per dropped item. The fault handler alone covers
+// a page that is gone or read-only.
+template <class T>
+bool writeLive(uintptr_t address, const T& value) {
+    return readable(address, sizeof(T)) && copyGuarded(reinterpret_cast<void*>(address), &value, sizeof(T));
 }
 
 }

@@ -51,12 +51,11 @@ std::atomic<bool> seen{false};
 // what stats() worked out last, for the threads that find another one working it out
 std::mutex reading;
 std::atomic<bool> online{false};
-std::atomic<float> live{-1.f}, server{-1.f}, jitter{-1.f}, loss{-1.f};
+std::atomic<float> rtt{-1.f}, jitter{-1.f}, loss{-1.f};
 std::array<std::atomic<float>, ping::historySize> graph{};
-std::atomic<bool> fromServer{false};
 // reading only
-uint64_t readAt = 0, minuteAt = 0;
-bool toldAck = false, toldPong = false;
+uint64_t readAt = 0, minuteAt = 0, startedAt = 0;
+bool toldTrip = false, toldNothing = false;
 ping::Counts minuteCounts{};
 
 Page& slots() { return *reinterpret_cast<Page*>(page); }
@@ -175,7 +174,7 @@ T* as(uint64_t v) {
 }
 
 void talks(const char* call) {
-    if (!seen.exchange(true)) logger::info("ping: the game talks to a server through {}", call);
+    if (!seen.exchange(true)) logger::info("ping: the game talks to a server over webrtc, through {}", call);
 }
 
 void afterSendTo(const uint64_t* a, int64_t r) {
@@ -325,35 +324,35 @@ std::string names(int mask) {
 
 void publish(const ping::Stats& s) {
     online = s.online;
-    live = s.live;
-    server = s.server;
+    rtt = s.rtt;
     jitter = s.jitter;
     loss = s.loss;
     const float* h = ping::history();
     for (size_t i = 0; i < ping::historySize; i++) graph[i].store(h[i], std::memory_order_relaxed);
 }
 
-// no addresses, only how the connection was timed, so a test session can tell the two round trips apart
+// no addresses, only how the connection was timed, or what went by if none was found
 void note(const ping::Stats& s, uint64_t us) {
-    if (s.live >= 0.f && !toldAck) {
-        toldAck = true;
-        logger::info("ping: first round trip from acks, {:.0f} ms", s.live);
+    const ping::Counts c = ping::counts();
+    if (!startedAt) startedAt = us;
+    if (s.rtt >= 0.f && !toldTrip) {
+        toldTrip = true;
+        logger::info("ping: first round trip from a connection check, {:.1f} ms", s.rtt);
     }
-    if (s.server >= 0.f && !toldPong) {
-        toldPong = true;
-        logger::info("ping: first round trip from a pong, {:.0f} ms", s.server);
+    if (!toldNothing && !seen && us - startedAt > 20'000'000 && c.otherOut >= 100) {
+        toldNothing = true;
+        logger::info("ping: {} datagrams out and {} in, but no game connection among them, the last one out starts with 0x{:02X}", c.otherOut,
+                     c.otherIn, unsigned(c.otherFirst));
     }
     if (!minuteAt) {
         minuteAt = us;
-        minuteCounts = ping::counts();
+        minuteCounts = c;
         return;
     }
     if (us - minuteAt < 60'000'000) return;
-    const ping::Counts c = ping::counts();
     if (s.online)
-        logger::info("ping: live {:.1f} ms, server {:.1f} ms, jitter {:.1f} ms, loss {:.1f} %; a minute: {} out, {} in, {} acks, {} pongs, {} naks",
-                     s.live, s.server, s.jitter, s.loss, c.out - minuteCounts.out, c.in - minuteCounts.in, c.acks - minuteCounts.acks,
-                     c.pongs - minuteCounts.pongs, c.naksIn + c.naksOut - minuteCounts.naksIn - minuteCounts.naksOut);
+        logger::info("ping: {:.1f} ms, jitter {:.1f} ms, loss {:.1f} %; a minute: {} out, {} in, {} checks, {} answers", s.rtt, s.jitter, s.loss,
+                     c.out - minuteCounts.out, c.in - minuteCounts.in, c.checks - minuteCounts.checks, c.answers - minuteCounts.answers);
     minuteAt = us;
     minuteCounts = c;
 }
@@ -433,8 +432,7 @@ ping::Stats stats() {
         }
     }
     s.online = online;
-    s.live = live;
-    s.server = server;
+    s.rtt = rtt;
     s.jitter = jitter;
     s.loss = loss;
     return s;
@@ -442,13 +440,8 @@ ping::Stats stats() {
 
 int ping() {
     const ping::Stats s = stats();
-    if (!s.online) return -1;
-    const float first = fromServer ? s.server : s.live, second = fromServer ? s.live : s.server;
-    const float ms = first >= 0.f ? first : second;
-    return ms >= 0.f ? int(std::lround(ms)) : -1;
+    return s.online && s.rtt >= 0.f ? int(std::lround(s.rtt)) : -1;
 }
-
-void preferServer(bool on) { fromServer = on; }
 
 void history(float (&out)[ping::historySize]) {
     for (size_t i = 0; i < ping::historySize; i++) out[i] = graph[i].load(std::memory_order_relaxed);

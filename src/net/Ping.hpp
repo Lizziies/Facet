@@ -4,38 +4,38 @@
 #include <cstdint>
 
 // Times the game's own connection from the datagrams it sends and receives anyway. Facet never sends anything.
-// Two round trips come out of it:
-// - live: when the server acknowledges a datagram, the time since it went out. Every datagram is acknowledged, so
-//   there are about twenty a second; the shortest one in each window is the network's round trip, because a
-//   server may hold an ACK back for up to a tick.
-// - server: RakNet's own connected ping, about every five seconds. The same number the server and other clients
-//   show.
+// The round trip is the time from one of the game's connection checks to the server's answer (see WebRtc.hpp), the
+// same number WebRTC itself works with. A check goes out about every 2.5 s, more often while a connection settles.
 namespace ping {
 
 // network threads, right after the call returned; `peer` identifies the address, `us` is a microsecond clock;
-// true for a connected data datagram
+// true for a datagram that carries game data
 bool sent(const uint8_t* data, size_t size, uint32_t peer, uint64_t us);
 // `peer` 0 when the socket call named no address
 void received(const uint8_t* data, size_t size, uint32_t peer, uint64_t us);
 
 struct Stats {
-    // a server sent something within the last few seconds
+    // the server sent something within the last few seconds
     bool online = false;
-    // milliseconds, below 0 while unknown
-    float live = -1.f, server = -1.f, jitter = -1.f;
-    // share of datagrams lost on the way out and in over the last ten seconds, in percent
+    // milliseconds, below 0 while unknown; jitter is the mean step between the last answers
+    float rtt = -1.f, jitter = -1.f;
+    // percent: the server's records that never arrived over the last ten seconds, or the unanswered share of the last
+    // checks (about a minute) where DTLS 1.3 hides the record numbers
     float loss = -1.f;
 };
 
 // one thread only (the overlay); takes in what the network threads saw since the last call
 Stats update(uint64_t us);
 
-// the shortest live round trip of every eighth of a second, newest last; for the graph
+// the round trip of the last checks, about two minutes, newest last; below 0 where no answer came
 constexpr size_t historySize = 48;
 const float* history();
 
 struct Counts {
-    uint64_t out = 0, in = 0, acks = 0, pings = 0, pongs = 0, naksIn = 0, naksOut = 0;
+    uint64_t out = 0, in = 0, checks = 0, answers = 0;
+    // datagrams that belong to no game connection, and the first byte of the last one sent
+    uint64_t otherOut = 0, otherIn = 0;
+    uint8_t otherFirst = 0;
 };
 Counts counts();
 

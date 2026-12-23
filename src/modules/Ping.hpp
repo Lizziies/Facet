@@ -30,8 +30,6 @@ private:
     std::atomic<int> style_{0};
     std::atomic<int> color_{2};
     std::atomic<int> good_{60};
-    std::atomic<int> source_{0};
-    std::atomic<int> pace_{1};
     std::atomic<bool> label_{true};
     std::atomic<bool> always_{false};
     std::atomic<bool> jitter_{false};

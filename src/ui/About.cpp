@@ -296,6 +296,16 @@ static const i18n::Entry german[] = {
      "cursor. Now it has one in every window size.",
      "Behoben: Lief Minecraft in einem Fenster kleiner als 1920x1080, auch maximiert, hatte das Menü keinen "
      "Mauszeiger. Jetzt ist er in jeder Fenstergröße da."},
+    {"Fixed: the Ping display stayed empty on servers. Since Minecraft 26.60 the game reaches them over a new kind of "
+     "connection that Facet did not read. Ping now times the checks the game makes there itself, and still sends "
+     "nothing.",
+     "Behoben: Die Ping-Anzeige blieb auf Servern leer. Seit Minecraft 26.60 erreicht das Spiel sie über eine neue Art "
+     "von Verbindung, die Facet nicht gelesen hat. Ping stoppt jetzt die Prüfungen, die das Spiel dort selbst macht, und "
+     "schickt weiterhin nichts."},
+    {"Ping's graph now shows the last two minutes. The choice of how it is measured is gone, because the new connection "
+     "has only one way.",
+     "Die Ping-Kurve zeigt jetzt die letzten zwei Minuten. Die Auswahl, wie gemessen wird, ist weg, weil die neue "
+     "Verbindung nur einen Weg kennt."},
     {"Fixed since the beta: FreeLook turns the camera with your mouse, and MC GUI Scale works at once in the "
      "running game.",
      "Seit der Beta behoben: FreeLook dreht die Kamera mit deiner Maus, und MC GUI Scale wirkt sofort im laufenden "

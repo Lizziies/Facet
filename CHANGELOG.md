@@ -3,6 +3,11 @@
 What changed in each Facet release, newest first. The launcher updates itself, and after an update Facet shows the
 notes of the new version under **Info & Key** in game.
 
+## 0.4.1 (2026-12-23)
+
+- Fixed: the Ping display stayed empty on servers. Since Minecraft 26.60 the game reaches them over a new kind of connection that Facet did not read. Ping now times the checks the game makes there itself, and still sends nothing.
+- Ping's graph now shows the last two minutes. The choice of how it is measured is gone, because the new connection has only one way.
+
 ## 0.4.0 (2026-12-23)
 
 Facet started as an add-on with 10 modules. With 0.4.0 it is a full client with 46, in a new menu, and it also runs without another client.

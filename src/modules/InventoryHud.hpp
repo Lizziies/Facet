@@ -2,6 +2,7 @@
 
 #include "Module.hpp"
 #include "ui/Hud.hpp"
+#include "ui/Theme.hpp"
 
 #include <array>
 #include <atomic>
@@ -17,6 +18,7 @@ public:
     bool draws() const override;
     void onFrame(ImDrawList* draw) override;
     void readSettings() override;
+    void drawText() override;
     void drawSettings() override;
 
 private:
@@ -26,6 +28,10 @@ private:
     };
 
     void tick(uintptr_t player);
+    struct Sizes {
+        float cell, icon, gap, pad;
+    };
+    Sizes sizes(float k) const;
     ImVec2 measure(float k) const;
     ImVec2 spot(ImVec2 size) const;
     void paint(ImDrawList* d, ImVec2 at, float k, float alpha, bool sample) const;
@@ -36,5 +42,8 @@ private:
     std::array<int, 27> lastCount_{};
     std::atomic<uint64_t> seenAt_{0};
 
+    std::atomic<bool> slots_{true}, counts_{true}, hideEmpty_{false}, holds_{false};
+    std::atomic<int> gap_{3}, color_{0};
+    theme::Own own_;
     hud::Place place_{60, 160, hud::HasNumbers};
 };

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "Module.hpp"
+#include "ui/Theme.hpp"
 
 #include <atomic>
 
@@ -13,10 +14,12 @@ public:
     void onDisable() override;
     void readSettings() override;
     void drawSettings() override;
+    void preview() override;
 
 private:
+    ImVec4 color() const;
     void sync();
-    void save();
+    void applied() override { sync(); }
 
     std::atomic<int> swatch_{0};
     std::atomic<bool> rainbow_{false};
@@ -25,5 +28,5 @@ private:
     std::atomic<int> opacity_{100};
     std::atomic<bool> pulse_{false};
     std::atomic<int> pulseSpeed_{100};
-    float hue_ = 338.f, sat_ = 55.f, val_ = 95.f;
+    theme::Own own_;
 };

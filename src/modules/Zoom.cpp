@@ -1,4 +1,5 @@
 #include "Zoom.hpp"
+#include "Scene.hpp"
 #include "core/Client.hpp"
 #include "core/Lang.hpp"
 #include "game/Camera.hpp"
@@ -18,9 +19,8 @@ constexpr const char* modes[] = {"Hold key", "Press to toggle"};
 
 Zoom::Zoom()
     : Module("Zoom",
-             "Smoothly narrows your field of view while holding or toggling a key (C by default when running solo). "
-             "Optionally adjust zoom depth with the scroll wheel and soften mouse sensitivity while zoomed.") {
-    present("Zoom", "Visual", "zoom", "Smooth camera zoom with scroll wheel and sensitivity control.");
+             "Brings things closer while you hold a key, or after one press. The mouse wheel changes how close.") {
+    present("Zoom", "Visual", "zoom", "Smooth, and on the mouse wheel.");
     instance.store(this, std::memory_order_release);
 }
 
@@ -42,27 +42,29 @@ std::string Zoom::yieldNote() const {
 
 void Zoom::syncState(bool active) {
     zoomed_.store(active, std::memory_order_release);
-    if (active) liveFov_.store(float(targetFov_.load(std::memory_order_relaxed)), std::memory_order_relaxed);
+    const float kept = kept_.load(std::memory_order_relaxed);
+    if (active) liveFov_.store(keepWheel_ && scrollZoom_ && kept > 0.f ? kept : float(targetFov_.load(std::memory_order_relaxed)), std::memory_order_relaxed);
     float fov = liveFov_.load(std::memory_order_relaxed);
     camera::setZoom({active, fov, smooth_.load(std::memory_order_relaxed), smoothMs_.load(std::memory_order_relaxed)});
     input::setZoomWheel(active, [](float notches) {
         if (auto* z = instance.load(std::memory_order_acquire)) z->onWheel(notches);
     });
-    if (active && scaleSens_.load(std::memory_order_relaxed)) {
-        float ratio = std::clamp(fov / 70.f, 0.12f, 0.9f);
-        input::setMouseScale(0, ratio);
-    } else {
-        input::setMouseScale(0, 1.f);
-    }
+    input::setMouseScale(0, active ? mouseScale(fov) : 1.f);
+}
+
+float Zoom::mouseScale(float fov) const {
+    if (!scaleSens_.load(std::memory_order_relaxed)) return 1.f;
+    return std::clamp(fov / 70.f, 0.12f, 0.9f) * float(mouse_.load(std::memory_order_relaxed)) / 100.f;
 }
 
 void Zoom::onWheel(float notches) {
     if (!zoomed_.load(std::memory_order_relaxed) || !scrollZoom_.load(std::memory_order_relaxed)) return;
     float cur = liveFov_.load(std::memory_order_relaxed);
-    float next = std::clamp(cur - notches * 4.f, 6.f, 65.f);
+    float next = std::clamp(cur - notches * float(step_.load(std::memory_order_relaxed)), 6.f, 65.f);
+    kept_.store(next, std::memory_order_relaxed);
     liveFov_.store(next, std::memory_order_relaxed);
     camera::setZoom({true, next, smooth_.load(std::memory_order_relaxed), smoothMs_.load(std::memory_order_relaxed)});
-    if (scaleSens_.load(std::memory_order_relaxed)) input::setMouseScale(0, std::clamp(next / 70.f, 0.12f, 0.9f));
+    input::setMouseScale(0, mouseScale(next));
 }
 
 void Zoom::syncKey() {
@@ -81,6 +83,10 @@ void Zoom::readSettings() {
     smoothMs_ = std::clamp(setting("smoothMs", 75), 10, 250);
     scrollZoom_ = setting("scrollZoom", true);
     scaleSens_ = setting("scaleSens", true);
+    keepWheel_ = setting("keepWheel", false);
+    mouse_ = std::clamp(setting("mouse", 100), 30, 200);
+    step_ = std::clamp(setting("step", 4), 1, 10);
+    kept_ = 0.f;
     liveFov_ = float(targetFov_.load());
     syncKey();
 }
@@ -93,19 +99,24 @@ void Zoom::onDisable() {
 }
 
 void Zoom::save() {
-    auto& s = settings();
-    s["key"] = key_.load();
-    s["holdMode"] = holdMode_.load();
-    s["fov"] = targetFov_.load();
-    s["smooth"] = smooth_.load();
-    s["smoothMs"] = smoothMs_.load();
-    s["scrollZoom"] = scrollZoom_.load();
-    s["scaleSens"] = scaleSens_.load();
+    settings()["key"] = key_.load();
     saved();
     syncKey();
 }
 
+void Zoom::preview() {
+    const float t = scene::loop(3.4f), ease = smooth_ ? float(smoothMs_) * 0.003f : 0.f;
+    scene::Shot s;
+    s.time = t;
+    s.hand = scene::Hand::sword;
+    scene::Look vanilla, mine;
+    vanilla.fov = 70.f;
+    mine.fov = 70.f + (float(targetFov_) - 70.f) * (scene::rise(t, 0.8f, 0.8f + ease) - scene::rise(t, 2.4f, 2.4f + ease));
+    scene::pair(s, vanilla, s, mine);
+}
+
 void Zoom::drawSettings() {
+    preview();
     if (int vk = bind::holdRow(this, "Zoom key"); vk > 0) {
         key_ = vk;
         save();
@@ -114,59 +125,43 @@ void Zoom::drawSettings() {
     int mode = holdMode_.load() ? 0 : 1;
     if (theme::chips("zoomMode", modes, mode)) {
         holdMode_ = mode == 0;
+        settings()["holdMode"] = mode == 0;
         save();
     }
+    theme::gap();
+    if (number("How close", targetFov_, "fov", 8, 60, "%d°", "The field of view while zoomed: less is closer.")) kept_ = 0.f;
+    flag("Change it with the mouse wheel", scrollZoom_, "scrollZoom", "Your hotbar slot stays put while you zoom.");
+    flag("Smooth zoom", smooth_, "smooth");
+    flag("Slow the mouse down while zoomed", scaleSens_, "scaleSens");
+    if (scaleSens_) number("Mouse speed", mouse_, "mouse", 30, 200, "%d %%", "100 % turns the picture as fast as without the zoom.");
 
-    int fov = targetFov_;
-    if (theme::slider("Zoom FOV", &fov, 8, 60, "%d°")) {
-        targetFov_ = fov;
-        liveFov_ = float(fov);
-        save();
-    }
-
-    bool sm = smooth_;
-    if (theme::toggleRow("Smooth zoom transition", sm)) {
-        smooth_ = !sm;
-        save();
-    }
-    if (smooth_) {
-        int ms = smoothMs_;
-        if (theme::slider("Transition speed", &ms, 10, 250, "%d ms")) {
-            smoothMs_ = ms;
-            save();
-        }
-    }
-
-    bool sc = scrollZoom_;
-    if (theme::toggleRow("Adjust zoom with scroll wheel", sc)) {
-        scrollZoom_ = !sc;
-        save();
-    }
-    bool ss = scaleSens_;
-    if (theme::toggleRow("Lower mouse sensitivity while zoomed", ss)) {
-        scaleSens_ = !ss;
-        save();
-    }
-    theme::hint("Scroll wheel input is absorbed while zooming so your hotbar slot stays put.");
+    if (!smooth_ && !scrollZoom_) return;
+    const theme::Aside more("More");
+    if (smooth_) number("Transition time", smoothMs_, "smoothMs", 10, 250, "%d ms");
+    if (!scrollZoom_) return;
+    number("Wheel step", step_, "step", 1, 10, "%d°");
+    flag("Remember what the wheel set", keepWheel_, "keepWheel", "The next zoom starts where the last one ended.");
 }
 
 static const i18n::Entry german[] = {
-    {"Smooth camera zoom with scroll wheel and sensitivity control.", "Weicher Kamera-Zoom mit Mausrad und Empfindlichkeit."},
-    {"Smoothly narrows your field of view while holding or toggling a key (C by default when running solo). "
-     "Optionally adjust zoom depth with the scroll wheel and soften mouse sensitivity while zoomed.",
-     "Verkleinert dein Sichtfeld weich beim Halten oder Umschalten einer Taste (Standard: C im Alleinbetrieb). "
-     "Optional lässt sich die Stufe per Mausrad verstellen und die Maus beim Zoomen verlangsamen."},
+    {"Smooth, and on the mouse wheel.", "Weich und mit dem Mausrad."},
     {"{} handles Zoom, so Facet's Zoom rests to avoid key conflicts.",
      "{} übernimmt Zoom, deshalb ruht Facets Zoom, um Tastenkonflikte zu vermeiden."},
     {"Zoom key", "Zoom-Taste"},
     {"Hold key", "Halten"},
     {"Press to toggle", "Umschalten"},
-    {"Zoom FOV", "Zoom-Sichtfeld"},
-    {"Smooth zoom transition", "Weicher Zoom-Übergang"},
-    {"Transition speed", "Übergangszeit"},
-    {"Adjust zoom with scroll wheel", "Zoom per Mausrad anpassen"},
-    {"Lower mouse sensitivity while zoomed", "Maus beim Zoomen verlangsamen"},
-    {"Scroll wheel input is absorbed while zooming so your hotbar slot stays put.",
-     "Das Mausrad wird beim Zoomen abgefangen, damit dein Hotbar-Slot bleibt, wo er ist."},
+    {"Brings things closer while you hold a key, or after one press. The mouse wheel changes how close.",
+     "Holt alles näher heran, solange du eine Taste hältst, oder nach einem Druck. Mit dem Mausrad änderst du, wie nah."},
+    {"How close", "Wie nah"},
+    {"The field of view while zoomed: less is closer.", "Das Sichtfeld beim Zoomen: weniger ist näher."},
+    {"Smooth zoom", "Weicher Übergang"},
+    {"Change it with the mouse wheel", "Mit dem Mausrad ändern"},
+    {"Your hotbar slot stays put while you zoom.", "Dein Hotbar-Slot bleibt beim Zoomen, wo er ist."},
+    {"Wheel step", "Schritt des Mausrads"},
+    {"Remember what the wheel set", "Merken, was das Mausrad eingestellt hat"},
+    {"The next zoom starts where the last one ended.", "Der nächste Zoom beginnt, wo der letzte aufgehört hat."},
+    {"Slow the mouse down while zoomed", "Maus beim Zoomen verlangsamen"},
+    {"Mouse speed", "Maustempo"},
+    {"100 % turns the picture as fast as without the zoom.", "100 % dreht das Bild so schnell wie ohne Zoom."},
 };
 static const i18n::Table table(german);

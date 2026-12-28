@@ -34,26 +34,27 @@ public:
     void onDisable() override;
     void onFrame(ImDrawList* draw) override;
     void drawSettings() override;
+    void preview() override;
     void readSettings() override;
 
-    bool wants(int kind) const { return kind >= 0 && kind < KindCount && on_[kind]; }
+    bool wants(int kind) const;
     void add(const Slot& s);
 
 private:
-    void paint(ImDrawList* draw, const Slot& s, ImU32 color, float t) const;
-    void preview();
+    void paint(ImDrawList* draw, const Slot& s, unsigned rgb, float t) const;
+    void slots(ImDrawList* d, ImVec2 from, ImVec2 to, float sc);
     void kindRow(int kind);
     void save();
 
-    std::array<std::atomic<bool>, KindCount> on_{};
+    std::array<std::atomic<bool>, IconCount> on_{};
     // a swatch, or the kind's own colour after the last one
-    std::array<std::atomic<int>, KindCount> color_{};
-    std::array<theme::Own, KindCount> own_{};
+    std::array<std::atomic<int>, IconCount> color_{};
+    std::array<theme::Own, IconCount> own_{};
     unsigned colorOf(int kind) const;
     std::atomic<int> style_{Glow};
     std::atomic<int> strength_{80};
     std::atomic<bool> pulse_{true};
-    std::atomic<bool> sparkle_{false};
+    std::atomic<int> where_{0}, speed_{100}, width_{100};
 
     std::mutex lock_;
     std::vector<Slot> pending_, shown_;

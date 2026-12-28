@@ -18,7 +18,7 @@ public:
 
 private:
     void sync();
-    void save();
+    void applied() override { sync(); }
 
     std::atomic<bool> disableScreenAnim_{true};
     std::atomic<bool> disableTipAnim_{true};

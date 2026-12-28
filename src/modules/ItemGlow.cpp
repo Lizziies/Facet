@@ -1,4 +1,5 @@
 #include "ItemGlow.hpp"
+#include "Scene.hpp"
 #include "ItemIcons.hpp"
 #include "TotemLock.hpp"
 #include "core/Guard.hpp"
@@ -7,6 +8,7 @@
 #include "game/ClientInstance.hpp"
 #include "game/Gui.hpp"
 #include "game/Memory.hpp"
+#include "hook/Input.hpp"
 #include "hook/Hook.hpp"
 #include "sig/Sigs.hpp"
 #include "ui/Theme.hpp"
@@ -47,17 +49,18 @@ constexpr KindInfo kinds[ItemGlow::IconCount] = {
     {"respawn_anchor", "Respawn Anchors", "anchor", false, 6, "textures/blocks/respawn_anchor_side0", "textures/blocks/respawn_anchor_top_off"},
     {"glowstone", "Glowstone", "glowstone", false, 3, "textures/blocks/glowstone", "textures/blocks/glowstone"},
     {"obsidian", "Obsidian", "obsidian", false, 5, "textures/blocks/obsidian", "textures/blocks/obsidian"},
-    {"ender_pearl", "Ender Pearls", "pearl", false, 0, "textures/items/ender_pearl"},
-    {"golden_apple", "Golden Apples", "gapple", false, 0, "textures/items/apple_golden"},
-    {"enchanted_golden_apple", "Enchanted Apples", "egapple", false, 0, "textures/items/apple_golden"},
-    {"experience_bottle", "XP Bottles", "xp", false, 0, "textures/items/experience_bottle"},
-    {"arrow", "Arrows", "arrow", false, 0, "textures/items/arrow"},
-    {"firework_rocket", "Firework Rockets", "rocket", false, 0, "textures/items/fireworks"},
-    {"wind_charge", "Wind Charges", "wind", false, 0, "textures/items/wind_charge"},
-    {"web", "Cobwebs", "web", false, 0, "textures/blocks/web"},
+    {"ender_pearl", "Ender Pearls", "pearl", false, 4, "textures/items/ender_pearl"},
+    {"golden_apple", "Golden Apples", "gapple", false, 3, "textures/items/apple_golden"},
+    {"enchanted_golden_apple", "Enchanted Apples", "egapple", false, 1, "textures/items/apple_golden"},
+    {"experience_bottle", "XP Bottles", "xp", false, 4, "textures/items/experience_bottle"},
+    {"arrow", "Arrows", "arrow", false, 7, "textures/items/arrow"},
+    {"firework_rocket", "Firework Rockets", "rocket", false, 6, "textures/items/fireworks"},
+    {"wind_charge", "Wind Charges", "wind", false, 5, "textures/items/wind_charge"},
+    {"web", "Cobwebs", "web", false, 7, "textures/blocks/web"},
 };
 
 constexpr const char* styleNames[] = {"Glow", "Frame", "Fill"};
+constexpr const char* places[] = {"Everywhere", "Hotbar while playing", "Inventories and chests"};
 
 // InventoryItemRenderer::render(MinecraftUIRenderContext&, IClientInstance&, UIControl&, int pass, RectangleArea&),
 // slot 16 of its vtable (1.26.65: +0x5756d60). Every item slot of the JSON UI is a control with its own clone of
@@ -186,9 +189,9 @@ int ItemGlow::iconKind(std::string_view name) { return kindOfName(name); }
 
 ItemGlow::ItemGlow()
     : Module("Totem Highlight",
-             "Totems glow in every slot: hotbar, inventory, offhand and chests, so you find the next one right away when "
-             "you re-totem. Crystals, anchors, glowstone and obsidian too if you want, each in its own color.") {
-    present("Item Highlight", "Totem", "highlight", "Totems and crystals glow in every slot.");
+             "Totems glow in every slot, so you find the next one right away. Crystals, anchors, pearls, golden apples and "
+             "more can glow too, each in its own color.") {
+    present("Item Highlight", "Totem", "highlight", "Totems and crystals glow.");
     icons::Kind list[IconCount];
     for (int k = 0; k < IconCount; k++) list[k] = {kinds[k].key, kinds[k].vanilla, kinds[k].top};
     offItemName = sigs::offset("item.name");
@@ -203,7 +206,7 @@ ItemGlow::ItemGlow()
 
 void ItemGlow::readSettings() {
     auto& s = settings();
-    for (int k = 0; k < KindCount; k++) {
+    for (int k = 0; k < IconCount; k++) {
         // s[key] would insert a null for every kind that was never saved, and that null ends up in config.json
         auto it = s.find(kinds[k].key);
         bool stored = it != s.end() && it->is_object();
@@ -216,10 +219,18 @@ void ItemGlow::readSettings() {
     style_ = std::clamp(config::read(s, "style", int(Glow)), 0, 2);
     strength_ = std::clamp(config::read(s, "strength", 80), 20, 100);
     pulse_ = config::read(s, "pulse", true);
-    sparkle_ = config::read(s, "sparkle", false);
+    where_ = std::clamp(config::read(s, "where", 0), 0, 2);
+    speed_ = std::clamp(config::read(s, "speed", 100), 25, 300);
+    width_ = std::clamp(config::read(s, "width", 100), 50, 300);
 }
 
 ItemGlow::~ItemGlow() { owner = nullptr; }
+
+bool ItemGlow::wants(int kind) const {
+    if (kind < 0 || kind >= IconCount || !on_[size_t(kind)].load(std::memory_order_relaxed)) return false;
+    const int where = where_.load(std::memory_order_relaxed);
+    return where == 0 || (where == 1) == input::gameMouse();
+}
 
 bool ItemGlow::available() const { return hooked; }
 
@@ -253,14 +264,13 @@ unsigned ItemGlow::colorOf(int kind) const {
 
 void ItemGlow::save() {
     auto& s = settings();
-    for (int k = 0; k < KindCount; k++) {
+    for (int k = 0; k < IconCount; k++) {
         s[kinds[k].key] = {{"on", on_[k].load()}, {"color", color_[k].load()}};
         if (color_[k] == swatchCount) own_[size_t(k)].store(s[kinds[k].key], "custom");
     }
     s["style"] = style_.load();
     s["strength"] = strength_.load();
     s["pulse"] = pulse_.load();
-    s["sparkle"] = sparkle_.load();
     saved();
 }
 
@@ -276,14 +286,15 @@ void ItemGlow::onFrame(ImDrawList* draw) {
         hasSlots_.store(!shown_.empty() || !pending_.empty(), std::memory_order_relaxed);
     }
     if (shown_.empty()) return;
-    float t = float(GetTickCount64() % 100000) / 1000.f;
+    float t = float(std::fmod(ImGui::GetTime(), 1000.0));
     for (auto& s : shown_) paint(draw, s, colorOf(s.kind), t);
 }
 
-void ItemGlow::paint(ImDrawList* draw, const Slot& s, ImU32 rgb, float t) const {
+void ItemGlow::paint(ImDrawList* draw, const Slot& s, unsigned rgb, float t) const {
     float px = s.px;
+    const float line = float(width_) / 100.f;
     float k = strength_ / 100.f;
-    float beat = pulse_ ? 0.78f + 0.22f * std::sin(t * 3.4f + s.x * 0.01f) : 1.f;
+    float beat = pulse_ ? 0.78f + 0.22f * std::sin(t * 3.4f * float(speed_) / 100.f + s.x * 0.01f) : 1.f;
     float pad = px;
     ImVec2 a{s.x - pad, s.y - pad}, b{s.x + s.w + pad, s.y + s.h + pad};
     float round = 3.f * px;
@@ -302,23 +313,23 @@ void ItemGlow::paint(ImDrawList* draw, const Slot& s, ImU32 rgb, float t) const 
         float band = pad + 0.5f * px;
         draw->AddRect({a.x + band * 0.5f, a.y + band * 0.5f}, {b.x - band * 0.5f, b.y - band * 0.5f}, theme::rgba(rgb, k * beat * 0.6f), round, 0, band);
     }
-    draw->AddRect(a, b, theme::rgba(rgb, std::min(1.f, k * beat * (style == Frame ? 1.f : 0.85f))), round, 0, (style == Frame ? 1.6f : 1.1f) * px);
-
-    if (!sparkle_) return;
-    float twinkle = 0.5f + 0.5f * std::sin(t * 5.1f + s.y * 0.03f);
-    ImVec2 c{b.x - 2.2f * px, a.y + 2.2f * px};
-    float r = (1.6f + 1.4f * twinkle) * px, w = r * 0.28f;
-    ImU32 star = theme::rgba(0xFFFFFF, k * (0.45f + 0.55f * twinkle));
-    draw->AddQuadFilled({c.x, c.y - r}, {c.x + w, c.y}, {c.x, c.y + r}, {c.x - w, c.y}, star);
-    draw->AddQuadFilled({c.x - r, c.y}, {c.x, c.y - w}, {c.x + r, c.y}, {c.x, c.y + w}, star);
+    draw->AddRect(a, b, theme::rgba(rgb, std::min(1.f, k * beat * (style == Frame ? 1.f : 0.85f))), round, 0, (style == Frame ? 1.6f : 1.1f) * px * line);
 }
 
 void ItemGlow::preview() {
-    float sc = ui::scale();
-    float slot = 40.f * sc, gap = 6.f * sc;
-    ImVec2 p = ImGui::GetCursorScreenPos();
-    ImDrawList* d = ImGui::GetWindowDrawList();
-    float t = float(GetTickCount64() % 100000) / 1000.f;
+    const scene::Canvas c = scene::canvas(0.17f);
+    if (c.seen) slots(c.d, c.a, c.b, c.unit);
+    if (!icons::fromPack(Totem) || !icons::fromPack(Crystal))
+        theme::hint("The icons come from your texture pack once a totem and a crystal have been in a slot.");
+}
+
+// five slots of an inventory with what glows in them
+void ItemGlow::slots(ImDrawList* d, ImVec2 from, ImVec2 to, float sc) {
+    scene::land(d, from, to);
+    d->AddRectFilled(from, to, IM_COL32(8, 6, 11, 120));
+    const float slot = std::round(40.f * sc), gap = std::round(6.f * sc);
+    const ImVec2 p{std::round((from.x + to.x - slot * 5.f - gap * 4.f) * 0.5f), std::round((from.y + to.y - slot) * 0.5f)};
+    float t = float(std::fmod(ImGui::GetTime(), 1000.0));
     int shown[] = {Totem, -1, Crystal, -1, Totem};
     for (int i = 0; i < 5; i++) {
         ImVec2 a{p.x + i * (slot + gap), p.y}, b{a.x + slot, a.y + slot};
@@ -333,10 +344,6 @@ void ItemGlow::preview() {
         Slot s{a.x + 4.f * sc, a.y + 4.f * sc, slot - 8.f * sc, slot - 8.f * sc, slot / 18.f, kind};
         paint(d, s, colorOf(kind), t);
     }
-    ImGui::Dummy({5.f * slot + 4.f * gap, slot + 4.f * sc});
-    if (!icons::fromPack(Totem) || !icons::fromPack(Crystal))
-        theme::hint("Until a totem and a crystal have been in a slot, the preview shows the game's own textures; after that the ones from your pack.");
-    ImGui::Dummy({0.f, 6.f * sc});
 }
 
 void ItemGlow::kindRow(int kind) {
@@ -353,55 +360,48 @@ void ItemGlow::kindRow(int kind) {
     }
     ImGui::SetCursorScreenPos({p.x, p.y + 26.f * sc});
     int color = color_[kind];
+    if (!on_[kind]) {
+        ImGui::PopID();
+        ImGui::Dummy({0.f, 1.f});
+        return;
+    }
     if (theme::ownSwatches("color", swatches, color, own_[size_t(kind)], on_[kind])) {
         color_[kind] = color;
         save();
     }
     ImGui::PopID();
-    ImGui::Dummy({0.f, 4.f * sc});
+    theme::gap(4.f);
 }
 
 void ItemGlow::drawSettings() {
-    float sc = ui::scale();
     preview();
     theme::heading("Look");
-    int style = style_;
-    if (theme::chips("style", styleNames, style)) {
-        style_ = style;
-        save();
-    }
-    ImGui::Dummy({0.f, 6.f * sc});
-    int strength = strength_;
-    if (theme::slider("Strength", &strength, 20, 100, "%d %%")) {
-        strength_ = strength;
-        save();
-    }
-    auto flag = [&](const char* label, std::atomic<bool>& value) {
-        if (!theme::toggleRow(label, value)) return;
-        value = !value;
-        save();
-    };
-    ImGui::Dummy({0.f, 4.f * sc});
-    flag("Pulse", pulse_);
-    flag("Sparkle", sparkle_);
-    ImGui::Dummy({0.f, 6.f * sc});
+    pick(nullptr, "style", styleNames, style_);
+    number("Strength", strength_, "strength", 20, 100, "%d %%");
+    pick("Where", "where", places, where_);
+
     theme::heading("Items");
-    for (int k = 0; k < KindCount; k++) kindRow(k);
-    ImGui::Dummy({0.f, 16.f * sc});
+    for (int k = 0; k < IconCount; k++) kindRow(k);
+
+    const theme::Aside more("More");
+    number("Line width", width_, "width", 50, 300, "%d %%");
+    flag("Pulse", pulse_, "pulse");
+    if (pulse_) number("Pulse speed", speed_, "speed", 25, 300, "%d %%");
 }
 
 
 static const i18n::Entry german[] = {
-    {"Totems and crystals glow in every slot.", "Totems und Crystals leuchten in jedem Slot."},
+    {"Totems and crystals glow.", "Totems und Crystals leuchten."},
     {"Look", "Aussehen"},
     {"Items", "Items"},
+    {"Totems", "Totems"},
     {"Bubblegum", "Kaugummi"},
     {"Mint", "Minze"},
     {"End Crystals", "End-Crystals"},
     {"Respawn Anchors", "Anker"},
     {"Pink", "Rosa"},
-    {"Until a totem and a crystal have been in a slot, the preview shows the game's own textures; after that the ones from your pack.",
-     "Bis Totem und Crystal einmal in einem Slot waren, zeigt die Vorschau die Texturen des Spiels, danach die aus deinem Pack."},
+    {"The icons come from your texture pack once a totem and a crystal have been in a slot.",
+     "Die Icons kommen aus deinem Texturenpaket, sobald Totem und Crystal einmal in einem Slot waren."},
     {"Purple", "Lila"},
     {"Sky", "Himmel"},
     {"Red", "Rot"},
@@ -409,12 +409,17 @@ static const i18n::Entry german[] = {
     {"Glow", "Leuchten"},
     {"Frame", "Rahmen"},
     {"Fill", "Fläche"},
-    {"Totems glow in every slot: hotbar, inventory, offhand and chests, so you find the next one right away when "
-     "you re-totem. Crystals, anchors, glowstone and obsidian too if you want, each in its own color.",
-     "Totems leuchten in jedem Slot: Hotbar, Inventar, Offhand und Kisten. So findest du beim Nachlegen sofort den nächsten. "
-     "Auf Wunsch auch Crystals, Anker, Glowstone und Obsidian, jedes in seiner Farbe."},
     {"Strength", "Stärke"},
     {"Pulse", "Pulsieren"},
-    {"Sparkle", "Glitzer"},
+    {"Totems glow in every slot, so you find the next one right away. Crystals, anchors, pearls, golden apples and more can "
+     "glow too, each in its own color.",
+     "Totems leuchten in jedem Slot, so findest du sofort den nächsten. Crystals, Anker, Perlen, goldene Äpfel und mehr "
+     "können auch leuchten, jedes in seiner Farbe."},
+    {"Line width", "Linienbreite"},
+    {"Pulse speed", "Tempo des Pulsierens"},
+    {"Where", "Wo"},
+    {"Everywhere", "Überall"},
+    {"Hotbar while playing", "Hotbar beim Spielen"},
+    {"Inventories and chests", "Inventar und Kisten"},
 };
 static const i18n::Table table(german);

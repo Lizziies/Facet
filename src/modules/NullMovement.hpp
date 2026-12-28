@@ -16,8 +16,8 @@ public:
     void drawSettings() override;
 
 private:
+    void applied() override { sync(); }
     void sync();
-    void save();
 
     std::atomic<bool> includeAd_{true};
     std::atomic<bool> includeWs_{false};

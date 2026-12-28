@@ -15,7 +15,7 @@ namespace {
 std::atomic<SnapLook*> instance{nullptr};
 std::atomic<int> view{0};
 constexpr const char* modes[] = {"Hold key", "Press to toggle"};
-constexpr const char* views[] = {"From the front", "From behind"};
+constexpr const char* views[] = {"In front of you", "Behind you"};
 
 void onState(bool on) {
     gameopts::setSnapPerspective(on ? (view.load(std::memory_order_relaxed) == 1 ? 1 : 2) : -1);
@@ -27,9 +27,9 @@ void onState(bool on) {
 
 SnapLook::SnapLook()
     : Module("Snaplook",
-             "Hold a key to see yourself from the front, for a quick look behind you. Letting go brings back the view "
-             "you had. The mouse still turns you as always.") {
-    present("Snaplook", "Visual", "freelook", "Hold a key for a quick look behind you.");
+             "Hold a key to see yourself from the front, for a quick look behind you. The mouse still turns you as always.") {
+    present("Snaplook", "Visual", "freelook", "Hold a key to look behind you.");
+    warning_ = "Servers that forbid FreeLook, such as The Hive, may count Snaplook as well. Leave it off there.";
     instance.store(this, std::memory_order_release);
 }
 
@@ -69,10 +69,8 @@ void SnapLook::onDisable() {
 }
 
 void SnapLook::save() {
-    auto& s = settings();
-    s["key"] = key_.load();
-    s["holdMode"] = holdMode_.load();
-    s["view"] = view_.load();
+    settings()["key"] = key_.load();
+    settings()["holdMode"] = holdMode_.load();
     saved();
     syncKey();
 }
@@ -89,29 +87,19 @@ void SnapLook::drawSettings() {
         save();
     }
 
-    int v = view_.load();
-    if (theme::chips("snapView", views, v)) {
-        view_ = v;
-        save();
-    }
-    theme::hint("From the front shows your face, like the game's second camera view; from behind is the first third "
-                "person view. Default key is V when running solo. It lets go when you open a screen or pause.");
+    theme::gap();
+    pick("Camera", "view", views, view_);
 }
 
 static const i18n::Entry german[] = {
-    {"Hold a key to see yourself from the front, for a quick look behind you. Letting go brings back the view "
-     "you had. The mouse still turns you as always.",
-     "Halte eine Taste, um dich von vorne zu sehen, für einen schnellen Blick nach hinten. Beim Loslassen kommt deine "
-     "vorherige Ansicht zurück. Die Maus dreht dich weiter wie immer."},
-    {"Hold a key for a quick look behind you.", "Taste halten für einen schnellen Blick nach hinten."},
+    {"Hold a key to look behind you.", "Taste halten, nach hinten schauen."},
     {"{} handles the camera, so Facet's Snaplook rests to avoid key conflicts.",
      "{} steuert die Kamera, deshalb ruht Facets Snaplook, um Tastenkonflikte zu vermeiden."},
+    {"Servers that forbid FreeLook, such as The Hive, may count Snaplook as well. Leave it off there.",
+     "Server, die FreeLook verbieten, zum Beispiel The Hive, können Snaplook dazuzählen. Lass es dort aus."},
     {"Snaplook key", "Snaplook-Taste"},
-    {"From the front", "Von vorne"},
-    {"From behind", "Von hinten"},
-    {"From the front shows your face, like the game's second camera view; from behind is the first third "
-     "person view. Default key is V when running solo. It lets go when you open a screen or pause.",
-     "Von vorne zeigt dein Gesicht wie die zweite Kameraansicht des Spiels, von hinten ist die erste Third-Person-"
-     "Ansicht. Standardtaste im Alleinbetrieb ist V. Es lässt los, wenn du ein Menü öffnest oder pausierst."},
+    {"Hold a key to see yourself from the front, for a quick look behind you. The mouse still turns you as always.",
+     "Halte eine Taste, um dich von vorne zu sehen, für einen schnellen Blick nach hinten. Die Maus dreht dich weiter wie "
+     "immer."},
 };
 static const i18n::Table table(german);

@@ -1,10 +1,10 @@
 #pragma once
 
 #include "Module.hpp"
+#include "ui/Theme.hpp"
 
 #include <atomic>
 
-// Custom depth-tested 3D block selection outline rendered via Minecraft's native Tessellator and mSelectionBoxMaterial.
 class BlockOutline : public Module {
 public:
     BlockOutline();
@@ -13,15 +13,23 @@ public:
     void onDisable() override;
     void readSettings() override;
     void drawSettings() override;
+    void preview() override;
 
 private:
+    ImVec4 color() const;
+    void applied() override { sync(); }
     void sync();
-    void save();
+    void tick(uintptr_t player);
 
-    std::atomic<int> swatch_{0}; // 0 = Facet Pink
+    std::atomic<int> swatch_{0};
     std::atomic<bool> rainbow_{false};
     std::atomic<bool> hideVanilla_{true};
     std::atomic<int> opacity_{90};
-    std::atomic<int> thickness_{1}; // 1..3 nested passes
-    float hue_ = 338.f, sat_ = 42.f, val_ = 95.f;
+    std::atomic<int> thickness_{1}, fill_{0}, pace_{100};
+    std::atomic<bool> shaped_{true}, armed_{true}, ownFill_{false};
+    std::atomic<int> fillSwatch_{4};
+    theme::Own own_, fillOwn_;
+    uintptr_t held_ = 0;
+    int heldFor_ = 0;
+    bool weapon_ = false;
 };

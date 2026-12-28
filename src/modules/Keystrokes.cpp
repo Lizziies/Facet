@@ -1,29 +1,50 @@
 #include "Keystrokes.hpp"
 #include "core/Lang.hpp"
 #include "hook/Input.hpp"
+#include "ui/Readout.hpp"
 #include "ui/Theme.hpp"
 #include "ui/Ui.hpp"
 
 #include <algorithm>
-#include <cfloat>
 #include <cmath>
+#include <span>
 #include <string>
 
 namespace {
-constexpr const char* ksStyles[] = {"Facet glass", "Minimal"};
 
-ImU32 blendCol(ImU32 a, ImU32 b, float t) {
-    ImVec4 x = ImGui::ColorConvertU32ToFloat4(a), y = ImGui::ColorConvertU32ToFloat4(b);
-    return ImGui::ColorConvertFloat4ToU32({x.x + (y.x - x.x) * t, x.y + (y.y - x.y) * t, x.z + (y.z - x.z) * t, x.w + (y.w - x.w) * t});
+constexpr const char* pressedColors[] = {"Contrast", "Accent", "Custom"};
+constexpr const char* layouts[] = {"Like on the keyboard", "In one row"};
+constexpr const char* faces[] = {"Letters", "Arrows", "Nothing on them"};
+constexpr const char* lights[] = {"The whole key", "Only the frame"};
+constexpr float keySize = 48.f, clickSize = 38.f, barSize = 22.f, moveSize = 26.f;
+
+std::string shortName(int vk) {
+    switch (vk) {
+    case 0: return "-";
+    case VK_SHIFT: return "Shift";
+    case VK_CONTROL: return i18n::tr("Ctrl");
+    case VK_MENU: return "Alt";
+    case VK_UP: return i18n::tr("Up");
+    case VK_DOWN: return i18n::tr("Down");
+    case VK_LEFT: return i18n::tr("Left");
+    case VK_RIGHT: return i18n::tr("Right");
+    default: return theme::keyName(vk);
+    }
 }
+
+void arrow(ImDrawList* d, ImVec2 mid, float reach, size_t way, ImU32 color) {
+    constexpr ImVec2 to[] = {{0.f, -1.f}, {-1.f, 0.f}, {0.f, 1.f}, {1.f, 0.f}};
+    const ImVec2 dir = to[way], side{-dir.y, dir.x};
+    d->AddTriangleFilled(mid + dir * (reach * 0.75f), mid - dir * (reach * 0.55f) + side * reach, mid - dir * (reach * 0.55f) - side * reach, color);
+}
+
 }
 
 Keystrokes::Keystrokes()
     : Module("Keystrokes",
-             "Shows your WASD keys, jump bar and left/right mouse buttons with live CPS on screen. "
-             "Reads the live input stream directly without polling the kernel, adding zero input latency.") {
-    present("Keystrokes", "HUD", "keys", "WASD, mouse buttons, jump bar and live CPS.");
-    hud::add({this, &place_, [this](float k) { return measure(k); }, [this](ImVec2 size) { return spot(size); },
+             "Shows the keys you hold as they are set in Minecraft, and both mouse buttons with your clicks per second.") {
+    present("Keystrokes", "HUD", "keys", "WASD, mouse and space bar.");
+    hud::add({this, &place_, [this](float k) { return measure(k); }, [this](ImVec2) { return spot(); },
               [this](ImDrawList* d, ImVec2 at, float k, float alpha) { paint(d, at, k, alpha, true); }});
 }
 
@@ -33,7 +54,19 @@ void Keystrokes::readSettings() {
     mouse_ = setting("mouse", true);
     cps_ = setting("cps", true);
     space_ = setting("space", true);
-    style_ = std::clamp(setting("style", 0), 0, int(std::size(ksStyles)) - 1);
+    moves_ = setting("moves", false);
+    walk_ = setting("walk", true);
+    buttons_ = setting("buttons", true);
+    layout_ = std::clamp(setting("layout", 0), 0, int(std::size(layouts)) - 1);
+    faces_ = std::clamp(setting("faces", 0), 0, int(std::size(faces)) - 1);
+    lights_ = std::clamp(setting("lights", 0), 0, int(std::size(lights)) - 1);
+    letters_ = std::clamp(setting("letters", 0), 0, int(std::size(readout::colors)) - 1);
+    letterOwn_.load(settings(), "lettersCustom");
+    pressed_ = std::clamp(setting("pressed", 1), 0, int(std::size(pressedColors)) - 1);
+    own_.load(settings(), "pressedCustom");
+    gap_ = std::clamp(setting("gap", -1), -1, 20);
+    if (setting("style", 0) == 1 && !settings().contains("look")) settings()["look"] = {{"boxAlpha", 28}, {"shine", 0}, {"shadow", 0}, {"frame", int(look::NoFrame)}};
+    settings().erase("style");
     place_.load(settings());
 }
 
@@ -42,88 +75,119 @@ void Keystrokes::onEnable() {
     lastPress_ = {input::clicksSoFar(0), input::clicksSoFar(1)};
 }
 
+void Keystrokes::work() {
+    const ULONGLONG now = GetTickCount64();
+    if (!enabled() || now - readAt_ < 3000) return;
+    readAt_ = now;
+    if (auto options = locale::newestOptions(); !options.empty()) gamekeys::refresh(options);
+}
+
 void Keystrokes::onDisable() {
     input::countClicks(false);
     lit_.fill(0.f);
 }
 
-ImVec2 Keystrokes::measure(float k) const {
-    float s = std::max(place_.textMul(), place_.numberMul());
-    float key = std::round(36.f * k * s), gap = std::round(4.f * k * s);
-    float w = key * 3.f + gap * 2.f;
-    float h = key * 2.f + gap;
-    if (mouse_) h += gap + std::round(30.f * k * s);
-    if (space_) h += gap + std::round(20.f * k * s);
-    return {w, h};
+const Keystrokes::Labels& Keystrokes::labels() const {
+    const gamekeys::Keys keys = gamekeys::current();
+    const locale::Code language = i18n::current();
+    if (labels_.language == language && labels_.keys == keys) return labels_;
+    labels_ = {keys, language, {shortName(keys.forward[0]), shortName(keys.left[0]), shortName(keys.back[0]), shortName(keys.right[0]),
+                                shortName(keys.sneak[0]), shortName(keys.sprint[0])}};
+    return labels_;
 }
 
-ImVec2 Keystrokes::spot(ImVec2) const {
-    float sc = ui::scale();
-    return {std::round(12.f * sc), std::round(118.f * sc)};
-}
+int Keystrokes::between() const { return gap_ >= 0 ? gap_.load() : place_.face().keys; }
 
-void Keystrokes::paint(ImDrawList* d, ImVec2 at, float k, float alpha, bool sample) {
-    float s = std::max(place_.textMul(), place_.numberMul());
-    float key = std::round(36.f * k * s), gap = std::round(4.f * k * s);
-    float w = key * 3.f + gap * 2.f;
-    bool minimal = style_.load() == 1;
-    auto drawKey = [&](ImVec2 a, ImVec2 b, const char* top, const char* sub, float f) {
-        ImU32 bg = minimal ? blendCol(IM_COL32(0, 0, 0, int(65 * alpha)), theme::accent(0.55f * alpha), f)
-                           : blendCol(theme::panel(0.76f * alpha), theme::accent(0.85f * alpha), f);
-        d->AddRectFilled(a, b, bg);
-        if (!minimal) {
-            d->AddRect(a, b, f > 0.2f ? theme::accent(alpha) : theme::line(0.9f * alpha));
-            if (f > 0.05f) d->AddRectFilled({a.x, b.y - std::max(1.f, std::round(2.f * k))}, b, theme::accent2(alpha * f));
-        }
-        ImU32 ink = f > 0.55f && !minimal ? IM_COL32(20, 14, 18, int(255 * alpha)) : theme::text(alpha);
-        float ts = (sub && *sub ? 12.f : 14.f) * place_.textFactor();
-        ImVec2 sz = theme::bold()->CalcTextSizeA(ts, FLT_MAX, 0.f, top);
-        if (sub && *sub) {
-            float ss = 10.f * place_.numberFactor();
-            ImVec2 ssz = theme::mono()->CalcTextSizeA(ss, FLT_MAX, 0.f, sub);
-            float totalH = sz.y + ssz.y + std::round(1.f * k);
-            float y0 = std::round(a.y + (b.y - a.y - totalH) * 0.5f);
-            d->AddText(theme::bold(), ts, {std::round(a.x + (b.x - a.x - sz.x) * 0.5f), y0}, ink, top);
-            d->AddText(theme::mono(), ss, {std::round(a.x + (b.x - a.x - ssz.x) * 0.5f), y0 + sz.y + std::round(1.f * k)},
-                       f > 0.55f && !minimal ? ink : theme::muted(alpha), sub);
-        } else {
-            d->AddText(theme::bold(), ts,
-                       {std::round(a.x + (b.x - a.x - sz.x) * 0.5f), std::round(a.y + (b.y - a.y - sz.y) * 0.5f)}, ink, top);
-        }
+float Keystrokes::factor(float k) const { return k * std::max(place_.textMul(), place_.numberMul()); }
+
+Keystrokes::Board Keystrokes::board(float k) const {
+    const float f = factor(k), key = std::round(keySize * f), gap = std::round(float(between()) * k);
+    const bool row = layout_ == 1, walk = walk_ || !(mouse_ || moves_ || space_);
+    Board b;
+    ImVec2 at{};
+    auto add = [&](Key which, ImVec2 p, ImVec2 size) {
+        b.cells[b.count++] = {which, p, size};
+        b.size = {std::max(b.size.x, p.x + size.x), std::max(b.size.y, p.y + size.y)};
     };
-
-    float v[7];
-    if (sample) {
-        v[0] = 0.85f; v[1] = 0.f; v[2] = 0.f; v[3] = 0.f; v[4] = 0.6f; v[5] = 0.f; v[6] = 0.f;
-    } else {
-        for (int i = 0; i < 7; i++) v[i] = lit_[size_t(i)];
+    auto next = [&](Key which, float wide) {
+        add(which, {at.x, 0.f}, {std::round(wide), key});
+        at.x = b.size.x + gap;
+    };
+    if (row) {
+        if (walk)
+            for (Key each : {Forward, Left, Back, Right}) next(each, key);
+        if (mouse_) next(MouseLeft, key * 1.25f), next(MouseRight, key * 1.25f);
+        if (moves_) next(Sneak, key * 1.35f), next(Sprint, key * 1.35f);
+        if (space_) next(Jump, key * 2.f);
+        return b;
     }
-
-    float y = at.y;
-    drawKey({at.x + key + gap, y}, {at.x + key * 2.f + gap, y + key}, "W", nullptr, v[0]);
-    y += key + gap;
-    drawKey({at.x, y}, {at.x + key, y + key}, "A", nullptr, v[1]);
-    drawKey({at.x + key + gap, y}, {at.x + key * 2.f + gap, y + key}, "S", nullptr, v[2]);
-    drawKey({at.x + (key + gap) * 2.f, y}, {at.x + w, y + key}, "D", nullptr, v[3]);
-    y += key + gap;
-
-    if (mouse_) {
-        float mh = std::round(30.f * k * s);
-        float mw = std::floor((w - gap) * 0.5f);
-        std::string lc = cps_ ? std::to_string(sample ? 14 : input::clicksPerSecond(0)) + " CPS" : "";
-        std::string rc = cps_ ? std::to_string(sample ? 11 : input::clicksPerSecond(1)) + " CPS" : "";
-        drawKey({at.x, y}, {at.x + mw, y + mh}, "LMB", lc.c_str(), v[4]);
-        drawKey({at.x + w - mw, y}, {at.x + w, y + mh}, "RMB", rc.c_str(), v[5]);
-        y += mh + gap;
+    const float w = key * 3.f + gap * 2.f, right = w - std::floor((w - gap) * 0.5f);
+    auto pair = [&](Key one, Key two, float tall) {
+        add(one, {0.f, at.y}, {std::floor((w - gap) * 0.5f), tall});
+        add(two, {right, at.y}, {std::floor((w - gap) * 0.5f), tall});
+        at.y += tall + gap;
+    };
+    if (walk) {
+        const float step = key + gap;
+        add(Forward, {step, 0.f}, {key, key});
+        for (int i = 0; i < 3; i++) add(Key(Left + i), {step * float(i), step}, {key, key});
+        at.y = step * 2.f;
     }
-    if (space_) {
-        float sh = std::round(20.f * k * s);
-        ImVec2 sa{at.x, y}, sb{at.x + w, y + sh};
-        drawKey(sa, sb, "", nullptr, v[6]);
-        float bw = std::round(w * 0.42f), bh = std::max(2.f, std::round(2.f * k));
-        ImVec2 ba{std::round(sa.x + (w - bw) * 0.5f), std::round(sa.y + (sh - bh) * 0.5f)};
-        ImU32 lineCol = v[6] > 0.55f && !minimal ? IM_COL32(20, 14, 18, int(255 * alpha)) : theme::text(alpha);
-        d->AddRectFilled(ba, {ba.x + bw, ba.y + bh}, lineCol);
+    if (mouse_) pair(MouseLeft, MouseRight, std::round(clickSize * f));
+    if (moves_) pair(Sneak, Sprint, std::round(moveSize * f));
+    if (space_) add(Jump, {0.f, at.y}, {w, std::round(barSize * f)});
+    return b;
+}
+
+ImVec2 Keystrokes::spot() const {
+    return {look::margin(), std::round(readout::below(118.f * ui::scale()))};
+}
+
+void Keystrokes::paint(ImDrawList* d, ImVec2 at, float k, float alpha, bool sample) const {
+    constexpr std::array<float, Keys> shown{0.92f, 0.f, 0.f, 0.f, 0.92f, 0.f, 0.f, 0.f, 0.92f};
+    const auto& lit = sample ? shown : lit_;
+    const look::Look& l = place_.face();
+    const bool boxed = l.boxAlpha > 0, frames = lights_ == 1, bare = !boxed && l.style == look::Plain;
+    const float f = factor(k);
+    const ImU32 hue = pressed_ == 0 ? look::ink(l, boxed) : pressed_ == 2 ? theme::rgba(own_.rgb(), 1.f) : 0;
+    const look::Type letter = look::title(l, 16.f * k * l.grown * place_.textMul()), name = look::title(l, 12.5f * k * l.grown * place_.textMul());
+    const look::Type count = look::figures(l, (buttons_ ? 11.f : 15.f) * k * l.grown * place_.numberMul());
+    const ImU32 ink = letters_ == 0 ? look::ink(l, boxed) : look::legible(l, boxed, letters_ == 1 ? theme::accent2(1.f) : theme::rgba(letterOwn_.rgb(), 1.f)), soft = look::quiet(l, boxed);
+    const auto& texts = labels().text;
+
+    for (const Board b = board(k); const Cell& c : std::span(b.cells).first(b.count)) {
+        const float on = lit[c.key];
+        look::Box box{at + c.at, at + c.at + c.size};
+        box.lit = frames ? 0.f : on;
+        box.flash = frames ? on : 0.f;
+        box.hue = hue;
+        if (!bare) look::box(d, l, box, k, alpha);
+        const ImVec2 mid = (box.a + box.b) * 0.5f;
+        const auto on_ = [&](ImU32 rest) { return frames || bare ? look::mix(rest, look::legible(l, boxed, hue ? hue : theme::accent2(1.f)), on) : look::onLit(l, on, rest, hue); };
+        const auto write = [&](const look::Type& t, ImVec2 p, std::string_view text, ImU32 rest) {
+            look::put(d, l, t, {p.x - look::width(t, text) * 0.5f, p.y}, on_(rest), text, k, alpha);
+        };
+        const auto fit = [&](std::string_view text, bool big) {
+            const float room = c.size.x - 6.f * f;
+            if (big && look::width(letter, text) <= room) return write(letter, mid, text, ink);
+            const float full = look::width(name, text);
+            write(full <= room ? name : look::title(l, 12.5f * k * l.grown * place_.textMul() * room / full), mid, text, ink);
+        };
+        if (c.key <= Right) {
+            if (faces_ == 0) fit(texts[c.key], true);
+            else if (faces_ == 1) arrow(d, mid, std::round(7.f * f), c.key, look::fade(on_(ink), alpha));
+        } else if (c.key == MouseLeft || c.key == MouseRight) {
+            const bool second = c.key == MouseRight, both = buttons_ && cps_;
+            const std::string clicks = cps_ ? std::to_string(sample ? (second ? 8 : 12) : input::clicksPerSecond(second)) : std::string{};
+            const float part = both ? std::round(c.size.y * (layout_ == 1 ? 0.16f : 0.19f)) : 0.f;
+            if (buttons_) write(name, {mid.x, mid.y - part}, second ? "RMB" : "LMB", ink);
+            if (cps_) write(count, {mid.x, mid.y + part}, both ? clicks + " CPS" : clicks, both ? soft : ink);
+        } else if (c.key == Jump) {
+            const ImVec2 half{std::round(c.size.x * 0.18f), std::max(1.f, std::round(1.25f * k))}, p{std::round(mid.x), std::round(mid.y)};
+            d->AddRectFilled(p - half, p + half, look::fade(on_(ink), alpha));
+        } else {
+            fit(texts[c.key == Sneak ? 4 : 5], false);
+        }
     }
 }
 
@@ -133,77 +197,88 @@ void Keystrokes::onFrame(ImDrawList* draw) {
         return;
     }
     bool playing = input::gameMouse() && !ui::capturing();
-    bool down[7] = {
-        playing && input::liveKey('W'),
-        playing && input::liveKey('A'),
-        playing && input::liveKey('S'),
-        playing && input::liveKey('D'),
-        playing && input::liveMouse(0),
-        playing && input::liveMouse(1),
-        playing && input::liveKey(VK_SPACE),
+    const gamekeys::Keys game = gamekeys::current();
+    auto held = [&](const gamekeys::Codes& codes) {
+        return playing && std::ranges::any_of(codes, [](int vk) { return vk > 0 && input::liveKey(vk); });
     };
+    std::array<bool, Keys> down{held(game.forward), held(game.left), held(game.back), held(game.right),
+                                playing && input::liveMouse(0), playing && input::liveMouse(1), held(game.jump)};
+    if (moves_) down[Sneak] = held(game.sneak), down[Sprint] = held(game.sprint);
     for (int b = 0; b < 2; ++b) {
         auto n = input::clicksSoFar(b);
         if (playing && n != lastPress_[b]) down[4 + b] = true;
         lastPress_[b] = n;
     }
     float ms = ImGui::GetIO().DeltaTime * 1000.f;
-    for (int i = 0; i < 7; i++) {
-        float& f = lit_[size_t(i)];
-        int duration = (i == 4 || i == 5) ? clickFade_.load() : keyFade_.load();
+    for (size_t i = 0; i < Keys; i++) {
+        float& f = lit_[i];
+        const int duration = i == MouseLeft || i == MouseRight ? clickFade_.load() : keyFade_.load();
         f = down[i] ? 1.f : std::max(0.f, f - ms / float(duration));
     }
     float k = place_.scale();
     ImVec2 size = measure(k);
     int from = draw->VtxBuffer.Size;
-    paint(draw, place_.at(size, spot(size)), k, 1.f, false);
+    paint(draw, place_.at(size, spot()), k, 1.f, false);
     hud::dim(draw, from, place_.opacity);
 }
 
+void Keystrokes::drawText() {
+    pick("Arrangement", "layout", layouts, layout_);
+    std::atomic<int> apart{between()};
+    if (number("Gap between the keys", apart, "gap", 0, 20, "%d px", nullptr, &place_)) gap_ = apart.load();
+    theme::heading("Colors");
+    ink("Pressed keys", "pressed", pressedColors, pressed_, own_);
+    ink("Color of the letters", "letters", readout::colors, letters_, letterOwn_);
+    pick("What lights up", "lights", lights, lights_);
+}
+
 void Keystrokes::drawSettings() {
-    hud::settings(place_);
-    theme::heading("Look");
-    int st = style_;
-    if (theme::chips("ksStyle", ksStyles, st)) {
-        style_ = st;
-        settings()["style"] = st;
-        saved();
+    theme::heading("Keys");
+    flag("Walking keys", walk_, "walk");
+    if (walk_) pick(nullptr, "faces", faces, faces_);
+    flag("Mouse buttons", mouse_, "mouse");
+    if (mouse_) {
+        if (flag("LMB and RMB on them", buttons_, "buttons") && !buttons_ && !cps_) cps_ = settings()["cps"] = true;
+        if (flag("Clicks per second on them", cps_, "cps") && !cps_ && !buttons_) buttons_ = settings()["buttons"] = true;
     }
-    auto flag = [&](const char* label, std::atomic<bool>& v, const char* key) {
-        bool on = v;
-        if (!theme::toggleRow(label, on)) return;
-        v = !on;
-        settings()[key] = !on;
-        saved();
-    };
-    flag("Show mouse buttons (LMB / RMB)", mouse_, "mouse");
-    if (mouse_) flag("Show live CPS on mouse buttons", cps_, "cps");
-    flag("Show space bar", space_, "space");
-    int keyMs = keyFade_, mouseMs = clickFade_;
-    if (theme::slider("Key fade", &keyMs, 40, 1000, "%d ms")) {
-        keyFade_ = keyMs;
-        settings()["keyFadeMs"] = keyMs;
-        saved();
-    }
-    if (mouse_ && theme::slider("Mouse button fade", &mouseMs, 40, 1000, "%d ms")) {
-        clickFade_ = mouseMs;
-        settings()["clickFadeMs"] = mouseMs;
-        saved();
-    }
+    flag("Space bar", space_, "space");
+    flag("Sneak and sprint", moves_, "moves");
+}
+
+void Keystrokes::drawRare() {
+    number("Key fade", keyFade_, "keyFadeMs", 40, 1000, "%d ms", "How long a key stays lit after you let it go.");
+    if (mouse_) number("Mouse button fade", clickFade_, "clickFadeMs", 40, 1000, "%d ms");
 }
 
 static const i18n::Entry german[] = {
+    {"WASD, mouse and space bar.", "WASD, Maus und Leertaste."},
+    {"Shows the keys you hold as they are set in Minecraft, and both mouse buttons with your clicks per second.",
+     "Zeigt, welche Tasten du hältst, so wie sie in Minecraft eingestellt sind, und beide Maustasten mit deinen Klicks pro Sekunde."},
+    {"Keys", "Tasten"},
+    {"Arrangement", "Anordnung"},
+    {"Like on the keyboard", "Wie auf der Tastatur"},
+    {"In one row", "In einer Reihe"},
+    {"Walking keys", "Lauftasten"},
+    {"Letters", "Buchstaben"},
+    {"Arrows", "Pfeile"},
+    {"Nothing on them", "Ohne Text"},
+    {"Mouse buttons", "Maustasten"},
+    {"LMB and RMB on them", "LMB und RMB darauf"},
+    {"Clicks per second on them", "Klicks pro Sekunde darauf"},
+    {"Space bar", "Leertaste"},
+    {"Sneak and sprint", "Schleichen und Sprinten"},
+    {"Gap between the keys", "Abstand zwischen den Tasten"},
+    {"Pressed keys", "Gedrückte Tasten"},
+    {"What lights up", "Was aufleuchtet"},
+    {"The whole key", "Die ganze Taste"},
+    {"Only the frame", "Nur der Rahmen"},
+    {"Color", "Farbe"},
+    {"Color of the letters", "Farbe der Buchstaben"},
     {"Key fade", "Nachleuchten der Tasten"},
+    {"How long a key stays lit after you let it go.", "Wie lange eine Taste nach dem Loslassen noch leuchtet."},
     {"Mouse button fade", "Nachleuchten der Maustasten"},
-    {"WASD, mouse buttons, jump bar and live CPS.", "WASD, Maustasten, Leertaste und Live-CPS."},
-    {"Shows your WASD keys, jump bar and left/right mouse buttons with live CPS on screen. "
-     "Reads the live input stream directly without polling the kernel, adding zero input latency.",
-     "Zeigt WASD, Leertaste sowie Links- und Rechtsklick samt Live-CPS an. "
-     "Liest den Eingabestrom direkt ohne extra Systemaufrufe und ohne Input-Lag."},
-    {"Facet glass", "Facet-Glas"},
-    {"Minimal", "Minimal"},
-    {"Show mouse buttons (LMB / RMB)", "Maustasten (LMB / RMB) zeigen"},
-    {"Show live CPS on mouse buttons", "Live-CPS auf Maustasten zeigen"},
-    {"Show space bar", "Leertaste zeigen"},
+    {"Ctrl", "Strg"},
+    {"Up", "Hoch"},
+    {"Down", "Runter"},
 };
 static const i18n::Table table(german);

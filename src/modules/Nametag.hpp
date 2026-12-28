@@ -1,10 +1,10 @@
 #pragma once
 
 #include "Module.hpp"
+#include "ui/Theme.hpp"
 
 #include <atomic>
 
-// Controls entity nametag rendering: own nametag in third person, hide, background & text colour, opacity and scale.
 class Nametag : public Module {
 public:
     Nametag();
@@ -13,10 +13,13 @@ public:
     void onDisable() override;
     void readSettings() override;
     void drawSettings() override;
+    void preview() override;
 
 private:
     void sync();
-    void save();
+    void applied() override { sync(); }
+    unsigned backColor() const;
+    unsigned textColor() const;
 
     std::atomic<bool> showOwn_{true};
     std::atomic<bool> hide_{false};
@@ -27,4 +30,5 @@ private:
     std::atomic<int> bgSwatch_{0};
     std::atomic<bool> customText_{false};
     std::atomic<int> textSwatch_{0};
+    theme::Own bgOwn_, textOwn_;
 };

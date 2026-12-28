@@ -1,11 +1,14 @@
 #include "TotemLock.hpp"
 #include "ItemGlow.hpp"
+#include "core/Clock.hpp"
 #include "core/Lang.hpp"
 #include "core/Log.hpp"
 #include "game/Equipment.hpp"
+#include "game/Memory.hpp"
 #include "game/World.hpp"
 #include "hook/Dx.hpp"
 #include "hook/Input.hpp"
+#include "sig/Sigs.hpp"
 #include "ui/Theme.hpp"
 #include "ui/Ui.hpp"
 
@@ -29,6 +32,8 @@ bool listeningDropKey = false;
 void onPickedDropKey(int vk) { pickedDropKey.store(vk, std::memory_order_release); }
 
 enum Kind { Empty, Totem, Refill, Swap, Other };
+
+constexpr const char* dropNames[] = {"Every item", "Only what you fight with"};
 
 struct Seen {
     totemlock::Rect r;
@@ -65,6 +70,20 @@ Kind kindOf(uintptr_t item, int glow) {
     if (id == "minecraft:ender_pearl") return Refill;
     if (id == "minecraft:crossbow" || id == "minecraft:experience_bottle") return Swap;
     return Other;
+}
+
+bool fighting(uintptr_t player) {
+    static uintptr_t seen = 0;
+    static bool keep = true;
+    const uintptr_t stack = world::carriedItem(player), item = stack ? mem::pointer(mem::pointer(stack + sigs::offset("stack.item", 8))) : 0;
+    if (!item) return false;
+    if (item == std::exchange(seen, item)) return keep;
+    const std::string id = equip::itemId(item);
+    static constexpr const char* names[] = {"totem", "crystal", "anchor", "glowstone", "obsidian", "pearl", "golden_apple", "experience",
+                                            "sword", "_axe", "pickaxe", "mace", "trident", "bow", "shield", "helmet",
+                                            "chestplate", "leggings", "boots", "elytra", "wind_charge"};
+    keep = std::any_of(std::begin(names), std::end(names), [&](const char* n) { return id.find(n) != std::string::npos; });
+    return keep;
 }
 
 bool inHotbar(const std::vector<const Seen*>& fresh, const Seen& hit) {
@@ -109,7 +128,7 @@ bool cursor(float& x, float& y) {
 void flash(const Seen& s, ULONGLONG now) {
     flashRect = s.r;
     flashTotem = s.kind == Totem;
-    flashAt = now;
+    flashAt = fine::ms();
 }
 
 // Runs on whichever thread reads the mouse when a press starts in an open screen.
@@ -186,11 +205,9 @@ void seen(const Rect& r, uintptr_t item, int glowKind) {
 
 TotemLock::TotemLock()
     : Module("Totem Lock",
-             "Three independent inventory safeguards in one module: Drop Lock blocks accidental Q presses, "
-             "Container Hotbar Lock blocks number keys 1–9 in open inventories and chests (replacing the InventoryL "
-             "resource pack while keeping Shift+click intact), and Clutch Lock keeps plain misclicks off your slots "
-             "whenever totems are visible. Purely client-side input filtering, nothing extra is sent.") {
-    present("Inventory Lock", "Totem", "lock", "Drop Lock (Q), Container Hotbar Lock (1–9) and Clutch Lock.");
+             "Keeps you from dropping items with Q, from moving them with the number keys and from misclicks around your "
+             "totems. Every lock on its own.") {
+    present("Inventory Lock", "Totem", "lock", "Protects your totems and hotbar.");
     world::onTick([this](uintptr_t player) { tick(player); }, "Inventory Lock tick");
     self = this;
 }
@@ -209,6 +226,7 @@ void TotemLock::syncInput() {
 void TotemLock::readSettings() {
     dropLock_ = setting("dropLock", false);
     dropKey_ = std::clamp(setting("dropKey", int('Q')), 8, 254);
+    dropWhat_ = std::clamp(setting("dropWhat", 0), 0, 1);
     hotbarLock_ = setting("hotbarLock", false);
     clutchLock_ = setting("clutchLock", true);
     flash_ = setting("flash", true);
@@ -220,6 +238,7 @@ void TotemLock::tick(uintptr_t player) {
     // Clear stale container hint if no item slots were drawn recently
     if (input::gameMouse() || GetTickCount64() - lastSlotAt.load(std::memory_order_relaxed) > 220)
         input::setContainerOpenHint(false);
+    if (dropLock_.load(std::memory_order_relaxed)) input::pauseDropLock(dropWhat_ == 1 && !fighting(player));
     if (!clutchLock_.load(std::memory_order_relaxed)) return;
     game::Ref me = equip::refOf(player);
     auto hand = equip::ready(me) ? equip::offhand(me) : equip::Hand::Unknown;
@@ -251,7 +270,7 @@ void TotemLock::onDisable() {
     slots.clear();
 }
 
-bool TotemLock::draws() const { return flash_ && GetTickCount64() - flashAt.load() < flashMs; }
+bool TotemLock::draws() const { return flash_ && fine::ms() - flashAt.load() < flashMs; }
 
 void TotemLock::onFrame(ImDrawList* draw) {
     if (!draws()) return;
@@ -262,7 +281,7 @@ void TotemLock::onFrame(ImDrawList* draw) {
         r = flashRect;
         totem = flashTotem;
     }
-    float t = float(GetTickCount64() - flashAt.load()) / float(flashMs);
+    float t = float(fine::ms() - flashAt.load()) / float(flashMs);
     float alpha = 1.f - t * t;
     float px = std::max(1.f, r.px);
     ImVec2 a{r.x - px, r.y - px}, b{r.x + r.w + px, r.y + r.h + px};
@@ -302,49 +321,31 @@ void TotemLock::drawSettings() {
         }
     }
 
-    const bool slotsOk = ItemGlow::slotsReadable();
-    theme::heading("Locks");
-    auto flag = [&](const char* label, std::atomic<bool>& value, bool usable = true) {
-        if (!theme::toggleRow(label, value, usable)) return;
-        value = !value;
-        save();
-    };
-    flag("Drop Lock (block Q / drop key)", dropLock_);
+    const bool slotsOk = settable(ItemGlow::slotsReadable());
+    bool changed = flag("Lock the drop key", dropLock_, "dropLock", "Chat and signs are never blocked. Turn a lock off for a moment to drop or sort items.");
     if (dropLock_) {
         std::string shown = listeningDropKey ? i18n::tr("Press a key …") : theme::keyName(dropKey_.load());
-        if (theme::buttonRow("Drop key to block", shown.c_str()) && !listeningDropKey) {
+        if (theme::buttonRow("Drop key", shown.c_str()) && !listeningDropKey) {
             pickedDropKey.store(-1, std::memory_order_relaxed);
             listeningDropKey = true;
             input::captureKey(onPickedDropKey);
         }
+        changed |= pick("Protects", "dropWhat", dropNames, dropWhat_);
+        if (dropWhat_ == 1) theme::hint("Totems, crystals, anchors, pearls, apples, weapons, tools and armor stay, blocks and the rest can be dropped. In an open inventory the key stays locked.");
     }
-    flag("Container Hotbar Lock (block 1–9 in inventories)", hotbarLock_, slotsOk);
-    theme::hint("Blocks hotbar keys 1–9 while an inventory, chest, furnace or trade screen is open. Replaces the InventoryL resource pack while Shift+click stays normal.");
-    flag("Clutch Lock (Shift+click only around totems)", clutchLock_, slotsOk);
-    if (clutchLock_ && slotsOk) flag("Show a hint on the slot", flash_);
+    changed |= flag("Lock the number keys in inventories", hotbarLock_, "hotbarLock", "The keys 1 to 9 move nothing while an inventory, a chest or a trade is open. Shift+click works as always.", slotsOk);
+    changed |= flag("Only Shift+click around totems", clutchLock_, "clutchLock", "While a totem is in sight, a plain click on a filled slot does nothing. Shift+click still moves totems, and once one is in your offhand also what you refill.", slotsOk);
+    if (clutchLock_ && slotsOk) changed |= flag("Show a hint on the slot", flash_, "flash");
+    if (changed) syncInput();
 
-    theme::stat("Clicks held back", std::to_string(input::swallowedClicks()));
+    const theme::Aside more("More");
+    theme::live("Clicks held back", std::to_string(input::swallowedClicks()));
     static constexpr const char* hands[] = {"Not read yet", "Empty", "Totem", "Other item"};
-    theme::stat("Offhand", i18n::tr(hands[std::clamp(offhand.load(), 0, 3)]));
-    theme::hint("Chat and sign typing are never blocked. Turn off a lock temporarily whenever you want to drop or sort items.");
+    theme::live("Offhand", i18n::tr(hands[std::clamp(offhand.load(), 0, 3)]));
 }
 
 static const i18n::Entry german[] = {
-    {"Drop Lock (Q), Container Hotbar Lock (1–9) and Clutch Lock.", "Drop-Sperre (Q), Hotbar-Sperre in Containern (1–9) und Clutch Lock."},
-    {"Three independent inventory safeguards in one module: Drop Lock blocks accidental Q presses, "
-     "Container Hotbar Lock blocks number keys 1–9 in open inventories and chests (replacing the InventoryL "
-     "resource pack while keeping Shift+click intact), and Clutch Lock keeps plain misclicks off your slots "
-     "whenever totems are visible. Purely client-side input filtering, nothing extra is sent.",
-     "Drei getrennte Inventar-Sperren in einem Modul: Drop Lock blockiert versehentliches Q-Droppen, "
-     "Container Hotbar Lock sperrt die Tasten 1–9 in offenen Inventaren und Kisten (ersetzt dein InventoryL-Pack, "
-     "Shift+Klick bleibt ganz normal), und Clutch Lock schützt deine Slots bei Totems vor Fehlklicks. Rein clientseitig."},
-    {"Locks", "Sperren"},
-    {"Drop Lock (block Q / drop key)", "Drop Lock (Q / Drop-Taste sperren)"},
-    {"Drop key to block", "Gesperrte Drop-Taste"},
-    {"Container Hotbar Lock (block 1–9 in inventories)", "Hotbar-Sperre in Inventaren (1–9 sperren)"},
-    {"Blocks hotbar keys 1–9 while an inventory, chest, furnace or trade screen is open. Replaces the InventoryL resource pack while Shift+click stays normal.",
-     "Sperrt die Tasten 1–9, solange Inventar, Kiste, Ofen oder Handel offen sind, ersetzt dein InventoryL-Pack, Shift+Klick bleibt normal."},
-    {"Clutch Lock (Shift+click only around totems)", "Clutch Lock (bei Totems nur Shift+Klick)"},
+    {"Protects your totems and hotbar.", "Schützt Totems und Hotbar."},
     {"Show a hint on the slot", "Hinweis am Slot zeigen"},
     {"Clicks held back", "Abgefangene Klicks"},
     {"Locked", "Gesperrt"},
@@ -352,7 +353,28 @@ static const i18n::Entry german[] = {
     {"Not read yet", "Noch nicht gelesen"},
     {"Empty", "Leer"},
     {"Other item", "Anderes Item"},
-    {"Chat and sign typing are never blocked. Turn off a lock temporarily whenever you want to drop or sort items.",
-     "Schreiben im Chat oder auf Schildern wird nie blockiert. Zum Sortieren oder Wegwerfen die passende Sperre kurz ausschalten."},
+    {"Keeps you from dropping items with Q, from moving them with the number keys and from misclicks around your totems. "
+     "Every lock on its own.",
+     "Schützt vor dem Wegwerfen mit Q, vor dem Verschieben mit den Zifferntasten und vor Fehlklicks rund um deine Totems. "
+     "Jede Sperre einzeln."},
+    {"Lock the drop key", "Wegwerf-Taste sperren"},
+    {"Drop key", "Wegwerf-Taste"},
+    {"Protects", "Schützt"},
+    {"Every item", "Jedes Item"},
+    {"Only what you fight with", "Nur, was du zum Kämpfen brauchst"},
+    {"Chat and signs are never blocked. Turn a lock off for a moment to drop or sort items.",
+     "Chat und Schilder sind nie gesperrt. Zum Wegwerfen oder Sortieren schalte die Sperre kurz aus."},
+    {"Totems, crystals, anchors, pearls, apples, weapons, tools and armor stay, blocks and the rest can be dropped. In an "
+     "open inventory the key stays locked.",
+     "Totems, Crystals, Anker, Perlen, Äpfel, Waffen, Werkzeug und Rüstung bleiben, Blöcke und der Rest lassen sich "
+     "wegwerfen. Im offenen Inventar bleibt die Taste gesperrt."},
+    {"Lock the number keys in inventories", "Zifferntasten in Inventaren sperren"},
+    {"The keys 1 to 9 move nothing while an inventory, a chest or a trade is open. Shift+click works as always.",
+     "Die Tasten 1 bis 9 verschieben nichts, solange Inventar, Kiste oder Handel offen ist. Shift+Klick geht wie immer."},
+    {"Only Shift+click around totems", "Bei Totems nur Shift+Klick"},
+    {"While a totem is in sight, a plain click on a filled slot does nothing. Shift+click still moves totems, and once one is "
+     "in your offhand also what you refill.",
+     "Solange ein Totem zu sehen ist, macht ein einfacher Klick auf einen vollen Slot nichts. Shift+Klick bewegt weiter "
+     "Totems, und sobald eins in der Offhand ist, auch das, was du nachfüllst."},
 };
 static const i18n::Table table(german);

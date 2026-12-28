@@ -1,5 +1,9 @@
 #include "FireHeight.hpp"
+#include "Scene.hpp"
+#include "core/Client.hpp"
 #include "core/Lang.hpp"
+#include "game/BlockFire.hpp"
+#include "game/FireTint.hpp"
 #include "game/RenderHooks.hpp"
 #include "ui/Theme.hpp"
 
@@ -11,20 +15,26 @@ constexpr theme::Swatch firePalette[] = {
     {"Pink", 0xF28DB2}, {"Cyan", 0x5CE1E6}, {"Purple", 0xB79CFF},
     {"Mint", 0x7FE8C3}, {"Gold", 0xFFD27A}, {"Red", 0xFF5A6E}, {"White", 0xFFFFFF},
 };
+constexpr int paletteSize = int(std::size(firePalette));
+constexpr const char* styles[] = {"Texture pack", "Flames", "Low grid"};
+
+unsigned picked(int swatch, const theme::Own& own) {
+    swatch = std::clamp(swatch, 0, paletteSize);
+    return swatch < paletteSize ? firePalette[swatch].rgb : own.rgb();
+}
 }
 
 FireHeight::FireHeight()
     : Module("Fire Height",
-             "Lowers, shrinks, tints or completely hides the first-person burning overlay while you are on fire, "
-             "without affecting pumpkins, spyglasses or portals.") {
-    present("Fire Height", "Visual", "fire", "Lower, tint or hide the first-person fire overlay.");
+             "Makes fire smaller, colors it or hides it: the flames in front of you while you burn, and the fire on the "
+             "ground. Only your own picture changes.") {
+    present("Fire Height", "Visual", "fire", "Less fire on screen and ground.");
 }
 
-bool FireHeight::available() const { return renderhooks::fireAvailable(); }
+bool FireHeight::available() const { return renderhooks::fireAvailable() || blockfire::available(); }
 
 void FireHeight::sync() {
-    int pick = std::clamp(swatch_.load(), 0, int(std::size(firePalette)));
-    unsigned hex = pick < int(std::size(firePalette)) ? firePalette[pick].rgb : own_.rgb();
+    const unsigned hex = picked(swatch_, own_);
     renderhooks::FireCfg cfg;
     cfg.enabled = active();
     cfg.hide = hide_.load();
@@ -32,10 +42,13 @@ void FireHeight::sync() {
     cfg.scale = scale_.load();
     cfg.opacity = float(opacity_.load()) / 100.f;
     cfg.customColor = customColor_.load();
-    cfg.r = float((hex >> 16) & 0xFF) / 255.f;
-    cfg.g = float((hex >> 8) & 0xFF) / 255.f;
-    cfg.b = float(hex & 0xFF) / 255.f;
+    const auto gain = firetint::gain(hex);
+    cfg.r = gain[0];
+    cfg.g = gain[1];
+    cfg.b = gain[2];
     renderhooks::setFireHeight(cfg);
+    blockfire::set({active() && blocks_, blocksHide_, blocksTint_, float(blocksHeight_) / 100.f, picked(blocksSwatch_, blocksOwn_),
+                    blockfire::Style(blocksStyle_.load())});
 }
 
 void FireHeight::readSettings() {
@@ -44,94 +57,125 @@ void FireHeight::readSettings() {
     scale_ = std::clamp(setting("scale", 0.75f), 0.2f, 1.2f);
     opacity_ = std::clamp(setting("opacity", 90), 15, 100);
     customColor_ = setting("customColor", false);
-    swatch_ = std::clamp(setting("swatch", 0), 0, int(std::size(firePalette)));
-    own_.load(settings(), "own");
+    swatch_ = std::clamp(setting("swatch", 0), 0, paletteSize);
+    own_.load(settings(), settings().contains("swatchCustom") ? "swatchCustom" : "own");
+    blocks_ = setting("blocks", true);
+    blocksHide_ = setting("blocksHide", false);
+    blocksHeight_ = std::clamp(setting("blocksHeight", 50), 10, 120);
+    blocksTint_ = setting("blocksTint", false);
+    blocksSwatch_ = std::clamp(setting("blocksSwatch", 1), 0, paletteSize);
+    blocksStyle_ = std::clamp(setting("blocksStyle", blocksTint_ ? 1 : 0), 0, int(std::size(styles)) - 1);
+    blocksOwn_.load(settings(), settings().contains("blocksSwatchCustom") ? "blocksSwatchCustom" : "blocksOwn");
     sync();
 }
 
 void FireHeight::onEnable() { sync(); }
-void FireHeight::onDisable() { renderhooks::setFireHeight({false}); }
+void FireHeight::onDisable() {
+    renderhooks::setFireHeight({false});
+    blockfire::set({});
+    if (client::unloading()) blockfire::finish(300);
+}
 
-void FireHeight::save() {
-    auto& s = settings();
-    s["hide"] = hide_.load();
-    s["offsetY"] = offsetY_.load();
-    s["scale"] = scale_.load();
-    s["opacity"] = opacity_.load();
-    s["customColor"] = customColor_.load();
-    s["swatch"] = swatch_.load();
-    own_.store(s, "own");
-    saved();
-    sync();
+void FireHeight::preview() {
+    scene::Shot s;
+    s.time = scene::loop(60.f);
+    s.hand = scene::Hand::sword;
+    s.burning = true;
+    s.blaze = true;
+    scene::Look mine;
+    mine.fire = !hide_;
+    mine.fireY = offsetY_;
+    mine.fireTall = scale_;
+    mine.fireAlpha = float(opacity_) / 100.f;
+    mine.fireTinted = customColor_;
+    mine.fireTint = picked(swatch_, own_);
+    if (blocks_) {
+        mine.blaze = !blocksHide_;
+        mine.blazeTall = float(blocksHeight_) / 100.f;
+        mine.blazeTinted = blocksTint_;
+        mine.blazeTint = picked(blocksSwatch_, blocksOwn_);
+        mine.blazeStyle = blocksStyle_;
+    }
+    scene::pair(s, mine);
 }
 
 void FireHeight::drawSettings() {
-    if (active()) theme::hint(renderhooks::fireDrawRecent() ? "First-person flames detected." :
-                              "No flames on screen. Only affects your view while burning, not fire blocks.");
-    bool h = hide_;
-    if (theme::toggleRow("Hide fire overlay completely", h)) {
-        hide_ = !h;
-        save();
+    preview();
+    if (settable(renderhooks::fireAvailable())) screenSettings();
+    if (settable(blockfire::available())) blockSettings();
+    else {
+        theme::heading("Fire on the ground");
+        theme::hint("Not available on this Minecraft version.");
     }
-    theme::tooltip("Removes the first-person flames completely while burning; third-person flames stay untouched.");
-    if (!hide_) {
-        float y = offsetY_, sc = scale_;
-        int op = opacity_;
-        bool changed = false;
-        if (theme::sliderf("Vertical offset", &y, -0.70f, 0.20f, 0.05f, -0.35f, "%+.2f")) changed = true;
-        theme::tooltip("Moves the flames down (negative) or up (positive) on your screen.");
-        if (theme::sliderf("Flame height", &sc, 0.20f, 1.20f, 0.05f, 0.75f, "%.2f×")) changed = true;
-        theme::tooltip("Scales how tall the first-person flames reach into your view.");
-        if (theme::slider("Opacity", &op, 15, 100, "%d %%", true)) changed = true;
-        theme::tooltip("Controls how see-through the fire overlay is (90 % is vanilla).");
-        if (changed) {
-            offsetY_ = y;
-            scale_ = sc;
-            opacity_ = op;
-            save();
-        }
+}
 
-        bool cc = customColor_;
-        if (theme::toggleRow("Custom flame tint", cc)) {
-            customColor_ = !cc;
-            save();
+void FireHeight::screenSettings() {
+    theme::heading("Fire on your screen");
+    theme::hint("The flames in front of you while you burn.");
+    flag("Hide the flames", hide_, "hide", "You still burn and take damage.");
+    if (hide_) return;
+    real("Flame height", scale_, "scale", 0.20f, 1.20f, 0.05f, 0.75f, "%.2f×");
+    real("Up or down", offsetY_, "offsetY", -0.70f, 0.20f, 0.05f, -0.35f, "%+.2f");
+    number("Opacity", opacity_, "opacity", 15, 100, "%d %%");
+    flag("Flames in your own color", customColor_, "customColor");
+    if (customColor_) tint(nullptr, "swatch", firePalette, swatch_, own_);
+}
+
+void FireHeight::blockSettings() {
+    theme::heading("Fire on the ground");
+    theme::hint("Fire on blocks and walls, soul fire too. A change shows a moment later.");
+    flag("Change burning blocks", blocks_, "blocks");
+    if (!blocks_) return;
+    flag("Hide fire on the ground", blocksHide_, "blocksHide");
+    if (blocksHide_) return theme::warning("Hidden fire still burns you.");
+    number("Height of the fire", blocksHeight_, "blocksHeight", 10, 120, "%d %%");
+    if (settable(blockfire::painted())) {
+        if (pick("Look", "blocksStyle", styles, blocksStyle_)) {
+            settings()["blocksStylePicked"] = true;
+            saved();
         }
-        theme::tooltip("Tints the burning overlay with a custom colour (e.g. soul-blue or pink).");
-        if (customColor_) {
-            int pick = swatch_;
-            if (theme::ownSwatches("fireCol", firePalette, pick, own_, true)) {
-                swatch_ = pick;
-                save();
-            }
-        }
+        theme::hint(blocksStyle_ ? "Facet's own flames stand still and take every color exactly." : "The fire of your texture pack.");
     }
-    theme::hint("Applies strictly to the first-person fire pass; pumpkin, spyglass and portal overlays are never modified.");
+    if (flag("Color for this fire", blocksTint_, "blocksTint") && blocksTint_ && !settings().contains("blocksStylePicked")) {
+        blocksStyle_ = 1;
+        settings()["blocksStyle"] = 1;
+        saved();
+        sync();
+    }
+    if (!blocksTint_) return;
+    if (!blocksStyle_) theme::hint("The fire of your texture pack is orange and swallows blue, violet and pink. Flames and Low grid show every color.");
+    tint(nullptr, "blocksSwatch", firePalette, blocksSwatch_, blocksOwn_);
 }
 
 static const i18n::Entry german[] = {
-    {"First-person flames detected.", "Feuer in der Ego-Ansicht erkannt."},
-    {"No flames on screen. Only affects your view while burning, not fire blocks.",
-     "Kein Feuer vor der Kamera erkannt. Wirkt nur, wenn du selbst brennst. Feuerblöcke bleiben sichtbar."},
-    {"Lower, tint or hide the first-person fire overlay.", "Senkt, färbt oder blendet das First-Person-Feuer aus."},
-    {"Lowers, shrinks, tints or completely hides the first-person burning overlay while you are on fire, "
-     "without affecting pumpkins, spyglasses or portals.",
-     "Senkt, verkleinert, färbt oder blendet das First-Person-Feuer beim Brennen aus, ohne Kürbis, Fernrohr oder Portal zu berühren."},
-    {"Hide fire overlay completely", "Feuer-Overlay komplett ausblenden"},
-    {"Removes the first-person flames completely while burning; third-person flames stay untouched.",
-     "Entfernt die Flammen in der Ego-Ansicht komplett; die Third-Person-Flammen bleiben gleich."},
-    {"Vertical offset", "Vertikaler Versatz"},
-    {"Moves the flames down (negative) or up (positive) on your screen.",
-     "Schiebt die Flammen nach unten (negativ) oder oben (positiv)."},
+    {"Less fire on screen and ground.", "Weniger Feuer im Bild und am Boden."},
+    {"Fire on your screen", "Feuer in deinem Bild"},
+    {"Hide the flames", "Flammen ausblenden"},
+    {"Up or down", "Höher oder tiefer"},
     {"Flame height", "Flammenhöhe"},
-    {"Scales how tall the first-person flames reach into your view.",
-     "Bestimmt, wie hoch die Flammen ins Sichtfeld ragen."},
     {"Opacity", "Deckkraft"},
-    {"Controls how see-through the fire overlay is (90 % is vanilla).",
-     "Steuert, wie durchsichtig das Feuer-Overlay ist (90 % ist Standard)."},
-    {"Custom flame tint", "Eigene Flammenfarbe"},
-    {"Tints the burning overlay with a custom colour (e.g. soul-blue or pink).",
-     "Färbt das Feuer-Overlay ein, zum Beispiel blau oder rosa."},
-    {"Applies strictly to the first-person fire pass; pumpkin, spyglass and portal overlays are never modified.",
-     "Greift nur beim echten First-Person-Feuer; Kürbis, Fernrohr und Portal bleiben unberührt."},
+    {"Fire on the ground", "Feuer auf dem Boden"},
+    {"Change burning blocks", "Brennende Blöcke ändern"},
+    {"Hide fire on the ground", "Feuer auf dem Boden ausblenden"},
+    {"Hidden fire still burns you.", "Auch unsichtbares Feuer verbrennt dich."},
+    {"Height of the fire", "Höhe des Feuers"},
+    {"Texture pack", "Texture Pack"},
+    {"Flames", "Flammen"},
+    {"Low grid", "Flaches Gitter"},
+    {"Makes fire smaller, colors it or hides it: the flames in front of you while you burn, and the fire on the ground. Only "
+     "your own picture changes.",
+     "Macht Feuer kleiner, färbt es oder blendet es aus: die Flammen vor dir, wenn du brennst, und das Feuer auf dem Boden. "
+     "Nur dein eigenes Bild ändert sich."},
+    {"The flames in front of you while you burn.", "Die Flammen vor dir, während du brennst."},
+    {"You still burn and take damage.", "Du brennst weiter und bekommst Schaden."},
+    {"Flames in your own color", "Flammen in eigener Farbe"},
+    {"Fire on blocks and walls, soul fire too. A change shows a moment later.",
+     "Feuer auf Blöcken und an Wänden, auch Seelenfeuer. Eine Änderung siehst du einen Moment später."},
+    {"Facet's own flames stand still and take every color exactly.", "Facets eigene Flammen stehen still und nehmen jede Farbe genau an."},
+    {"The fire of your texture pack.", "Das Feuer aus deinem Texture Pack."},
+    {"Color for this fire", "Farbe für dieses Feuer"},
+    {"The fire of your texture pack is orange and swallows blue, violet and pink. Flames and Low grid show every color.",
+     "Das Feuer aus deinem Texture Pack ist orange und verschluckt Blau, Violett und Rosa. Flammen und Flaches Gitter zeigen "
+     "jede Farbe."},
 };
 static const i18n::Table table(german);

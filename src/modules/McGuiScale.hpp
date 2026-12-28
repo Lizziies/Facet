@@ -13,6 +13,7 @@ public:
     void onDisable() override;
     void readSettings() override;
     void drawSettings() override;
+    void preview() override;
 
 private:
     void sync();

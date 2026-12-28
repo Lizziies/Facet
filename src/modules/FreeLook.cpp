@@ -2,6 +2,7 @@
 #include "core/Client.hpp"
 #include "core/Lang.hpp"
 #include "game/Camera.hpp"
+#include "game/Server.hpp"
 #include "hook/Input.hpp"
 #include "ui/Bind.hpp"
 #include "ui/Theme.hpp"
@@ -13,15 +14,19 @@ namespace {
 
 std::atomic<FreeLook*> instance{nullptr};
 constexpr const char* modes[] = {"Hold key", "Press to toggle"};
-constexpr const char* viewModes[] = {"3rd Person Back", "3rd Person Front"};
+constexpr const char* viewModes[] = {"Behind you", "In front of you"};
 
 }
 
 FreeLook::FreeLook()
     : Module("FreeLook",
-             "Look around your character in third person without changing the direction you walk or aim. "
-             "Purely client-side, automatically restores your previous camera perspective when released.") {
-    present("FreeLook", "Visual", "freelook", "Look around freely without turning your player.");
+             "Look around yourself in third person without changing where you walk or aim. Letting go brings back the view "
+             "you had.") {
+    present("FreeLook", "Visual", "freelook", "Look around without turning.");
+    warning_ = client::inGame() && !servers::ready()
+                   ? "Some servers, such as The Hive, forbid FreeLook. Leave it off there."
+                   : "Some servers forbid FreeLook. When Facet recognizes The Hive, it switches FreeLook off there by itself. That is no sure "
+                     "protection from a ban, so leave it off yourself to be safe.";
     instance.store(this, std::memory_order_release);
 }
 
@@ -32,10 +37,20 @@ FreeLook::~FreeLook() {
 }
 
 bool FreeLook::available() const { return camera::freeLookReady(); }
-void FreeLook::work() { camera::checkFreeLook(); }
-bool FreeLook::yields() const { return !client::facetFeel(); }
+bool FreeLook::yields() const { return !client::facetFeel() || servers::forbids(name()); }
+
+void FreeLook::work() {
+    camera::checkFreeLook();
+    if (const bool now = servers::forbids(name()); now != forbidden_) {
+        forbidden_ = now;
+        input::setActionKey(1, 0, true, false, nullptr);
+        syncKey();
+    }
+}
 
 std::string FreeLook::yieldNote() const {
+    if (client::facetFeel())
+        return i18n::fmt("{} forbids FreeLook, so it stays off here. Your own setting comes back when you leave.", servers::name());
     return i18n::fmt("{} handles FreeLook, so Facet's FreeLook rests to avoid key conflicts.",
                      mainclient::name(client::mainChoice().main));
 }
@@ -46,10 +61,15 @@ void FreeLook::syncState(bool active) {
                         viewMode_.load(std::memory_order_relaxed));
 }
 
+bool FreeLook::refuses() const { return enabled() && available() && client::facetFeel() && servers::forbids(name()); }
+
 void FreeLook::syncKey() {
-    const bool on = active();
-    input::setActionKey(1, key_.load(std::memory_order_relaxed), holdMode_.load(std::memory_order_relaxed), on, [](bool st) {
-        if (auto* fl = instance.load(std::memory_order_acquire)) fl->syncState(st);
+    const bool on = active(), no = refuses();
+    input::setActionKey(1, key_.load(std::memory_order_relaxed), no || holdMode_.load(std::memory_order_relaxed), on || no, [](bool st) {
+        auto* fl = instance.load(std::memory_order_acquire);
+        if (!fl) return;
+        if (st && fl->refuses()) return modules::refuse(*fl);
+        fl->syncState(st && fl->active());
     });
     if (!on) syncState(false);
 }
@@ -72,13 +92,8 @@ void FreeLook::onDisable() {
 }
 
 void FreeLook::save() {
-    auto& s = settings();
-    s["key"] = key_.load();
-    s["holdMode"] = holdMode_.load();
-    s["viewMode"] = viewMode_.load();
-    s["invertX"] = invertX_.load();
-    s["invertY"] = invertY_.load();
-    s["sensitivity"] = sens_.load();
+    settings()["key"] = key_.load();
+    settings()["holdMode"] = holdMode_.load();
     saved();
     syncKey();
 }
@@ -95,46 +110,34 @@ void FreeLook::drawSettings() {
         save();
     }
 
-    int vm = viewMode_.load();
-    if (theme::chips("flView", viewModes, vm)) {
-        viewMode_ = vm;
-        save();
-    }
+    theme::gap();
+    pick("Camera", "viewMode", viewModes, viewMode_);
+    number("Mouse speed", sens_, "sensitivity", 25, 250, "%d %%");
 
-    int sens = sens_;
-    if (theme::slider("Orbit sensitivity", &sens, 25, 250, "%d %%")) {
-        sens_ = sens;
-        save();
-    }
-
-    bool ix = invertX_;
-    if (theme::toggleRow("Invert horizontal axis", ix)) {
-        invertX_ = !ix;
-        save();
-    }
-    bool iy = invertY_;
-    if (theme::toggleRow("Invert vertical axis", iy)) {
-        invertY_ = !iy;
-        save();
-    }
-    theme::hint("Default key is F when running solo. Releases cleanly when you open a screen or pause.");
+    const theme::Aside more("More");
+    flag("Turn left and right around", invertX_, "invertX");
+    flag("Turn up and down around", invertY_, "invertY");
 }
 
 static const i18n::Entry german[] = {
-    {"Look around freely without turning your player.", "Frei umschauen, ohne deine Figur zu drehen."},
-    {"Look around your character in third person without changing the direction you walk or aim. "
-     "Purely client-side, automatically restores your previous camera perspective when released.",
-     "Schau dich in der Third-Person frei um, ohne deine Lauf- oder Blickrichtung zu ändern. "
-     "Rein clientseitig und stellt beim Loslassen automatisch deine vorherige Perspektive wieder her."},
+    {"Look around without turning.", "Umschauen, ohne dich zu drehen."},
     {"{} handles FreeLook, so Facet's FreeLook rests to avoid key conflicts.",
      "{} übernimmt FreeLook, deshalb ruht Facets FreeLook, um Tastenkonflikte zu vermeiden."},
     {"FreeLook key", "FreeLook-Taste"},
-    {"3rd Person Back", "Hinten (3rd Person)"},
-    {"3rd Person Front", "Vorne (3rd Person)"},
-    {"Orbit sensitivity", "Kamera-Empfindlichkeit"},
-    {"Invert horizontal axis", "Horizontale Achse umkehren"},
-    {"Invert vertical axis", "Vertikale Achse umkehren"},
-    {"Default key is F when running solo. Releases cleanly when you open a screen or pause.",
-     "Standardtaste im Alleinbetrieb ist F. Löst sich sauber beim Öffnen eines Menüs oder Inventars."},
+    {"Some servers, such as The Hive, forbid FreeLook. Leave it off there.",
+     "Manche Server verbieten FreeLook, zum Beispiel The Hive. Lass es dort aus."},
+    {"Some servers forbid FreeLook. When Facet recognizes The Hive, it switches FreeLook off there by itself. That is no sure protection from a "
+     "ban, so leave it off yourself to be safe.",
+     "Manche Server verbieten FreeLook. Erkennt Facet The Hive, schaltet es FreeLook dort von selbst aus. Sicher vor einem Bann "
+     "schützt das nicht, also lass es dort am besten selbst aus."},
+    {"{} forbids FreeLook, so it stays off here. Your own setting comes back when you leave.",
+     "{} verbietet FreeLook, deshalb bleibt es hier aus. Danach gilt wieder deine eigene Einstellung."},
+    {"Look around yourself in third person without changing where you walk or aim. Letting go brings back the view you had.",
+     "Schau dich in der dritten Person um, ohne zu ändern, wohin du läufst oder zielst. Lässt du los, kommt deine vorherige "
+     "Ansicht zurück."},
+    {"Behind you", "Hinter dir"},
+    {"In front of you", "Vor dir"},
+    {"Turn left and right around", "Links und rechts umkehren"},
+    {"Turn up and down around", "Oben und unten umkehren"},
 };
 static const i18n::Table table(german);

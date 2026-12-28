@@ -29,7 +29,7 @@ private:
     void save();
 
     std::atomic<bool> dropLock_{false};
-    std::atomic<int> dropKey_{'Q'};
+    std::atomic<int> dropKey_{'Q'}, dropWhat_{0};
     std::atomic<bool> hotbarLock_{false};
     std::atomic<bool> clutchLock_{true};
     std::atomic<bool> flash_{true};

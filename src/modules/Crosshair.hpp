@@ -72,7 +72,7 @@ public:
         float rainbowSpeed = 1.f;
         bool clickColor = true;
         int second = 6;
-        bool pulse = true;
+        bool pulse = false;
         bool dynamic = false;
         int moveSpread = 3;
         int jumpSpread = 4;
@@ -80,6 +80,8 @@ public:
         int clickSpread = 2;
         bool target = false;
         int targetColor = 4;
+        bool crystalOwn = false;
+        int crystalColor = 6;
         bool invert = false;
         int rotation = 0;
         bool spin = false;
@@ -91,8 +93,7 @@ public:
         std::string image;
         float imageScale = 1.f;
         bool tint = false;
-        // the custom colour of: color, second, outlineColor, targetColor, dotColor, glowColor
-        std::array<Hue, 6> custom{};
+        std::array<Hue, 7> custom{};
     };
 
     // one drawing of the crosshair: where, how big, and the colours of this frame
@@ -124,6 +125,9 @@ public:
     void onDisable() override;
     void onFrame(ImDrawList* draw) override;
     void drawSettings() override;
+    void preview() override;
+    float picture() const override { return 112.f; }
+    void sample(ImDrawList* draw, ImVec2 middle, float k);
     void readSettings() override;
     void work() override;
     // the PNG a crosshair setup draws, when that file is not in this PC's crosshairs folder; empty otherwise
@@ -140,6 +144,7 @@ private:
 
     void tick(uintptr_t player);
     bool onTarget() const;
+    unsigned aimed() const;
     bool showing() const { return misses_ <= 2; }
     void animate(bool clicking);
     bool clicking() const;
@@ -148,8 +153,7 @@ private:
     xhair::Geometry geometry(const Frame& f, bool flat) const;
     unsigned rgb(int role) const;
     void paint(ImDrawList* draw, const Frame& f, Cached& cache);
-    const img::Image* picture();
-    void preview();
+    std::shared_ptr<const img::Image> picture();
     void styles();
     void shapes();
     void sizes();
@@ -171,7 +175,8 @@ private:
     Style style_;
     std::atomic<bool> fresh_{false};
     std::atomic<float> x_{0.f}, y_{0.f};
-    std::atomic<bool> entity_{false};
+    std::atomic<bool> entity_{false}, crystal_{false}, telling_{false};
+    bool demoCrystal_ = false, aimCrystal_ = false, loggedCrystal_ = false;
     // style_.target for the game thread
     std::atomic<bool> aiming_{false};
     std::atomic<ULONGLONG> tickAt_{0};
@@ -187,8 +192,6 @@ private:
     bool previewClick_ = false;
     int brush_ = 1;
     std::string status_;
-    // the render thread's hold on the picture it draws this frame
-    std::shared_ptr<const img::Image> picture_;
     Cached game_, preview_;
     std::array<Cached, xhair::ShapeCount> icons_;
 

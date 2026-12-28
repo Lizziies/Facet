@@ -1,6 +1,11 @@
 #include "BlockOutline.hpp"
+#include "Scene.hpp"
 #include "core/Lang.hpp"
+#include "game/Equipment.hpp"
+#include "game/Memory.hpp"
 #include "game/Render3D.hpp"
+#include "game/World.hpp"
+#include "sig/Sigs.hpp"
 #include "ui/Theme.hpp"
 
 #include <algorithm>
@@ -9,107 +14,119 @@
 namespace {
 constexpr theme::Swatch boPalette[] = {
     {"Pink", 0xF28DB2}, {"Purple", 0xB79CFF}, {"Cyan", 0x5CE1E6}, {"Mint", 0x7FE8C3},
-    {"White", 0xFFFFFF}, {"Gold", 0xFFD27A},  {"Red", 0xFF5A6E},  {"Custom", 0xF28DB2, true},
+    {"White", 0xFFFFFF}, {"Gold", 0xFFD27A},  {"Red", 0xFF5A6E},
 };
-constexpr int customIdx = int(std::size(boPalette)) - 1;
+constexpr int ownAt = int(std::size(boPalette));
 }
 
 BlockOutline::BlockOutline()
     : Module("Block Outline",
-             "Draws a crisp custom-coloured 3D outline around the block you aim at using Minecraft's own depth-tested "
-             "line renderer, with rainbow mode, opacity and thickness controls.") {
-    present("Block Outline", "Visual", "outline", "Custom depth-tested 3D outline on targeted blocks.");
+             "Draws the frame around the block you aim at in your own color, as thick as you like and filled if you want.") {
+    present("Block Outline", "Visual", "outline", "Your own color for the block frame.");
+    world::onTick([this](uintptr_t player) { tick(player); }, "Block Outline tick");
 }
 
 bool BlockOutline::available() const { return render3d::outlineAvailable(); }
 
-void BlockOutline::sync() {
-    float r = 0.95f, g = 0.55f, b = 0.70f;
-    int idx = std::clamp(swatch_.load(), 0, customIdx);
-    if (idx == customIdx) {
-        ImGui::ColorConvertHSVtoRGB(std::fmod(hue_, 360.f) / 360.f, sat_ / 100.f, val_ / 100.f, r, g, b);
-    } else {
-        unsigned hex = boPalette[idx].rgb;
-        r = float((hex >> 16) & 0xFF) / 255.f;
-        g = float((hex >> 8) & 0xFF) / 255.f;
-        b = float(hex & 0xFF) / 255.f;
+ImVec4 BlockOutline::color() const {
+    return scene::color(swatch_ < ownAt ? boPalette[swatch_].rgb : own_.rgb(), float(opacity_) / 100.f);
+}
+
+void BlockOutline::tick(uintptr_t player) {
+    if (!active() || armed_) return render3d::restOutline(false);
+    const uintptr_t stack = world::carriedItem(player);
+    const uintptr_t item = stack ? mem::pointer(mem::pointer(stack + uintptr_t(sigs::offset("stack.item", 8)))) : 0;
+    if (item != held_ || ++heldFor_ > 20) {
+        held_ = item;
+        heldFor_ = 0;
+        const std::string id = item ? equip::itemId(item) : std::string();
+        weapon_ = id.ends_with("_sword") || id.ends_with("_axe") || id.ends_with(":mace") || id.ends_with(":trident") || id.ends_with("bow");
     }
-    render3d::setBlockOutline({active(), hideVanilla_.load(), rainbow_.load(), r, g, b, float(opacity_.load()) / 100.f,
-                               0.002f, thickness_.load()});
+    render3d::restOutline(weapon_);
+}
+
+void BlockOutline::sync() {
+    const auto [r, g, b, a] = color();
+    render3d::OutlineCfg cfg{active(), hideVanilla_, rainbow_, r, g, b, a};
+    cfg.fill = float(fill_) / 100.f;
+    cfg.rainbowSpeed = float(pace_) / 100.f;
+    cfg.width = thickness_;
+    cfg.shaped = shaped_;
+    cfg.ownFill = ownFill_;
+    const ImVec4 sides = scene::color(fillSwatch_ < ownAt ? boPalette[fillSwatch_].rgb : fillOwn_.rgb());
+    cfg.fillR = sides.x, cfg.fillG = sides.y, cfg.fillB = sides.z;
+    render3d::setBlockOutline(cfg);
 }
 
 void BlockOutline::readSettings() {
-    swatch_ = std::clamp(setting("swatch", 0), 0, customIdx);
+    swatch_ = std::clamp(setting("swatch", 0), 0, ownAt);
     rainbow_ = setting("rainbow", false);
     hideVanilla_ = setting("hideVanilla", true);
     opacity_ = std::clamp(setting("opacity", 90), 20, 100);
-    thickness_ = std::clamp(setting("thickness", 1), 1, 3);
-    hue_ = std::clamp(setting("hue", 338.f), 0.f, 360.f);
-    sat_ = std::clamp(setting("sat", 42.f), 0.f, 100.f);
-    val_ = std::clamp(setting("val", 95.f), 0.f, 100.f);
+    thickness_ = std::clamp(setting("thickness", 1), 1, 6);
+    fill_ = std::clamp(setting("fill", 0), 0, 60);
+    shaped_ = setting("shaped", true);
+    pace_ = std::clamp(setting("rainbowSpeed", 100), 25, 300);
+    armed_ = setting("withWeapon", true);
+    ownFill_ = setting("ownFill", false);
+    fillSwatch_ = std::clamp(setting("fillSwatch", 4), 0, ownAt);
+    ownColor(own_, "swatchCustom", {338.f, 42.f, 95.f});
+    fillOwn_.load(settings(), "fillSwatchCustom");
     sync();
 }
 
 void BlockOutline::onEnable() { sync(); }
 void BlockOutline::onDisable() { render3d::setBlockOutline({false}); }
 
-void BlockOutline::save() {
-    auto& s = settings();
-    s["swatch"] = swatch_.load();
-    s["rainbow"] = rainbow_.load();
-    s["hideVanilla"] = hideVanilla_.load();
-    s["opacity"] = opacity_.load();
-    s["thickness"] = thickness_.load();
-    s["hue"] = hue_;
-    s["sat"] = sat_;
-    s["val"] = val_;
-    saved();
-    sync();
+void BlockOutline::preview() {
+    scene::Shot s;
+    s.hand = scene::Hand::sword;
+    s.target = true;
+    s.pitch = 0.32f;
+    scene::Look mine;
+    mine.outline.color = color();
+    if (rainbow_) mine.outline.color = scene::rainbow(float(pace_) / 100.f, mine.outline.color.w);
+    mine.outline.lines = thickness_;
+    mine.outline.fill = float(fill_) / 100.f;
+    scene::pair(s, mine);
 }
 
 void BlockOutline::drawSettings() {
-    theme::heading("Color");
-    theme::Swatch picks[std::size(boPalette)];
-    for (size_t i = 0; i < std::size(boPalette); i++) picks[i] = boPalette[i];
-    float cr, cg, cb;
-    ImGui::ColorConvertHSVtoRGB(std::fmod(hue_, 360.f) / 360.f, sat_ / 100.f, val_ / 100.f, cr, cg, cb);
-    picks[customIdx].rgb = (unsigned(cr * 255.f + 0.5f) << 16) | (unsigned(cg * 255.f + 0.5f) << 8) | unsigned(cb * 255.f + 0.5f);
+    preview();
+    theme::heading("Frame");
+    flag("Rainbow", rainbow_, "rainbow");
+    if (rainbow_) number("Rainbow speed", pace_, "rainbowSpeed", 25, 300, "%d %%");
+    else tint("Color", "swatch", boPalette, swatch_, own_);
+    number("Line thickness", thickness_, "thickness", 1, 6, "%d px");
+    number("Opacity", opacity_, "opacity", 20, 100, "%d %%");
 
-    int pick = swatch_;
-    if (theme::swatches("boSwatches", picks, pick, !rainbow_)) {
-        swatch_ = pick;
-        rainbow_ = false;
-        save();
+    theme::heading("Sides");
+    number("Filled sides", fill_, "fill", 0, 60, fill_ ? "%d %%" : "Off");
+    if (fill_) {
+        flag("Sides in their own color", ownFill_, "ownFill");
+        if (ownFill_) tint(nullptr, "fillSwatch", boPalette, fillSwatch_, fillOwn_);
     }
-    if (swatch_ == customIdx && !rainbow_) {
-        if (theme::colorEdit("boCustom", hue_, sat_, val_)) save();
-    }
-    bool rb = rainbow_, hv = hideVanilla_;
-    if (theme::toggleRow("Rainbow", rb)) {
-        rainbow_ = !rb;
-        save();
-    }
-    if (theme::toggleRow("Hide vanilla block outline", hv)) {
-        hideVanilla_ = !hv;
-        save();
-    }
-    int op = opacity_, th = thickness_;
-    bool changed = theme::slider("Opacity", &op, 20, 100, "%d %%");
-    changed |= theme::slider("Line thickness", &th, 1, 3, "%d×");
-    if (changed) {
-        opacity_ = op;
-        thickness_ = th;
-        save();
-    }
+
+    const theme::Aside more("More");
+    flag("Follow the block's shape", shaped_, "shaped", "Slabs, stairs, chests and doors get a frame that fits them.", settable(render3d::shapesKnown()));
+    flag("Hide Minecraft's own frame", hideVanilla_, "hideVanilla");
+    flag("Also with a weapon in hand", armed_, "withWeapon", "Off, no block gets a frame while you hold a sword, axe, mace, trident or bow.");
 }
 
 static const i18n::Entry german[] = {
-    {"Custom depth-tested 3D outline on targeted blocks.", "Eigene farbige 3D-Umrandung für anvisierte Blöcke."},
-    {"Draws a crisp custom-coloured 3D outline around the block you aim at using Minecraft's own depth-tested "
-     "line renderer, with rainbow mode, opacity and thickness controls.",
-     "Zeichnet eine klare, farbige 3D-Umrandung um den anvisierten Block über Minecrafts eigenen Tiefentest-Renderer, "
-     "mit Regenbogen, Deckkraft und Linienstärke."},
-    {"Hide vanilla block outline", "Standard-Blockrahmen ausblenden"},
+    {"Your own color for the block frame.", "Eigene Farbe für den Blockrahmen."},
+    {"Frame", "Rahmen"},
+    {"Filled sides", "Gefüllte Flächen"},
+    {"Follow the block's shape", "Form des Blocks folgen"},
     {"Line thickness", "Linienstärke"},
+    {"Draws the frame around the block you aim at in your own color, as thick as you like and filled if you want.",
+     "Zeichnet den Rahmen um den anvisierten Block in deiner Farbe, so dick du willst und auf Wunsch gefüllt."},
+    {"Slabs, stairs, chests and doors get a frame that fits them.", "Stufen, Treppen, Truhen und Türen bekommen einen passenden Rahmen."},
+    {"Hide Minecraft's own frame", "Minecrafts Rahmen ausblenden"},
+    {"Also with a weapon in hand", "Auch mit Waffe in der Hand"},
+    {"Off, no block gets a frame while you hold a sword, axe, mace, trident or bow.",
+     "Aus: Kein Block bekommt einen Rahmen, solange du Schwert, Axt, Streitkolben, Dreizack oder Bogen hältst."},
+    {"Sides", "Seiten"},
+    {"Sides in their own color", "Seiten in eigener Farbe"},
 };
 static const i18n::Table table(german);

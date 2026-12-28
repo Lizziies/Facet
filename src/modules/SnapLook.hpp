@@ -22,6 +22,7 @@ public:
 
 private:
     void syncKey();
+    void applied() override { syncKey(); }
     void save();
 
     std::atomic<int> key_{'V'};

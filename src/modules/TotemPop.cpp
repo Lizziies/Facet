@@ -1,4 +1,5 @@
 #include "TotemPop.hpp"
+#include "Scene.hpp"
 #include "ItemGlow.hpp"
 #include "ItemIcons.hpp"
 #include "PopMath.hpp"
@@ -130,9 +131,8 @@ uintptr_t render(uintptr_t a1, uintptr_t a2, uintptr_t a3, uintptr_t a4, uintptr
 
 TotemPop::TotemPop()
     : Module("Totem Pop",
-             "The pop when your totem goes off: smaller, shorter, moved aside or gone, so it doesn't cover the fight. "
-             "Changes apply right away.") {
-    present("Pop Animation", "Totem", "pop", "A smaller, shorter or hidden totem pop.");
+             "The pop when your totem goes off: smaller, shorter, moved aside or gone, so it doesn't cover the fight.") {
+    present("Pop Animation", "Totem", "pop", "A smaller or shorter totem pop.");
     self = this;
     uintptr_t fn = sigs::address("ItemActivation::render");
     if (!fn) {
@@ -159,10 +159,12 @@ void onPop(void (*listener)()) {
 
 }
 
-bool TotemPop::Style::vanilla() const {
-    auto same = [](float a, float b) { return std::fabs(a - b) < 0.001f; };
-    return same(scale, 1.f) && same(duration, 1.f) && same(x, 0.f) && same(y, 0.f);
+bool TotemPop::Style::same(const Style& o) const {
+    auto close = [](float a, float b) { return std::fabs(a - b) < 0.001f; };
+    return hide == o.hide && (hide || (close(scale, o.scale) && close(duration, o.duration) && close(x, o.x) && close(y, o.y)));
 }
+
+bool TotemPop::Style::vanilla() const { return same({}); }
 
 TotemPop::Style TotemPop::style() {
     std::scoped_lock g(lock_);
@@ -193,17 +195,14 @@ void TotemPop::store(const Style& st) {
     saved();
 }
 
-void TotemPop::preview(const Style& st) {
-    float sc = ui::scale();
-    ImDrawList* d = ImGui::GetWindowDrawList();
+void TotemPop::play(const Style& st) {
     // while a slider is held the pop plays over and over, so every change shows at once
     bool dragging = ImGui::IsAnyItemActive();
-    float width = ImGui::GetContentRegionAvail().x, height = std::round(width * 0.36f);
-    ImVec2 a = ImGui::GetCursorScreenPos(), b{a.x + width, a.y + height};
-    ImGui::InvisibleButton("preview", {width, height});
-    if (ImGui::IsItemClicked()) previewStart_ = ImGui::GetTime();
-    d->AddRectFilled(a, b, theme::raised(1.f), theme::corner());
-    d->AddRect(a, b, theme::line(1.f), theme::corner(), 0, 1.f);
+    const auto [d, a, b, sc, seen, held, clicked] = scene::canvas(0.36f);
+    const float width = b.x - a.x, height = b.y - a.y;
+    if (clicked) previewStart_ = ImGui::GetTime();
+    if (!seen) return;
+    scene::land(d, a, b);
     ImTextureID totem = icons::texture(ItemGlow::Totem);
 
     float scaled = float(ImGui::GetTime() - previewStart_) * 20.f / st.duration;
@@ -213,9 +212,11 @@ void TotemPop::preview(const Style& st) {
     }
     bool resting = st.hide || scaled >= ticks;
     if (resting) {
-        const char* label = i18n::tr(st.hide ? "Hidden" : "Click to preview");
-        ImVec2 t = theme::regular()->CalcTextSizeA(13.f * sc, FLT_MAX, 0.f, label);
-        d->AddText(theme::regular(), 13.f * sc, {a.x + (width - t.x) * 0.5f, b.y - t.y - 8.f * sc}, theme::muted(1.f), label);
+        if (st.hide) {
+            const char* label = i18n::tr("Hidden");
+            const ImVec2 t = theme::regular()->CalcTextSizeA(13.f * sc, FLT_MAX, 0.f, label);
+            d->AddText(theme::regular(), 13.f * sc, {a.x + (width - t.x) * 0.5f, a.y + (height - t.y) * 0.5f}, theme::text(0.9f), label);
+        }
         if (st.hide) return;
     }
     // at rest the totem waits where and as big as the pop peaks, so the sliders read without playing it
@@ -238,48 +239,68 @@ void TotemPop::preview(const Style& st) {
 }
 
 void TotemPop::drawSettings() {
-    float sc = ui::scale();
-    // the pop only shows in the preview, so the menu stays solid while a slider moves
+    struct Preset {
+        const char* name;
+        Style style;
+    };
+    static constexpr Preset presets[] = {
+        {"Minecraft's own", {}},
+        {"Small", {false, 0.4f, 0.6f, 0.f, 0.f}},
+        {"In the corner", {false, 0.35f, 0.75f, 0.78f, -0.6f}},
+        {"Short", {false, 0.7f, 0.3f, 0.f, 0.f}},
+        {"Hidden", {true, 1.f, 1.f, 0.f, 0.f}},
+    };
     theme::holdSolid();
     Style st = style();
     bool changed = false;
+    play(st);
+    theme::tooltip("Click to play the pop.");
+    theme::gap(6.f);
+    const char* names[std::size(presets)];
+    int now = -1;
+    for (size_t i = 0; i < std::size(presets); i++) {
+        names[i] = presets[i].name;
+        if (presets[i].style.same(st)) now = int(i);
+    }
+    if (theme::chips("preset", names, now)) {
+        st = presets[size_t(now)].style;
+        changed = true;
+    }
+    theme::gap();
     if (theme::toggleRow("Hide completely", st.hide)) {
         st.hide = !st.hide;
         changed = true;
     }
-    // the preview sits above the sliders, so it stays in view while one is dragged
-    ImGui::Dummy({0.f, 2.f * sc});
-    preview(st);
-    ImGui::Dummy({0.f, 6.f * sc});
     if (!st.hide) {
         float seconds = st.duration * 2.f;
         changed |= theme::sliderf("Size", &st.scale, 0.1f, 1.5f, 0.01f, 1.f, "%.2fx");
-        if (theme::sliderf("Duration", &seconds, 0.4f, 2.f, 0.05f, 2.f, "%.2f s")) {
+        if (theme::sliderf("Duration", &seconds, 0.4f, 2.f, 0.05f, 2.f, i18n::tr("%.2f s"))) {
             st.duration = seconds / 2.f;
             changed = true;
         }
         changed |= theme::sliderf("Left / Right", &st.x, -1.f, 1.f, 0.01f, 0.f, "%+.2f");
         changed |= theme::sliderf("Down / Up", &st.y, -1.f, 1.f, 0.01f, 0.f, "%+.2f");
     }
-    theme::hint("Double-click a slider to reset it; click the preview to play the pop.");
     if (!changed) return;
     store(st);
     if (!ImGui::IsAnyItemActive()) previewStart_ = ImGui::GetTime();
 }
 
 static const i18n::Entry german[] = {
-    {"A smaller, shorter or hidden totem pop.", "Ein kleinerer, kürzerer oder versteckter Totem-Pop."},
-    {"The pop when your totem goes off: smaller, shorter, moved aside or gone, so it doesn't cover the fight. Changes apply right away.",
-     "Der Pop, wenn dein Totem auslöst: kleiner, kürzer, zur Seite geschoben oder ganz weg, damit er den Kampf nicht verdeckt. "
-     "Änderungen wirken sofort."},
+    {"A smaller or shorter totem pop.", "Totem-Pop kleiner oder kürzer."},
     {"Hide completely", "Ganz ausblenden"},
+    {"%.2f s", "%.2f s"},
     {"Size", "Größe"},
     {"Duration", "Dauer"},
     {"Left / Right", "Links / Rechts"},
     {"Down / Up", "Runter / Hoch"},
     {"Hidden", "Ausgeblendet"},
-    {"Click to preview", "Klicken für Vorschau"},
-    {"Double-click a slider to reset it; click the preview to play the pop.",
-     "Doppelklick auf einen Regler setzt ihn zurück, ein Klick auf die Vorschau spielt den Pop ab."},
+    {"The pop when your totem goes off: smaller, shorter, moved aside or gone, so it doesn't cover the fight.",
+     "Der Pop, wenn dein Totem auslöst: kleiner, kürzer, zur Seite geschoben oder ganz weg, damit er den Kampf nicht verdeckt."},
+    {"Click to play the pop.", "Klicken spielt den Pop ab."},
+    {"Minecraft's own", "Wie in Minecraft"},
+    {"Small", "Klein"},
+    {"In the corner", "In der Ecke"},
+    {"Short", "Kurz"},
 };
 static const i18n::Table table(german);

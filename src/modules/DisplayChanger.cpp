@@ -12,7 +12,7 @@
 
 namespace {
 
-constexpr const char* modeLabels[] = {"Fullscreen resolution", "Window size"};
+constexpr const char* modeLabels[] = {"Full screen", "Without a frame", "Window"};
 
 // Curated common PvP & 16:9 modes shown first when available at the monitor's current Hz.
 bool isCurated(int w, int h) {
@@ -29,10 +29,8 @@ bool isCurated(int w, int h) {
 
 DisplayChanger::DisplayChanger()
     : Module("Display Changer",
-             "Switches Minecraft to a real fullscreen monitor resolution (e.g. 1440×1080 or 1280×720 filling the whole "
-             "monitor at your current refresh rate) or a centred window size, with a 10-second Keep/Revert guard and "
-             "automatic restore on Alt+Tab, disable, exit, or crash.") {
-    present("Display Changer", "Utility", "display", "Fullscreen resolution at your Hz or centred window size.");
+             "Plays Minecraft in another resolution across the whole screen, such as 1440×1080, or in a window in the middle.") {
+    present("Display Changer", "Utility", "display", "Stretched, with one click.");
 }
 
 void DisplayChanger::readSettings() {
@@ -100,29 +98,16 @@ void DisplayChanger::drawSettings() {
     int monIdx = monitor_.load();
     int viewIdx = (monIdx < 0 || monIdx >= int(mons.size())) ? curMon : monIdx;
 
-    theme::heading("Display mode");
-    int modePick = fullscreen_.load() ? 0 : 1;
+    theme::heading("Picture mode");
+    int modePick = fullscreen_ ? 0 : borderless_ ? 1 : 2;
     if (theme::chips("dispMode", modeLabels, modePick)) {
-        fullscreen_ = (modePick == 0);
+        fullscreen_ = modePick == 0;
+        if (modePick) borderless_ = modePick == 1;
         save();
     }
-    theme::tooltip("Fullscreen resolution fills the whole monitor at the chosen resolution and keeps your Hz. Window size resizes only the window.");
-
-    if (fullscreen_.load()) {
-        bool ra = reapplyFocus_;
-        if (theme::toggleRow("Re-apply after Alt+Tab", ra)) {
-            reapplyFocus_ = !ra;
-            save();
-        }
-        theme::tooltip("Restores native desktop resolution while tabbed out and switches back when you return to Minecraft.");
-    } else {
-        bool bl = borderless_;
-        if (theme::toggleRow("Borderless window", bl)) {
-            borderless_ = !bl;
-            save();
-        }
-        theme::tooltip("Removes title bar and window frame in window-size mode.");
-    }
+    theme::hint(modePick == 0 ? "Fills the monitor in the resolution below and keeps your Hz."
+                : modePick == 1 ? "The size below in the middle of the monitor, without title bar and edge."
+                                : "The size below as an ordinary window.");
 
     if (mons.size() > 1) {
         int m = std::clamp(monitor_.load(), -1, int(mons.size()) - 1) + 1;
@@ -130,7 +115,7 @@ void DisplayChanger::drawSettings() {
             monitor_ = m - 1;
             save();
         }
-        theme::tooltip("Chooses which monitor receives the resolution or window layout (0 = current screen).");
+        theme::tooltip("0 is the monitor Minecraft is on.");
     }
 
     // Build dynamic resolution choices strictly filtered to the chosen monitor's current refresh rate (Hz).
@@ -176,18 +161,28 @@ void DisplayChanger::drawSettings() {
             save();
         }
     }
-    theme::tooltip("Only resolutions supporting your exact current refresh rate (Hz) are listed.");
+    theme::gap();
 
     bool all = showAllModes_;
     if (theme::toggleRow("Show all modes at current Hz", all)) {
         showAllModes_ = !all;
         save();
     }
-    theme::tooltip("Shows every additional display mode advertised by your monitor at the same refresh rate.");
+    theme::tooltip("Every resolution your monitor can show at its refresh rate.");
 
-    if (enabled() && theme::buttonRow("Apply resolution now", "Apply")) apply();
+    if (enabled() && theme::buttonRow("Use it now", "Apply")) apply();
     if (theme::buttonRow("Restore original display", "Restore")) restore();
+    theme::hint("Changes only with Apply. If you don't confirm within 10 seconds, your old picture comes back, just like after Alt+Tab, closing the game or a crash.");
 
+    const theme::Aside more("More");
+    if (fullscreen_.load()) {
+        bool ra = reapplyFocus_;
+        if (theme::toggleRow("Re-apply after Alt+Tab", ra)) {
+            reapplyFocus_ = !ra;
+            save();
+        }
+        theme::tooltip("While you are tabbed out, your desktop keeps its own resolution.");
+    }
     auto st = display::status();
     if (hz > 0) {
         char hzBuf[96]{};
@@ -200,47 +195,41 @@ void DisplayChanger::drawSettings() {
                       st.suspended ? i18n::tr(" (Alt+Tab paused)") : "");
         theme::stat("Active mode", sbuf, theme::accent2(1.f));
     }
-
-    theme::hint("Switches only when you press Apply, then asks for 10 seconds to Keep or auto-reverts. Alt+Tab, disabling, exiting, or a crash automatically restores your original resolution.");
 }
 
 static const i18n::Entry german[] = {
-    {"Fullscreen resolution at your Hz or centred window size.", "Echte Vollbild-Auflösung bei deinen Hz oder zentriertes Fenster."},
-    {"Switches Minecraft to a real fullscreen monitor resolution (e.g. 1440×1080 or 1280×720 filling the whole "
-     "monitor at your current refresh rate) or a centred window size, with a 10-second Keep/Revert guard and "
-     "automatic restore on Alt+Tab, disable, exit, or crash.",
-     "Schaltet Minecraft auf eine echte bildschirmfüllende Monitor-Auflösung (z. B. 1440×1080 oder 1280×720 bei "
-     "gleicher Hz-Zahl) oder ein zentriertes Fenster, mit 10-Sekunden-Bestätigung und automatischer Rückkehr bei "
-     "Alt+Tab, Ausschalten, Beenden oder Absturz."},
-    {"Display mode", "Anzeigemodus"},
-    {"Fullscreen resolution", "Vollbild-Auflösung"},
-    {"Window size", "Fenstergröße"},
-    {"Fullscreen resolution fills the whole monitor at the chosen resolution and keeps your Hz. Window size resizes only the window.",
-     "Vollbild-Auflösung füllt den ganzen Monitor bei gleicher Hz-Zahl. Fenstergröße ändert nur das Fenster."},
+    {"Stretched, with one click.", "Stretched mit einem Klick."},
+    {"Picture mode", "Bildmodus"},
+    {"Full screen", "Vollbild"},
+    {"Without a frame", "Randlos"},
+    {"Window", "Fenster"},
     {"Re-apply after Alt+Tab", "Nach Alt+Tab wieder anwenden"},
-    {"Restores native desktop resolution while tabbed out and switches back when you return to Minecraft.",
-     "Stellt beim Raustabben deine Desktop-Auflösung her und schaltet beim Zurückkehren wieder um."},
-    {"Borderless window", "Randloses Fenster"},
-    {"Removes title bar and window frame in window-size mode.",
-     "Entfernt Titelleiste und Fensterrahmen im Fenstergrößen-Modus."},
     {"Monitor", "Monitor"},
     {"Current monitor", "Aktueller Monitor"},
-    {"Chooses which monitor receives the resolution or window layout (0 = current screen).",
-     "Wählt den Monitor für Auflösung oder Fenster-Layout (0 = aktueller Bildschirm)."},
     {"Resolution", "Auflösung"},
     {"Native", "Nativ"},
-    {"Only resolutions supporting your exact current refresh rate (Hz) are listed.",
-     "Es werden nur Auflösungen angezeigt, die deine aktuelle Bildwiederholrate (Hz) unterstützen."},
     {"Show all modes at current Hz", "Alle Modi mit aktueller Hz-Zahl zeigen"},
-    {"Shows every additional display mode advertised by your monitor at the same refresh rate.",
-     "Zeigt alle weiteren vom Monitor unterstützten Auflösungen bei gleicher Hz-Zahl."},
     {"Active mode", "Aktiver Modus"},
     {" (Alt+Tab paused)", " (Alt+Tab pausiert)"},
-    {"Apply resolution now", "Auflösung jetzt anwenden"},
-    {"Apply", "Anwenden"},
+    {"Use it now", "Jetzt anwenden"},
+    {"Apply", "Übernehmen"},
     {"Restore original display", "Ursprüngliche Anzeige wiederherstellen"},
     {"Restore", "Wiederherstellen"},
-    {"Switches only when you press Apply, then asks for 10 seconds to Keep or auto-reverts. Alt+Tab, disabling, exiting, or a crash automatically restores your original resolution.",
-     "Schaltet erst bei Klick auf Anwenden um und fragt 10 Sekunden lang nach „Behalten?“. Alt+Tab, Ausschalten, Beenden oder ein Absturz stellen die alte Auflösung automatisch wieder her."},
+    {"Plays Minecraft in another resolution across the whole screen, such as 1440×1080, or in a window in the middle.",
+     "Spielt Minecraft in einer anderen Auflösung auf dem ganzen Bildschirm, zum Beispiel 1440×1080, oder in einem Fenster in "
+     "der Mitte."},
+    {"Fills the monitor in the resolution below and keeps your Hz.", "Füllt den Monitor in der Auflösung unten und behält deine Hz."},
+    {"The size below in the middle of the monitor, without title bar and edge.",
+     "Die Größe unten in der Mitte des Monitors, ohne Titelleiste und Rand."},
+    {"The size below as an ordinary window.", "Die Größe unten als normales Fenster."},
+    {"While you are tabbed out, your desktop keeps its own resolution.",
+     "Solange du rausgetabbt bist, behält dein Desktop seine eigene Auflösung."},
+    {"0 is the monitor Minecraft is on.", "0 ist der Monitor, auf dem Minecraft läuft."},
+    {"Every resolution your monitor can show at its refresh rate.",
+     "Jede Auflösung, die dein Monitor mit seiner Bildwiederholrate zeigen kann."},
+    {"Changes only with Apply. If you don't confirm within 10 seconds, your old picture comes back, just like after Alt+Tab, "
+     "closing the game or a crash.",
+     "Ändert sich erst mit Übernehmen. Bestätigst du nicht innerhalb von 10 Sekunden, kommt dein altes Bild zurück, genau wie "
+     "nach Alt+Tab, dem Schließen des Spiels oder einem Absturz."},
 };
 static const i18n::Table table(german);

@@ -1,4 +1,5 @@
 #include "Fullbright.hpp"
+#include "Scene.hpp"
 #include "core/Lang.hpp"
 #include "game/Options.hpp"
 #include "ui/Theme.hpp"
@@ -15,9 +16,8 @@ constexpr float fadeDurationMs[] = {0.f, 180.f, 450.f};
 
 Fullbright::Fullbright()
     : Module("Fullbright",
-             "Raises Minecraft's brightness so caves and night fights stay clearly lit without torches or night vision. "
-             "Costs zero FPS and restores your original brightness whenever you turn it off or unload Facet.") {
-    present("Fullbright", "Visual", "bright", "See clearly in caves and at night at zero FPS cost.");
+             "Makes caves and nights bright without torches or night vision. Turning it off brings your own brightness back.") {
+    present("Fullbright", "Visual", "bright", "A clear view in caves and at night.");
 }
 
 bool Fullbright::available() const { return gameopts::gammaAvailable(); }
@@ -39,68 +39,43 @@ void Fullbright::onDisable() {
     gameopts::setFullbright(false, gamma_.load(std::memory_order_relaxed), ms);
 }
 
-void Fullbright::save() {
-    auto& s = settings();
-    s["gamma"] = gamma_.load();
-    s["fadeMode"] = fadeMode_.load();
-    saved();
-    sync();
+void Fullbright::preview() {
+    scene::Shot s;
+    s.night = true;
+    s.hand = scene::Hand::sword;
+    scene::Look mine;
+    mine.gamma = gamma_;
+    scene::pair(s, mine);
 }
 
 void Fullbright::drawSettings() {
-    float g = gamma_;
-    int p = -1;
+    preview();
+    int preset = -1;
     for (int i = 0; i < int(std::size(presetGamma)); i++)
-        if (std::fabs(g - presetGamma[i]) < 0.2f) p = i;
-
-    theme::heading("Presets");
-    if (theme::chips("fbPreset", presetLabels, p) && p >= 0 && p < int(std::size(presetGamma))) {
-        gamma_ = presetGamma[p];
-        save();
-        g = gamma_;
+        if (std::fabs(gamma_ - presetGamma[i]) < 0.2f) preset = i;
+    if (theme::chips("fbPreset", presetLabels, preset)) {
+        gamma_ = presetGamma[preset];
+        settings()["gamma"] = presetGamma[preset];
+        saved();
+        sync();
     }
-    theme::tooltip("Quickly picks a balanced cave or full-visibility brightness level.");
-
-    if (theme::sliderf("Brightness level", &g, 1.5f, 15.f, 0.5f, 10.f, "%.1f×")) {
-        gamma_ = g;
-        save();
-    }
-    theme::tooltip("Fine-tunes the live gamma multiplier (1.5× subtle up to 15.0× maximum).");
-
-    theme::heading("Transition");
-    int fm = fadeMode_;
-    if (theme::chips("fbFade", fadeLabels, fm)) {
-        fadeMode_ = fm;
-        save();
-    }
-    theme::tooltip("Blends brightness smoothly when toggling Fullbright on or off instead of snapping.");
-
-    theme::hint("Changes only the game's live gamma value, with no extra rendering cost.");
+    theme::gap();
+    real("Brightness", gamma_, "gamma", 1.5f, 15.f, 0.5f, 10.f, "%.1f×");
+    pick("When you switch it", "fadeMode", fadeLabels, fadeMode_);
 }
 
 static const i18n::Entry german[] = {
-    {"See clearly in caves and at night at zero FPS cost.", "Klare Sicht in Höhlen und bei Nacht ohne FPS-Verlust."},
-    {"Raises Minecraft's brightness so caves and night fights stay clearly lit without torches or night vision. "
-     "Costs zero FPS and restores your original brightness whenever you turn it off or unload Facet.",
-     "Hebt Minecrafts Helligkeit an, damit Höhlen und Nachtkämpfe ohne Fackeln oder Nachtsicht klar bleiben. "
-     "Kostet null FPS und stellt deine ursprüngliche Helligkeit beim Ausschalten sauber wieder her."},
-    {"Presets", "Vorlagen"},
+    {"A clear view in caves and at night.", "Klare Sicht in Höhlen und nachts."},
     {"Soft (3×)", "Sanft (3×)"},
     {"Clear (7×)", "Klar (7×)"},
     {"Bright (10×)", "Hell (10×)"},
     {"Max (15×)", "Max (15×)"},
-    {"Quickly picks a balanced cave or full-visibility brightness level.",
-     "Wählt schnell eine passende Helligkeitsstufe für Höhlen oder volle Sicht."},
-    {"Brightness level", "Helligkeitsstufe"},
-    {"Fine-tunes the live gamma multiplier (1.5× subtle up to 15.0× maximum).",
-     "Regelt den Live-Gamma-Wert genau (1,5× dezent bis 15,0× maximal)."},
-    {"Transition", "Übergang"},
     {"Instant", "Sofort"},
     {"Fast", "Schnell"},
     {"Smooth", "Weich"},
-    {"Blends brightness smoothly when toggling Fullbright on or off instead of snapping.",
-     "Blendet die Helligkeit beim An- und Ausschalten weich um statt hart umzuspringen."},
-    {"Changes only the game's live gamma value, with no extra rendering cost.",
-     "Ändert nur den Live-Gamma-Wert des Spiels, ganz ohne zusätzlichen Render-Aufwand."},
+    {"Makes caves and nights bright without torches or night vision. Turning it off brings your own brightness back.",
+     "Macht Höhlen und Nächte hell, ohne Fackeln und Nachtsicht. Schaltest du es aus, kommt deine eigene Helligkeit zurück."},
+    {"Brightness", "Helligkeit"},
+    {"When you switch it", "Beim Umschalten"},
 };
 static const i18n::Table table(german);

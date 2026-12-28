@@ -31,10 +31,13 @@ public:
 private:
     SoundChoice own_{"", "pop", 70, 100};
     SoundChoice others_{"others", "pop", 55, 80};
-    std::atomic<bool> forOwn_{true}, forOthers_{true}, foughtOnly_{false}, rise_{false};
+    std::atomic<bool> forOwn_{true}, forOthers_{true}, foughtOnly_{false}, rise_{false}, ownRise_{false};
     std::atomic<int> foughtWithin_{15};
-    // game thread: the run of other players' pops for the rising pitch
-    ULONGLONG lastOther_ = 0;
-    int run_ = 0;
+    struct Run {
+        ULONGLONG last = 0;
+        int step = 0;
+        float next(bool rise);
+    };
+    Run mine_, theirs_;
     int tab_ = 0;
 };

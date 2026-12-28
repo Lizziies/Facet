@@ -15,9 +15,9 @@
 
 BowSensitivity::BowSensitivity()
     : Module("Bow Sensitivity",
-             "Scales your mouse sensitivity down while aiming a bow for steady long-range shots. Uses sub-pixel "
-             "remainder accumulation so 1000 Hz+ mice never lose micro-movements.") {
-    present("Bow Sensitivity", "Combat", "bow", "Lower mouse sensitivity while aiming a bow.");
+             "Slows your mouse down while you aim a bow, so long shots stay steady. Letting go brings your normal speed back "
+             "at once.") {
+    present("Bow Sensitivity", "Combat", "bow", "A calmer aim with the bow.");
     world::onTick([this](uintptr_t player) { tick(player); }, "Bow Sensitivity tick");
 }
 
@@ -33,6 +33,7 @@ void BowSensitivity::readSettings() {
     separate_ = setting("separateCrossbow", false);
     crossbowPercent_ = std::clamp(setting("crossbowPercent", percent_.load()), 15, 100);
     onlyWhileDrawing_ = setting("onlyDrawing", true);
+    trident_ = setting("trident", false);
 }
 
 void BowSensitivity::onEnable() {}
@@ -58,7 +59,7 @@ void BowSensitivity::tick(uintptr_t player) {
     if (it) {
         std::string id = equip::itemId(it);
         crossbow = id == "minecraft:crossbow";
-        isBow = id == "minecraft:bow" || crossbow;
+        isBow = id == "minecraft:bow" || crossbow || (trident_.load(std::memory_order_relaxed) && id == "minecraft:trident");
     }
     bool apply = isBow && (!onlyWhileDrawing_.load(std::memory_order_relaxed) || input::useButtonDown());
     holdingBow_.store(apply, std::memory_order_relaxed);
@@ -73,61 +74,30 @@ void BowSensitivity::tick(uintptr_t player) {
 }
 
 void BowSensitivity::drawSettings() {
-    if (active()) theme::hint(percent_.load() == 100 && (!separate_ || crossbowPercent_ == 100) ? "100% leaves sensitivity unchanged." :
-        camera::bowMotionSeen() ? "Mouse movement scaled this session." : "Waiting for movement while aiming.");
-    int p = percent_;
-    if (theme::slider("Sensitivity while aiming", &p, 15, 100, "%d %%")) {
-        percent_ = p;
-        settings()["percent"] = p;
-        saved();
-    }
-    theme::tooltip("Scales mouse sensitivity while aiming a bow (and crossbow unless separated below).");
-    bool separate = separate_;
-    if (theme::toggleRow("Separate crossbow sensitivity", separate)) {
-        separate_ = !separate;
-        settings()["separateCrossbow"] = !separate;
-        saved();
-    }
-    theme::tooltip("Use a different mouse sensitivity multiplier while aiming a crossbow.");
-    int crossbow = crossbowPercent_;
-    if (separate_ && theme::slider("Crossbow", &crossbow, 15, 100, "%d %%")) {
-        crossbowPercent_ = crossbow;
-        settings()["crossbowPercent"] = crossbow;
-        saved();
-    }
-    if (separate_) theme::tooltip("Mouse sensitivity multiplier used only while aiming a crossbow.");
-    bool draw = onlyWhileDrawing_;
-    if (theme::toggleRow("Only while drawing (holding RMB)", draw)) {
-        onlyWhileDrawing_ = !draw;
-        settings()["onlyDrawing"] = !draw;
-        saved();
-    }
-    theme::tooltip("When off, sensitivity scales whenever a bow or crossbow is held in your hand.");
-    theme::hint("Applies to both bows and crossbows and resets the instant you release or switch slots.");
+    number("Sensitivity while aiming", percent_, "percent", 15, 100, "%d %%", "100 % leaves your mouse as it is.");
+    flag("Another value for the crossbow", separate_, "separateCrossbow");
+    if (separate_) number("Crossbow", crossbowPercent_, "crossbowPercent", 15, 100, "%d %%");
+    flag("With the trident too", trident_, "trident");
+
+    const theme::Aside more("More");
+    flag("Only while drawing", onlyWhileDrawing_, "onlyDrawing", "Off slows the mouse as soon as the bow is in your hand.");
+    if (active()) theme::live("Mouse", i18n::tr(camera::bowMotionSeen() ? "slowed down this session" : "waiting until you aim"));
 }
 
 static const i18n::Entry german[] = {
-    {"Separate crossbow sensitivity", "Eigene Empfindlichkeit für Armbrust"},
     {"Crossbow", "Armbrust"},
-    {"Scales mouse sensitivity while aiming a bow (and crossbow unless separated below).",
-     "Skaliert die Mausempfindlichkeit beim Zielen mit dem Bogen (und Armbrust, falls unten nicht getrennt)."},
-    {"Use a different mouse sensitivity multiplier while aiming a crossbow.",
-     "Nutzt beim Zielen mit der Armbrust eine eigene Empfindlichkeit."},
-    {"Mouse sensitivity multiplier used only while aiming a crossbow.",
-     "Mausempfindlichkeit speziell beim Zielen mit der Armbrust."},
-    {"When off, sensitivity scales whenever a bow or crossbow is held in your hand.",
-     "Wenn aus, greift die Skalierung schon, sobald ein Bogen oder eine Armbrust in der Hand liegt."},
-    {"100% leaves sensitivity unchanged.", "Bei 100 % bleibt die Empfindlichkeit gleich."},
-    {"Mouse movement scaled this session.", "Mausbewegung in dieser Sitzung skaliert."},
-    {"Waiting for movement while aiming.", "Warte auf Mausbewegung beim Zielen."},
-    {"Lower mouse sensitivity while aiming a bow.", "Verringert die Mausempfindlichkeit beim Zielen mit dem Bogen."},
-    {"Scales your mouse sensitivity down while aiming a bow for steady long-range shots. Uses sub-pixel "
-     "remainder accumulation so 1000 Hz+ mice never lose micro-movements.",
-     "Senkt deine Mausempfindlichkeit beim Zielen mit dem Bogen für ruhige Treffer. Nutzt Subpixel-Restwert-Speicherung, "
-     "damit auch bei 1000-Hz-Mäusen keine feinen Bewegungen verloren gehen."},
+    {"A calmer aim with the bow.", "Ruhiger zielen mit dem Bogen."},
     {"Sensitivity while aiming", "Empfindlichkeit beim Zielen"},
-    {"Only while drawing (holding RMB)", "Nur beim Spannen (Rechtsklick gehalten)"},
-    {"Applies to both bows and crossbows and resets the instant you release or switch slots.",
-     "Gilt für Bogen und Armbrust und setzt sich beim Loslassen oder Slot-Wechsel sofort zurück."},
+    {"Slows your mouse down while you aim a bow, so long shots stay steady. Letting go brings your normal speed back at once.",
+     "Macht deine Maus langsamer, während du mit dem Bogen zielst, damit weite Schüsse ruhig bleiben. Lässt du los, ist sie "
+     "sofort wieder normal."},
+    {"100 % leaves your mouse as it is.", "100 % lässt deine Maus, wie sie ist."},
+    {"Another value for the crossbow", "Eigener Wert für die Armbrust"},
+    {"With the trident too", "Auch mit dem Dreizack"},
+    {"Only while drawing", "Nur beim Spannen"},
+    {"Off slows the mouse as soon as the bow is in your hand.", "Aus bremst die Maus schon, sobald der Bogen in der Hand ist."},
+    {"Mouse", "Maus"},
+    {"slowed down this session", "in dieser Sitzung gebremst"},
+    {"waiting until you aim", "wartet, bis du zielst"},
 };
 static const i18n::Table table(german);

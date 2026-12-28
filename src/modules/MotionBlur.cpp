@@ -1,4 +1,5 @@
 #include "MotionBlur.hpp"
+#include "Scene.hpp"
 #include "core/Lang.hpp"
 #include "hook/PostFx.hpp"
 #include "ui/Theme.hpp"
@@ -7,10 +8,9 @@
 
 MotionBlur::MotionBlur()
     : Module("Motion Blur",
-             "Blends a lean frame-rate normalized motion trail in a single DX11 fullscreen pass before the HUD draws, "
-             "so menus and crosshairs stay razor-sharp. Adds zero frames of input latency and zero cost while off.") {
-    present("Motion Blur", "Visual", "blur", "Smooth frame-rate normalized camera motion blur.");
-    warning_ = "Uses a lightweight GPU post-processing pass while enabled and may slightly reduce FPS on older GPUs. Costs nothing when off.";
+             "Blurs the world softly while you turn, the same at any frame rate. Menus and the crosshair stay sharp.") {
+    present("Motion Blur", "Visual", "blur", "Soft blur when you turn.");
+    warning_ = "May lower FPS a little on older graphics cards. Costs nothing when off.";
 }
 
 MotionBlur::~MotionBlur() { postfx::setMotionBlur(false, 0.f); }
@@ -33,67 +33,40 @@ void MotionBlur::readSettings() {
 void MotionBlur::onEnable() { sync(); }
 void MotionBlur::onDisable() { postfx::setMotionBlur(false, 0.f); }
 
-void MotionBlur::save() {
-    auto& s = settings();
-    s["strength"] = strength_.load();
-    s["maxTrail"] = maxTrail_.load();
-    s["centerClear"] = centerClear_.load();
-    s["pauseInUi"] = pauseInUi_.load();
-    saved();
-    sync();
+void MotionBlur::preview() {
+    // looking left and right, as fast as in a fight
+    constexpr float length = 2.6f, turn = 2.f * 3.14159265f / length;
+    const float t = scene::loop(length);
+    scene::Shot s;
+    s.time = t;
+    s.hand = scene::Hand::sword;
+    s.yaw = 0.3f * std::sin(t * turn);
+    scene::Look mine;
+    mine.trail = std::min(float(maxTrail_) / 100.f, std::sqrt(float(strength_) / 100.f));
+    mine.clear = float(centerClear_) / 100.f;
+    mine.pan = 0.3f * turn * std::cos(t * turn) * 0.045f;
+    scene::pair(s, mine);
 }
 
 void MotionBlur::drawSettings() {
-    int st = strength_, cap = maxTrail_, clr = centerClear_;
-    bool changed = false;
+    preview();
+    number("Strength", strength_, "strength", 10, 100, "%d %%");
+    number("Keep the middle sharp", centerClear_, "centerClear", 0, 100, centerClear_ ? "%d %%" : "Off");
 
-    if (theme::slider("Blur strength", &st, 10, 100, "%d %%", true)) changed = true;
-    theme::tooltip("Overall blur persistence; automatically normalized for your current refresh rate.");
-
-    if (theme::slider("Max trail cap", &cap, 35, 78, "%d %%", true)) changed = true;
-    theme::tooltip("Upper limit on frame blending so fast camera flicks at high FPS never smear too strongly.");
-
-    if (theme::slider("Keep centre crisp", &clr, 0, 100, "%d %%", true)) changed = true;
-    theme::tooltip("Reduces blur around your crosshair while keeping smooth motion blur toward screen edges.");
-
-    if (changed) {
-        strength_ = st;
-        maxTrail_ = cap;
-        centerClear_ = clr;
-        save();
-    }
-
-    bool pui = pauseInUi_;
-    if (theme::toggleRow("Pause in menus & inventory", pui)) {
-        pauseInUi_ = !pui;
-        save();
-    }
-    theme::tooltip("Turns off blur while a menu, chat or inventory screen is open, keeping UI sharp and saving GPU work.");
-
-    theme::hint("Shares one single GPU pass with Saturation and keeps blur history ungraded so both work together cleanly.");
+    const theme::Aside more("More");
+    number("Longest trail", maxTrail_, "maxTrail", 35, 78, "%d %%", "Keeps very fast turns from smearing.");
+    flag("Pause in menus and inventories", pauseInUi_, "pauseInUi");
 }
 
 static const i18n::Entry german[] = {
-    {"Smooth frame-rate normalized camera motion blur.", "Weiche, bildraten-angepasste Bewegungsunschärfe."},
-    {"Blends a lean frame-rate normalized motion trail in a single DX11 fullscreen pass before the HUD draws, "
-     "so menus and crosshairs stay razor-sharp. Adds zero frames of input latency and zero cost while off.",
-     "Mischt eine schlanke, an deine FPS angepasste Bewegungsunschärfe in einem einzelnen DX11-Durchgang vor dem HUD. "
-     "Menüs und Fadenkreuz bleiben gestochen scharf. Null Input-Lag, null Kosten wenn aus."},
-    {"Uses a lightweight GPU post-processing pass while enabled and may slightly reduce FPS on older GPUs. Costs nothing when off.",
-     "Nutzt einen sehr sparsamen GPU-Nachbearbeitungs-Durchgang und kann die Performance leicht beeinflussen. Ausgeschaltet kostet es nichts."},
-    {"Blur strength", "Unschärfe-Stärke"},
-    {"Overall blur persistence; automatically normalized for your current refresh rate.",
-     "Gesamte Nachzieh-Stärke; passt sich automatisch an deine FPS/Hz an."},
-    {"Max trail cap", "Maximales Nachziehen"},
-    {"Upper limit on frame blending so fast camera flicks at high FPS never smear too strongly.",
-     "Obergrenze fürs Mischen, damit schnelle Drehungen bei hohen FPS nicht zu stark schmieren."},
-    {"Keep centre crisp", "Mitte scharf halten"},
-    {"Reduces blur around your crosshair while keeping smooth motion blur toward screen edges.",
-     "Schwächt die Unschärfe um das Fadenkreuz ab und lässt sie vor allem am Rand wirken."},
-    {"Pause in menus & inventory", "In Menüs & Inventar pausieren"},
-    {"Turns off blur while a menu, chat or inventory screen is open, keeping UI sharp and saving GPU work.",
-     "Schaltet die Unschärfe aus, solange Menü, Chat oder Inventar offen sind, spart GPU-Last und hält Text scharf."},
-    {"Shares one single GPU pass with Saturation and keeps blur history ungraded so both work together cleanly.",
-     "Teilt sich einen GPU-Pass mit Saturation und mischt die Historie vor der Farbkorrektur, damit beide sauber zusammenarbeiten."},
+    {"Soft blur when you turn.", "Weiche Unschärfe beim Drehen."},
+    {"Blurs the world softly while you turn, the same at any frame rate. Menus and the crosshair stay sharp.",
+     "Macht die Welt beim Drehen weich unscharf, bei jeder Bildrate gleich. Menüs und Fadenkreuz bleiben scharf."},
+    {"May lower FPS a little on older graphics cards. Costs nothing when off.",
+     "Kann auf älteren Grafikkarten etwas FPS kosten. Ausgeschaltet kostet es nichts."},
+    {"Longest trail", "Längste Spur"},
+    {"Keeps very fast turns from smearing.", "Damit schnelle Drehungen nicht verschmieren."},
+    {"Keep the middle sharp", "Mitte scharf halten"},
+    {"Pause in menus and inventories", "In Menüs und Inventaren pausieren"},
 };
 static const i18n::Table table(german);

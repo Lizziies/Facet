@@ -37,7 +37,11 @@ public:
     bool available() const override;
     bool draws() const override;
     void onFrame(ImDrawList* draw) override;
+    void drawTop() override;
+    void drawText() override;
     void drawSettings() override;
+    void drawRare() override;
+    void preview() override;
     void readSettings() override;
     void onDisable() override;
 
@@ -59,7 +63,8 @@ private:
     ImVec2 spot(ImVec2 size) const;
     void paint(ImDrawList* d, ImVec2 at, float k, float alpha, const Cell* cells, int n) const;
     int sample(Cell* out, int mode) const;
-    void preview();
+    bool choice(const char* label, const char* id, std::span<const char* const> names, int& value);
+    bool tick(const char* label, bool& value, bool usable = true);
     void itemRow(int pos);
     bool arrow(const char* id, bool up, bool usable);
     void save();
@@ -91,6 +96,10 @@ private:
     unsigned numberRgb() const;
     int show_ = Always;
     int stay_ = 15;
+    int iconSize_ = 100;
+    int lowColor_ = 0;
+    theme::Own lowOwn_;
+    unsigned lowRgb() const;
     bool names_ = false;
     bool hideEmpty_ = false;
     bool warnLow_ = true;

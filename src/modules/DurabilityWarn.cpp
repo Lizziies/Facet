@@ -1,5 +1,6 @@
 #include "DurabilityWarn.hpp"
 #include "ItemIcons.hpp"
+#include "ItemNames.hpp"
 #include "core/Lang.hpp"
 #include "core/Log.hpp"
 #include "game/Equipment.hpp"
@@ -12,37 +13,18 @@
 #include <windows.h>
 
 #include <algorithm>
-#include <cctype>
-#include <cfloat>
 #include <cmath>
 #include <string>
 
 namespace {
-
-std::string prettyItemName(std::string_view id) {
-    if (id.starts_with("minecraft:")) id.remove_prefix(10);
-    std::string out;
-    out.reserve(id.size());
-    bool cap = true;
-    for (char c : id) {
-        if (c == '_') {
-            out.push_back(' ');
-            cap = true;
-        } else {
-            out.push_back(cap ? char(std::toupper(static_cast<unsigned char>(c))) : c);
-            cap = false;
-        }
-    }
-    return out;
-}
-
+constexpr const char* details[] = {"Points and percent", "Points", "Percent"};
 }
 
 DurabilityWarn::DurabilityWarn()
     : Module("Durability Warning",
-             "Warns you before a helmet, chestplate, leggings, boots or held tool breaks. Shows the item's real "
-             "icon and remaining durability in a crisp banner whenever durability drops below your threshold.") {
-    present("Durability Warning", "HUD", "durability", "Alerts when armor or your held tool is about to break.");
+             "A card with the item and how much is left of it, before your armor or what you hold breaks. With a sound if you "
+             "like.") {
+    present("Durability Warning", "HUD", "durability", "Warns you before something breaks.");
     hud::add({this, &place_, [this](float k) { return measure(k); }, [this](ImVec2 size) { return spot(size); },
               [this](ImDrawList* d, ImVec2 at, float k, float alpha) { paint(d, at, k, alpha, true); }});
     world::onTick([this](uintptr_t player) { tick(player); }, "Durability Warning tick");
@@ -55,11 +37,22 @@ void DurabilityWarn::readSettings() {
     checkArmor_ = setting("armor", true);
     checkHand_ = setting("hand", true);
     sound_ = setting("sound", true);
+    pulse_ = setting("pulse", true);
+    checkOffhand_ = setting("offhand", true);
+    repeat_ = std::clamp(setting("repeat", 0), 0, 60);
+    stay_ = std::clamp(setting("stay", 0), 0, 30);
+    detail_ = std::clamp(setting("detail", 0), 0, int(std::size(details)) - 1);
+    critical_ = std::clamp(setting("critical", 10), 1, 50);
+    icon_ = setting("icon", true);
+    name_ = setting("name", true);
+    chime_.read(settings());
+    if (sound_) chime_.prepare();
     place_.load(settings());
 }
 
 void DurabilityWarn::tick(uintptr_t player) {
     if (!enabled() || !player) return;
+    seenAt_.store(GetTickCount64(), std::memory_order_relaxed);
     game::Ref me = equip::refOf(player);
     int itemAt = sigs::offset("stack.item", 8);
     int thresh = threshold_.load(std::memory_order_relaxed);
@@ -76,7 +69,7 @@ void DurabilityWarn::tick(uintptr_t player) {
         if (!worst.active || pct < worst.percent) {
             uintptr_t it = mem::pointer(mem::pointer(stack + uintptr_t(itemAt)));
             std::string id = it ? equip::itemId(it) : std::string();
-            worst = {id, prettyItemName(id), dur.current, dur.max, pct, true};
+            worst = {id, itemnames::english(id), dur.current, dur.max, pct, true};
         }
     };
 
@@ -84,28 +77,31 @@ void DurabilityWarn::tick(uintptr_t player) {
         for (int i = 0; i < 4; i++) inspect(equip::armorStack(me, i));
     }
     if (checkHand_) inspect(world::carriedItem(player));
+    if (checkOffhand_ && equip::ready(me)) inspect(equip::offhandStack(me));
 
-    bool triggerChime = false;
+    bool ring = false;
     {
         std::scoped_lock g(alertLock_);
-        if (worst.active && (!alert_.active || alert_.itemId != worst.itemId)) {
-            ULONGLONG now = GetTickCount64();
-            if (sound_ && now - lastChimeAt_ > 4000) {
-                lastChimeAt_ = now;
-                triggerChime = true;
-            }
+        const ULONGLONG now = GetTickCount64();
+        const bool fresh = worst.active && (!alert_.active || alert_.itemId != worst.itemId);
+        if (fresh || (worst.active && worst.percent < alert_.percent)) news_ = now;
+        const uint64_t again = uint64_t(repeat_.load(std::memory_order_relaxed)) * 1000;
+        if (worst.active && now - lastChimeAt_ > 4000 && (fresh || (again && now - lastChimeAt_ >= again))) {
+            lastChimeAt_ = now;
+            ring = true;
         }
         alert_ = std::move(worst);
     }
-    if (triggerChime) MessageBeep(MB_ICONEXCLAMATION);
+    if (ring && sound_) chime_.play();
     static std::atomic<bool> told{false};
     if (checked) logger::once(told, "durability warning: durability read");
 }
 
 bool DurabilityWarn::draws() const {
-    if (!place_.visible()) return false;
+    if (!place_.visible() || GetTickCount64() - seenAt_.load(std::memory_order_relaxed) > 1500) return false;
     std::scoped_lock g(alertLock_);
-    return alert_.active;
+    const uint64_t stay = uint64_t(stay_.load(std::memory_order_relaxed)) * 1000;
+    return alert_.active && (!stay || GetTickCount64() - news_ < stay);
 }
 
 // the sample shows the piece that is about to break when there is one, so it always fits the box measured for it
@@ -117,56 +113,54 @@ DurabilityWarn::Alert DurabilityWarn::shown() const {
     return {"minecraft:netherite_helmet", "Netherite Helmet", 42, 407, 10, true};
 }
 
-ImVec2 DurabilityWarn::measure(float k) const {
-    const Alert a = shown();
-    float showText = place_.textMul(), showNum = place_.numberMul();
-    float titleSz = 13.f * k * showText, subSz = 11.f * k * showNum;
-    std::string top = i18n::fmt("{} low!", a.label);
-    std::string sub = std::to_string(a.current) + " / " + std::to_string(a.max) + " (" + std::to_string(a.percent) + "%)";
-    float wTop = std::ceil(theme::bold()->CalcTextSizeA(titleSz, FLT_MAX, 0.f, top.c_str()).x);
-    float wSub = std::ceil(theme::mono()->CalcTextSizeA(subSz, FLT_MAX, 0.f, sub.c_str()).x);
-    float icon = std::round(24.f * k), pad = std::round(6.f * k);
-    float tx = std::round(10.f * k) + icon + std::round(8.f * k);
-    float w = tx + std::max(wTop, wSub) + std::round(10.f * k);
-    float tsz = std::ceil(theme::bold()->CalcTextSizeA(titleSz, FLT_MAX, 0.f, top.c_str()).y);
-    float ssz = std::ceil(theme::mono()->CalcTextSizeA(subSz, FLT_MAX, 0.f, sub.c_str()).y);
-    float block = tsz + std::round(2.f * k) + ssz;
-    float h = std::max(icon + pad * 2.f, block + pad * 2.f);
-    return {std::round(w), std::round(h)};
+DurabilityWarn::Sizes DurabilityWarn::sizes(float k, const Alert& a) const {
+    const look::Look& l = place_.face();
+    const float room = l.boxAlpha > 0 ? float(l.room) / 100.f : 0.f;
+    Sizes z{look::title(l, 15.f * k * l.grown * place_.textMul()), look::figures(l, 12.5f * k * l.grown * place_.numberMul())};
+    if (name_) z.top = i18n::fmt("{} low!", i18n::tr(a.label.c_str()));
+    const std::string points = std::to_string(a.current) + " / " + std::to_string(a.max), share = std::to_string(a.percent) + " %";
+    const int detail = detail_;
+    z.sub = detail == 1 ? points : detail == 2 ? share : points + "  " + share;
+    z.icon = icon_ ? std::round(28.f * k) : 0.f;
+    z.padX = std::round(14.f * k * room);
+    z.padY = std::round(9.f * k * room);
+    z.gap = icon_ ? std::round(10.f * k) : 0.f;
+    z.between = name_ ? std::round(7.f * k) : 0.f;
+    return z;
 }
 
+ImVec2 DurabilityWarn::room(const Sizes& z) {
+    const float text = (z.top.empty() ? 0.f : z.title.base - z.title.top) + z.between + z.count.base - z.count.top;
+    return {std::round(z.padX * 2.f + z.icon + z.gap + std::max(look::width(z.title, z.top), look::width(z.count, z.sub))), std::round(z.padY * 2.f + std::max(z.icon, text))};
+}
+
+ImVec2 DurabilityWarn::measure(float k) const { return room(sizes(k, shown())); }
+
 ImVec2 DurabilityWarn::spot(ImVec2 size) const {
-    float sc = ui::scale();
     ImVec2 view = ImGui::GetIO().DisplaySize;
-    return {std::floor((view.x - size.x) * 0.5f), std::round(64.f * sc)};
+    return {std::floor((view.x - size.x) * 0.5f), std::floor(view.y * 0.76f - size.y * 0.5f)};
 }
 
 void DurabilityWarn::paint(ImDrawList* d, ImVec2 at, float k, float alpha, bool sample) const {
     if (!sample && !draws()) return;
     const Alert a = shown();
-    ImVec2 size = measure(k);
-    ImVec2 b{at.x + size.x, at.y + size.y};
-    float pulse = 0.65f + 0.35f * std::sin(float(ImGui::GetTime()) * 6.f);
-    ImU32 col = a.percent <= 10 ? theme::bad(alpha) : theme::amber(alpha);
-    d->AddRectFilled(at, b, theme::panel(0.86f * alpha));
-    d->AddRect(at, b, a.percent <= 10 ? theme::bad(alpha * pulse) : theme::amber(alpha * 0.85f), 0.f, 0, std::max(1.f, std::round(1.5f * k)));
-    d->AddRectFilled(at, {at.x + std::max(3.f, std::round(3.f * k)), b.y}, col);
+    const look::Look& l = place_.face();
+    const Sizes z = sizes(k, a);
+    const ImVec2 size = room(z);
+    const bool boxed = l.boxAlpha > 0;
+    const bool urgent = a.percent <= critical_;
+    const ImU32 state = urgent ? theme::bad(1.f) : theme::amber(1.f);
+    const float beat = pulse_ && urgent ? 0.62f + 0.38f * std::sin(float(ImGui::GetTime()) * 6.f) : 1.f;
+    look::Box box{at, at + size};
+    box.tone = look::mix(look::rim(l), state, beat);
+    if (boxed) look::box(d, l, box, k, alpha);
 
-    float icon = std::round(24.f * k);
-    ImVec2 ia{at.x + std::round(10.f * k), std::round(at.y + (size.y - icon) * 0.5f)};
-    icons::drawById(d, a.itemId, ia, icon, alpha);
-
-    float tx = ia.x + icon + std::round(8.f * k);
-    float titleSz = 13.f * k * place_.textMul(), subSz = 11.f * k * place_.numberMul();
-    std::string top = i18n::fmt("{} low!", a.label);
-    std::string sub = std::to_string(a.current) + " / " + std::to_string(a.max) + " (" + std::to_string(a.percent) + "%)";
-    ImVec2 tsz = theme::bold()->CalcTextSizeA(titleSz, FLT_MAX, 0.f, top.c_str());
-    ImVec2 ssz = theme::mono()->CalcTextSizeA(subSz, FLT_MAX, 0.f, sub.c_str());
-    float gap = std::round(2.f * k);
-    float block = tsz.y + gap + ssz.y;
-    float y0 = std::round(at.y + (size.y - block) * 0.5f);
-    d->AddText(theme::bold(), titleSz, {tx, y0}, col, top.c_str());
-    d->AddText(theme::mono(), subSz, {tx, std::round(y0 + tsz.y + gap)}, theme::text(0.9f * alpha), sub.c_str());
+    const ImVec2 icon{at.x + z.padX, std::round(at.y + (size.y - z.icon) * 0.5f)};
+    if (z.icon > 0.f) icons::drawById(d, a.itemId, icon, z.icon, alpha);
+    const float x = icon.x + z.icon + z.gap, high = z.top.empty() ? 0.f : z.title.base - z.title.top, low = z.count.base - z.count.top;
+    const float top = std::round(at.y + (size.y - high - z.between - low) * 0.5f);
+    if (!z.top.empty()) look::put(d, l, z.title, {x, top + high * 0.5f}, look::legible(l, boxed, state), z.top, k, alpha);
+    look::put(d, l, z.count, {x, top + high + z.between + low * 0.5f}, z.top.empty() ? look::legible(l, boxed, state) : look::ink(l, boxed), z.sub, k, alpha);
 }
 
 void DurabilityWarn::onFrame(ImDrawList* draw) {
@@ -178,44 +172,51 @@ void DurabilityWarn::onFrame(ImDrawList* draw) {
     hud::dim(draw, from, place_.opacity);
 }
 
-void DurabilityWarn::save() {
-    auto& s = settings();
-    s["threshold"] = threshold_.load();
-    s["armor"] = checkArmor_.load();
-    s["hand"] = checkHand_.load();
-    s["sound"] = sound_.load();
-    saved();
+void DurabilityWarn::drawSettings() {
+    theme::heading("Alert");
+    number("Warn below", threshold_, "threshold", 5, 50, "%d %%");
+    flag("Watch worn armor", checkArmor_, "armor");
+    flag("Watch held tool / weapon", checkHand_, "hand");
+    flag("Watch the offhand", checkOffhand_, "offhand");
+
+    theme::heading("Sound");
+    flag("Play alert sound", sound_, "sound");
+    if (sound_ && chime_.draw(settings())) saved();
+
+    theme::heading("Card");
+    flag("Icon", icon_, "icon");
+    flag("Name", name_, "name");
+    pick(nullptr, "detail", details, detail_);
 }
 
-void DurabilityWarn::drawSettings() {
-    hud::settings(place_);
-    theme::heading("Alert");
-    int t = threshold_;
-    if (theme::slider("Warn below", &t, 5, 50, "%d %%")) {
-        threshold_ = t;
-        save();
-    }
-    auto flag = [&](const char* label, std::atomic<bool>& v) {
-        if (!theme::toggleRow(label, v)) return;
-        v = !v;
-        save();
-    };
-    flag("Watch worn armor", checkArmor_);
-    flag("Watch held tool / weapon", checkHand_);
-    flag("Play alert sound", sound_);
+void DurabilityWarn::drawRare() {
+    number("Red below", critical_, "critical", 1, 50, "%d %%");
+    flag("Pulse", pulse_, "pulse", "Only while it is red.");
+    number("Hide after", stay_, "stay", 0, 30, stay_ ? "%d s" : "Never", "It comes back with every percent lost.");
+    if (sound_) number("Repeat every", repeat_, "repeat", 0, 60, repeat_ ? "%d s" : "Once");
 }
 
 static const i18n::Entry german[] = {
-    {"Alerts when armor or your held tool is about to break.", "Warnt, wenn Rüstung oder Werkzeug fast kaputt sind."},
-    {"Warns you before a helmet, chestplate, leggings, boots or held tool breaks. Shows the item's real "
-     "icon and remaining durability in a crisp banner whenever durability drops below your threshold.",
-     "Warnt rechtzeitig, bevor Helm, Brustplatte, Hose, Schuhe oder dein Werkzeug zerbrechen. Zeigt das echte Icon "
-     "und die restliche Haltbarkeit an, sobald dein Schwellenwert unterschritten wird."},
+    {"Warns you before something breaks.", "Warnt, bevor etwas kaputtgeht."},
     {"Alert", "Warnung"},
+    {"Pulse", "Pulsieren"},
     {"Warn below", "Warnen unter"},
     {"Watch worn armor", "Getragene Rüstung überwachen"},
     {"Watch held tool / weapon", "Gehaltenes Werkzeug / Waffe überwachen"},
     {"Play alert sound", "Warnton abspielen"},
     {"{} low!", "{} fast kaputt!"},
+    {"Watch the offhand", "Offhand überwachen"},
+    {"Card", "Karte"},
+    {"Points and percent", "Punkte und Prozent"},
+    {"Hide after", "Karte ausblenden nach"},
+    {"Repeat every", "Wiederholen alle"},
+    {"A card with the item and how much is left of it, before your armor or what you hold breaks. With a sound if you like.",
+     "Eine Karte mit dem Item und seiner restlichen Haltbarkeit, bevor deine Rüstung oder das, was du hältst, kaputtgeht. Auf "
+     "Wunsch mit Ton."},
+    {"Red below", "Rot unter"},
+    {"Only while it is red.", "Nur solange sie rot ist."},
+    {"It comes back with every percent lost.", "Sie kommt mit jedem verlorenen Prozent wieder."},
+    {"Never", "Nie"},
+    {"Once", "Einmal"},
 };
 static const i18n::Table table(german);

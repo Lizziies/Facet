@@ -46,11 +46,9 @@ void event(const game::Ref& who, int id) {
 
 PopSound::PopSound()
     : Module("Pop Sound",
-             "Plays a sound of your choice when a totem pops, on top of the game's: one for your own pops and one for "
-             "other players', each one of Facet's 18 or your own .wav, .mp3 or .ogg at its own volume, pitch and "
-             "variation. Your own starts with the pop animation's first frame, the others' as the game hears of the "
-             "pop, and the sound runs on a thread of its own, so the game never waits for it.") {
-    present("Pop Sound", "Totem", "sound", "A sound of your choice when a totem pops, yours or theirs.");
+             "Plays a sound of your choice when a totem pops, one for yours and one for other players. Pick one of Facet's or "
+             "a file of your own.") {
+    present("Pop Sound", "Totem", "sound", "Your own sound for a totem pop.");
     owner = this;
     totempop::onPop(popped);
     events::onPlayer(event);
@@ -74,6 +72,7 @@ void PopSound::readSettings() {
     foughtOnly_ = setting("othersFought", false);
     foughtWithin_ = std::clamp(setting("othersWithin", 15), 3, 30);
     rise_ = setting("othersRise", false);
+    ownRise_ = setting("rise", false);
     own_.read(settings());
     others_.read(settings());
     if (enabled()) onEnable();
@@ -85,110 +84,64 @@ void PopSound::own() {
     if (!ownOnce.exchange(true)) logger::info("pop sound: first pop played");
 }
 
+float PopSound::Run::next(bool rise) {
+    const ULONGLONG now = GetTickCount64();
+    step = last && now - last <= runGap ? std::min(step + 1, runTop) : 0;
+    last = now;
+    return rise ? std::exp2(float(step) / 12.f) : 1.f;
+}
+
 void PopSound::other(const game::Ref& who) {
     if (!enabled() || !forOthers_ || !game::isPlayer(who)) return;
     if (foughtOnly_ && !events::fought(who, unsigned(foughtWithin_) * 1000u)) return;
-    ULONGLONG now = GetTickCount64();
-    run_ = lastOther_ && now - lastOther_ <= runGap ? std::min(run_ + 1, runTop) : 0;
-    lastOther_ = now;
-    // a semitone up per pop in a run
-    others_.play(rise_ ? std::exp2(float(run_) / 12.f) : 1.f);
+    others_.play(theirs_.next(rise_));
     if (!otherOnce.exchange(true)) logger::info("pop sound: first pop of another player played");
 }
 
 void PopSound::drawSettings() {
-    // nothing on screen changes with these sliders, so the menu stays solid while one moves
+    static constexpr const char* higher = "Each pop within 10 seconds of the last plays a semitone higher, up to seven.";
     theme::holdSolid();
     theme::chips("whose", tabs, tab_);
+    theme::gap();
     if (tab_ == 0) {
-        bool on = forOwn_;
-        if (theme::toggleRow("Play for your pops", on, ownFound())) {
-            forOwn_ = !on;
-            settings()["own"] = !on;
-            saved();
-        }
+        flag("Play for your pops", forOwn_, "own", "Minecraft's own totem sound still plays as well.", settable(ownFound()));
+        if (!forOwn_) return;
         if (own_.draw(settings())) saved();
-        theme::hint("It comes with the pop animation, so it plays once per pop, also with Pop Animation off. The game's "
-                    "own totem sound still plays as well.");
+        const theme::Aside more("More");
+        flag("Higher with each pop in a row", ownRise_, "rise", higher);
         return;
     }
-    bool on = forOthers_;
-    if (theme::toggleRow("Play for other players' pops", on, othersFound())) {
-        forOthers_ = !on;
-        settings()["others"] = !on;
-        saved();
-        if (forOthers_ && enabled()) events::start();
-    }
-    bool fought = foughtOnly_;
-    if (theme::toggleRow("Only players you fought", fought)) {
-        foughtOnly_ = !fought;
-        settings()["othersFought"] = !fought;
-        saved();
-    }
-    if (foughtOnly_) {
-        int within = foughtWithin_;
-        if (theme::slider("Fought within", &within, 3, 30, i18n::tr("%d s"))) {
-            foughtWithin_ = within;
-            settings()["othersWithin"] = within;
-            saved();
-        }
-        theme::hint("Only for players you hit within these seconds, or who stood near a crystal you hit in the last 5 "
-                    "seconds.");
-    } else {
-        theme::hint("For every player near you whose totem pops.");
-    }
-    bool rise = rise_;
-    if (theme::toggleRow("Higher with each pop in a row", rise)) {
-        rise_ = !rise;
-        settings()["othersRise"] = !rise;
-        saved();
-    }
-    if (rise_) theme::hint("Each pop within 10 seconds of the last plays a semitone higher, up to seven, so a long fight "
-                           "climbs.");
+    const bool found = settable(othersFound());
+    if (flag("Play for other players' pops", forOthers_, "others", "From as far as the game shows other players.", found) && forOthers_ && enabled())
+        events::start();
+    if (!found) theme::warning("Not available on this Minecraft version.");
+    if (!forOthers_) return;
+    flag("Only players you fought", foughtOnly_, "othersFought", "Players you hit, or who stood near a crystal you hit.");
     if (others_.draw(settings())) saved();
-    if (!othersFound()) theme::warning("Not available on this Minecraft version: Facet doesn't find where the game "
-                                         "hears of other players' pops.");
-    else theme::hint("It plays when the server tells the game, from as far as the game shows other players.");
+    const theme::Aside more("More");
+    if (foughtOnly_) number("Fought within", foughtWithin_, "othersWithin", 3, 30, "%d s");
+    flag("Higher with each pop in a row", rise_, "othersRise", higher);
 }
 
 static const i18n::Entry german[] = {
-    {"A sound of your choice when a totem pops, yours or theirs.",
-     "Ein Ton deiner Wahl, wenn ein Totem auslöst, deins oder das der anderen."},
-    {"Plays a sound of your choice when a totem pops, on top of the game's: one for your own pops and one for "
-     "other players', each one of Facet's 18 or your own .wav, .mp3 or .ogg at its own volume, pitch and "
-     "variation. Your own starts with the pop animation's first frame, the others' as the game hears of the "
-     "pop, and the sound runs on a thread of its own, so the game never waits for it.",
-     "Spielt einen Ton deiner Wahl, wenn ein Totem auslöst, zusätzlich zu dem des Spiels: einen für deine eigenen "
-     "Pops und einen für die der anderen, jeweils einer der 18 von Facet oder deine eigene .wav, .mp3 oder .ogg mit "
-     "eigener Lautstärke, Tonhöhe und Abwechslung. Deiner startet mit dem ersten Bild der Pop-Animation, der der "
-     "anderen, sobald das Spiel vom Pop erfährt, und der Ton läuft auf einem eigenen Thread, das Spiel wartet also "
-     "nie darauf."},
+    {"Your own sound for a totem pop.", "Dein eigener Ton beim Totem-Pop."},
     {"Your pops", "Deine Pops"},
     {"Other players", "Andere Spieler"},
     {"Play for your pops", "Bei deinen Pops spielen"},
-    {"It comes with the pop animation, so it plays once per pop, also with Pop Animation off. The game's "
-     "own totem sound still plays as well.",
-     "Er kommt mit der Pop-Animation, spielt also einmal pro Pop, auch mit Pop Animation aus. Der Totem-Ton des "
-     "Spiels spielt weiterhin mit."},
     {"Play for other players' pops", "Bei Pops anderer Spieler spielen"},
     {"Only players you fought", "Nur Spieler, mit denen du kämpfst"},
     {"Fought within", "Gekämpft innerhalb"},
     {"%d s", "%d s"},
-    {"Only for players you hit within these seconds, or who stood near a crystal you hit in the last 5 "
-     "seconds.",
-     "Nur für Spieler, die du in diesen Sekunden getroffen hast oder die nah an einem Kristall standen, den du in den "
-     "letzten 5 Sekunden geschlagen hast."},
     {"Higher with each pop in a row", "Höher mit jedem Pop in Folge"},
-    {"Each pop within 10 seconds of the last plays a semitone higher, up to seven, so a long fight "
-     "climbs.",
-     "Jeder Pop innerhalb von 10 Sekunden nach dem letzten spielt einen Halbton höher, bis zu sieben, so steigt ein "
-     "langer Kampf an."},
-    {"For every player near you whose totem pops.", "Für jeden Spieler in deiner Nähe, dessen Totem auslöst."},
-    {"Not available on this Minecraft version: Facet doesn't find where the game "
-     "hears of other players' pops.",
-     "Auf dieser Minecraft-Version nicht verfügbar: Facet findet nicht, wo das Spiel von den Pops anderer Spieler "
-     "erfährt."},
-    {"It plays when the server tells the game, from as far as the game shows other players.",
-     "Er spielt, sobald der Server es dem Spiel sagt, so weit das Spiel andere Spieler zeigt."},
+    {"Plays a sound of your choice when a totem pops, one for yours and one for other players. Pick one of Facet's or a file "
+     "of your own.",
+     "Spielt einen Ton deiner Wahl, wenn ein Totem auslöst, einen für deine und einen für die anderer Spieler. Nimm einen von "
+     "Facet oder eine eigene Datei."},
+    {"Minecraft's own totem sound still plays as well.", "Der Totem-Ton von Minecraft spielt weiterhin mit."},
+    {"From as far as the game shows other players.", "So weit, wie das Spiel andere Spieler zeigt."},
+    {"Players you hit, or who stood near a crystal you hit.",
+     "Spieler, die du getroffen hast oder die nah an einem Crystal standen, den du geschlagen hast."},
+    {"Each pop within 10 seconds of the last plays a semitone higher, up to seven.",
+     "Jeder Pop innerhalb von 10 Sekunden nach dem letzten spielt einen Halbton höher, bis zu sieben."},
 };
 static const i18n::Table table(german);

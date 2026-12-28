@@ -9,10 +9,9 @@
 
 FasterInventory::FasterInventory()
     : Module("Faster Inventory",
-             "Turns off Minecraft's client-side screen transition and game-tip animations live and restores your "
-             "previous settings when disabled. If Screen Animations are already off in Minecraft Video Settings, you "
-             "will not see an extra speedup; server chests always wait for server ping and are never altered.") {
-    present("Faster Inventory", "Utility", "fastinv", "Disables client-side screen and tip animations cleanly.");
+             "Turns off the short animations of Minecraft's screens and tips, so your inventory opens at once. Switched off, "
+             "your own settings come back.") {
+    present("Faster Inventory", "Utility", "fastinv", "Menus open without the animation.");
 }
 
 FasterInventory::~FasterInventory() {
@@ -45,30 +44,9 @@ void FasterInventory::readSettings() {
 void FasterInventory::onEnable() { sync(); }
 void FasterInventory::onDisable() { sync(); }
 
-void FasterInventory::save() {
-    auto& s = settings();
-    s["disableScreenAnim"] = disableScreenAnim_.load();
-    s["disableTipAnim"] = disableTipAnim_.load();
-    saved();
-    sync();
-}
-
 void FasterInventory::drawSettings() {
-    bool sa = disableScreenAnim_;
-    if (theme::toggleRow("Disable screen transitions", sa)) {
-        disableScreenAnim_ = !sa;
-        save();
-    }
-    theme::tooltip("Turns off Minecraft's own Screen Animations setting while the module is on.");
-
-    if (gameopts::gameTipsAnimAvailable()) {
-        bool ta = disableTipAnim_;
-        if (theme::toggleRow("Disable game-tip animations", ta)) {
-            disableTipAnim_ = !ta;
-            save();
-        }
-        theme::tooltip("Shows the game's tip pop-ups without their animation.");
-    }
+    flag("Disable screen transitions", disableScreenAnim_, "disableScreenAnim");
+    if (settable(gameopts::gameTipsAnimAvailable())) flag("Disable game-tip animations", disableTipAnim_, "disableTipAnim");
 
     auto st = gameopts::screenAnimStatus();
     std::string animState;
@@ -80,35 +58,24 @@ void FasterInventory::drawSettings() {
     } else {
         animState = st.screenNow == 0 ? i18n::tr("Off (Minecraft setting)") : i18n::tr("On (Minecraft setting)");
     }
-    theme::stat("Screen animations", animState, st.screenNow == 0 ? theme::good(1.f) : 0);
+    theme::live("Screen animations", animState, st.screenNow == 0 ? theme::good(1.f) : 0);
 
     int openMs = input::lastInventoryOpenMs();
     if (openMs >= 0) {
         char buf[32]{};
         std::snprintf(buf, sizeof(buf), "%d ms", openMs);
-        theme::stat("Last inventory open (E)", buf, theme::accent2(1.f));
+        theme::live("Last inventory open (E)", buf, theme::accent2(1.f));
     } else {
-        theme::stat("Last inventory open (E)", i18n::tr("Press E in a world to measure"));
+        theme::live("Last inventory open (E)", i18n::tr("Press E in a world to measure"));
     }
 
-    theme::hint("If Screen Animations are already off in Minecraft, your inventory opens within a few frames and there is nothing left to speed up. Chests on a server also wait for the server, which Facet never touches.");
+    theme::hint("With Screen Animations already off in Minecraft's video settings, there is nothing left to speed up. Chests on a server still wait for the server.");
 }
 
 static const i18n::Entry german[] = {
-    {"Disables client-side screen and tip animations cleanly.", "Schaltet clientseitige Menü- und Tipp-Animationen ab."},
-    {"Turns off Minecraft's client-side screen transition and game-tip animations live and restores your "
-     "previous settings when disabled. If Screen Animations are already off in Minecraft Video Settings, you "
-     "will not see an extra speedup; server chests always wait for server ping and are never altered.",
-     "Schaltet Minecrafts clientseitige Bildschirm- und Tipp-Animationen live aus und stellt deine vorigen Werte "
-     "beim Ausschalten wieder her. Wenn Bildschirm-Animationen in Minecraft ohnehin aus sind, ändert sich nichts "
-     "zusätzlich; Kisten auf Servern warten immer auf den Server-Ping."},
+    {"Menus open without the animation.", "Menüs öffnen ohne Animation."},
     {"Disable screen transitions", "Bildschirm-Übergänge abschalten"},
-    {"Turns off Minecraft's own Screen Animations setting while the module is on.",
-     "Schaltet Minecrafts eigene Einstellung „Bildschirm-Animationen“ aus, solange das Modul an ist."},
     {"Disable game-tip animations", "Spieltipp-Animationen abschalten"},
-    {"Shows the game's tip pop-ups without their animation.",
-     "Zeigt die Spieltipps ohne ihre Animation."},
-    {"Live status", "Live-Status"},
     {"Screen animations", "Bildschirm-Animationen"},
     {"Waiting for world", "Wartet auf Welt"},
     {"Already off in Minecraft settings", "War in Minecraft schon aus"},
@@ -118,7 +85,13 @@ static const i18n::Entry german[] = {
     {"On (Minecraft setting)", "An (Minecraft-Einstellung)"},
     {"Last inventory open (E)", "Letztes Inventar-Öffnen (E)"},
     {"Press E in a world to measure", "Im Spiel E drücken zum Messen"},
-    {"If Screen Animations are already off in Minecraft, your inventory opens within a few frames and there is nothing left to speed up. Chests on a server also wait for the server, which Facet never touches.",
-     "Sind die Bildschirm-Animationen in Minecraft schon aus, öffnet sich dein Inventar in wenigen Frames und es gibt nichts mehr zu beschleunigen. Kisten auf einem Server warten zusätzlich auf den Server, daran ändert Facet nichts."},
+    {"Turns off the short animations of Minecraft's screens and tips, so your inventory opens at once. Switched off, your own "
+     "settings come back.",
+     "Schaltet die kurzen Animationen von Minecrafts Bildschirmen und Tipps aus, damit dein Inventar sofort offen ist. Beim "
+     "Ausschalten kommen deine eigenen Einstellungen zurück."},
+    {"With Screen Animations already off in Minecraft's video settings, there is nothing left to speed up. Chests on a server "
+     "still wait for the server.",
+     "Sind die Bildschirm-Animationen in Minecrafts Videoeinstellungen schon aus, gibt es nichts mehr zu beschleunigen. "
+     "Truhen auf einem Server warten weiter auf den Server."},
 };
 static const i18n::Table table(german);

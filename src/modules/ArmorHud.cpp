@@ -10,29 +10,28 @@
 #include "ui/Ui.hpp"
 
 #include <algorithm>
-#include <cfloat>
 #include <cmath>
 #include <string>
 
 namespace {
 constexpr const char* ahLayouts[] = {"Vertical", "Horizontal"};
-constexpr const char* ahModes[] = {"Icon & bar", "Percent", "Points"};
+constexpr const char* ahModes[] = {"No number", "Percent", "Points"};
+constexpr const char* colors[] = {"By durability", "Normal", "Accent", "Custom"};
 
-ImU32 durColor(float pct, float alpha) {
-    if (pct > 0.5f) return theme::good(alpha);
-    if (pct > 0.22f) return theme::amber(alpha);
-    return theme::bad(alpha);
-}
 }
 
 ArmorHud::ArmorHud()
     : Module("ArmorHUD",
-             "Shows your worn helmet, chestplate, leggings and boots with Minecraft's real item textures, "
-             "colour-coded durability bars and remaining durability numbers.") {
-    present("ArmorHUD", "HUD", "armor", "Worn armor with real icons and live durability.");
+             "Your armor with Minecraft's own icons and how worn it is, if you like with the tool in your hand and your "
+             "offhand.") {
+    present("ArmorHUD", "HUD", "armor", "Your armor with its durability.");
     hud::add({this, &place_, [this](float k) { return measure(k); }, [this](ImVec2 size) { return spot(size); },
-              [this](ImDrawList* d, ImVec2 at, float k, float alpha) { paint(d, at, k, alpha, true); }});
+              [this](ImDrawList* d, ImVec2 at, float k, float alpha) { paint(d, at, k, alpha, pieces(true)); }});
     world::onTick([this](uintptr_t player) { tick(player); }, "ArmorHUD tick");
+}
+
+ImU32 ArmorHud::stateOf(float share) const {
+    return share * 100.f <= float(red_) ? theme::bad(1.f) : share * 100.f <= float(amber_) ? theme::amber(1.f) : theme::good(1.f);
 }
 
 bool ArmorHud::available() const { return world::hooked(); }
@@ -41,182 +40,203 @@ void ArmorHud::readSettings() {
     layout_ = std::clamp(setting("layout", 0), 0, int(std::size(ahLayouts)) - 1);
     mode_ = std::clamp(setting("mode", 1), 0, int(std::size(ahModes)) - 1);
     showBar_ = setting("showBar", true);
+    color_ = std::clamp(setting("color", 0), 0, int(std::size(colors)) - 1);
+    own_.load(settings(), "colorCustom");
+    gap_ = std::clamp(setting("gap", 5), 0, 24);
+    hand_ = setting("hand", false);
+    offhand_ = setting("offhand", false);
+    below_ = std::clamp(setting("below", 100), 5, 100);
+    amber_ = std::clamp(setting("amber", 50), 5, 95);
+    red_ = std::clamp(setting("red", 22), 1, 95);
     place_.load(settings());
 }
 
 void ArmorHud::tick(uintptr_t player) {
     if (!enabled() || !player) return;
-    game::Ref me = equip::refOf(player);
+    const game::Ref me = equip::refOf(player);
     if (!equip::ready(me)) return;
-    int itemAt = sigs::offset("stack.item", 8);
-    std::array<Piece, 4> next{};
-    for (int i = 0; i < 4; i++) {
-        uintptr_t st = equip::armorStack(me, i);
-        if (!st) continue;
-        uintptr_t it = mem::pointer(mem::pointer(st + uintptr_t(itemAt)));
-        if (!it) continue;
-        std::string id = equip::itemId(it);
-        if (id.empty() || id == "minecraft:air") continue;
-        auto dur = equip::durability(st);
-        next[size_t(i)] = {std::move(id), dur.current, dur.max, dur.valid};
-    }
+    const int itemAt = sigs::offset("stack.item", 8);
+    Pieces next{};
+    int lowest = 101;
+    auto take = [&](size_t slot, uintptr_t stack, bool always) {
+        const uintptr_t item = stack ? mem::pointer(mem::pointer(stack + uintptr_t(itemAt))) : 0;
+        if (!item) return;
+        const auto left = equip::durability(stack);
+        const bool wears = left.valid && left.max > 0;
+        if (!wears && !always) return;
+        std::string id = equip::itemId(item);
+        if (id.empty() || id == "minecraft:air") return;
+        if (wears) lowest = std::min(lowest, int(std::lround(100.0 * left.current / left.max)));
+        next[slot] = {std::move(id), left.current, left.max, left.valid};
+    };
+    for (int i = 0; i < int(worn); i++) take(size_t(i), equip::armorStack(me, i), true);
+    if (hand_) take(worn, world::carriedItem(player), false);
+    if (offhand_) take(worn + 1, equip::offhandStack(me), false);
     static std::atomic<bool> told{false};
-    if (auto worn = std::ranges::find_if(next, [](const Piece& p) { return !p.id.empty(); }); worn != next.end())
-        logger::once(told, "armor hud: first piece read, {}", worn->valid ? "with durability" : "without durability");
+    if (auto first = std::ranges::find_if(next, [](const Piece& p) { return !p.id.empty(); }); first != next.end())
+        logger::once(told, "armor hud: first piece read, {}", first->valid ? "with durability" : "without durability");
     {
         std::scoped_lock g(dataLock_);
         pieces_ = std::move(next);
     }
+    lowest_.store(lowest, std::memory_order_relaxed);
     seenAt_.store(GetTickCount64(), std::memory_order_relaxed);
 }
 
 bool ArmorHud::draws() const {
+    const int below = below_.load(std::memory_order_relaxed);
+    if (below < 100 && lowest_.load(std::memory_order_relaxed) > below) return false;
     return place_.visible() && GetTickCount64() - seenAt_.load(std::memory_order_relaxed) < 1500;
 }
 
-float ArmorHud::textWidth(float k) const {
-    int m = mode_.load();
-    return m == 0 ? 0.f : std::round((m == 1 ? 36.f : 34.f) * k * place_.numberMul());
+ArmorHud::Sizes ArmorHud::sizes(float k) const {
+    const look::Look& l = place_.face();
+    const int mode = mode_;
+    const bool across = layout_ == 1;
+    Sizes z{};
+    z.icon = std::round(24.f * k);
+    z.pad = l.boxAlpha > 0 ? std::round(8.f * k * float(l.room) / 100.f) : 0.f;
+    z.gap = std::round(float(gap_) * k);
+    z.bar = showBar_ ? std::max(2.f, std::round(2.5f * k)) : 0.f;
+    z.type = look::figures(l, 14.f * k * l.grown * place_.numberMul());
+    z.text = mode ? look::width(z.type, mode == 1 ? "100%" : "0000") : 0.f;
+    const float digits = z.type.base - z.type.top, under = z.bar > 0.f ? z.bar + std::round(2.f * k) : 0.f;
+    if (across) z.cell = {std::max(z.icon, z.text), z.icon + under + (mode ? digits + std::round(4.f * k) : 0.f)};
+    else z.cell = {z.icon + (mode ? std::round(8.f * k) + z.text : 0.f), z.icon + under};
+    return z;
 }
 
-ImVec2 ArmorHud::measure(float k) const {
-    float icon = std::round(24.f * k), pad = std::round(6.f * k), gap = std::round(5.f * k);
-    float numMul = place_.numberMul();
-    bool horiz = layout_.load() == 1;
-    int m = mode_.load();
-    float textW = textWidth(k);
-    if (horiz) {
-        float cellW = std::max(icon, textW) + std::round(4.f * k);
-        float h = icon + (showBar_ ? std::round(5.f * k) : 0.f) + (m > 0 ? std::round(13.f * k * numMul) : 0.f);
-        return {std::round(pad * 2.f + cellW * 4.f + gap * 3.f), std::round(pad * 2.f + h)};
+int ArmorHud::cells(const Pieces& list) {
+    int extra = 0;
+    for (size_t i = worn; i < slots; i++) extra += !list[i].id.empty();
+    const bool armor = std::any_of(list.begin(), list.begin() + worn, [](const Piece& p) { return !p.id.empty(); });
+    return (armor ? int(worn) : 0) + extra;
+}
+
+ImVec2 ArmorHud::room(float k, int cells) const {
+    const Sizes z = sizes(k);
+    const bool across = layout_ == 1;
+    const float n = float(cells), gap = across ? z.gap + std::round(3.f * k) : z.gap;
+    return {std::round(z.pad * 2.f + z.cell.x * (across ? n : 1.f) + (across ? gap * (n - 1.f) : 0.f)),
+            std::round(z.pad * 2.f + z.cell.y * (across ? 1.f : n) + (across ? 0.f : gap * (n - 1.f)))};
+}
+
+ImVec2 ArmorHud::measure(float k) const { return room(k, int(worn) + hand_ + offhand_); }
+
+ArmorHud::Pieces ArmorHud::pieces(bool sample) const {
+    if (!sample) {
+        std::scoped_lock g(dataLock_);
+        return pieces_;
     }
-    float rowW = icon + (textW > 0.f ? std::round(6.f * k) + textW : 0.f);
-    float rowH = icon + (showBar_ ? std::round(4.f * k) : 0.f);
-    return {std::round(pad * 2.f + rowW), std::round(pad * 2.f + rowH * 4.f + gap * 3.f)};
+    Pieces list{Piece{"minecraft:netherite_helmet", 370, 407, true}, Piece{"minecraft:netherite_chestplate", 495, 592, true},
+                Piece{"minecraft:netherite_leggings", 240, 555, true}, Piece{"minecraft:netherite_boots", 88, 481, true}};
+    if (hand_) list[worn] = {"minecraft:netherite_sword", 1490, 2031, true};
+    if (offhand_) list[worn + 1] = {"minecraft:shield", 210, 336, true};
+    return list;
 }
 
 ImVec2 ArmorHud::spot(ImVec2 size) const {
-    float sc = ui::scale();
-    ImVec2 view = ImGui::GetIO().DisplaySize;
-    return {std::floor(view.x - size.x - 12.f * sc), std::floor(view.y - size.y - 12.f * sc)};
+    const ImVec2 view = ImGui::GetIO().DisplaySize;
+    return {std::floor(view.x - size.x - look::margin()), std::floor(view.y - size.y - look::margin())};
 }
 
-void ArmorHud::paint(ImDrawList* d, ImVec2 at, float k, float alpha, bool sample) const {
-    std::array<Piece, 4> list{};
-    if (sample) {
-        list = {
-            Piece{"minecraft:netherite_helmet", 370, 407, true},
-            Piece{"minecraft:netherite_chestplate", 495, 592, true},
-            Piece{"minecraft:netherite_leggings", 240, 555, true},
-            Piece{"minecraft:netherite_boots", 88, 481, true},
-        };
-    } else {
-        std::scoped_lock g(dataLock_);
-        list = pieces_;
-    }
-    bool any = false;
-    for (const auto& p : list) any |= !p.id.empty();
-    if (!any) return;
+void ArmorHud::paint(ImDrawList* d, ImVec2 at, float k, float alpha, const Pieces& list) const {
+    const int count = cells(list);
+    if (!count) return;
 
-    ImVec2 size = measure(k);
-    float icon = std::round(24.f * k), pad = std::round(6.f * k), gap = std::round(5.f * k);
-    bool horiz = layout_.load() == 1;
-    int m = mode_.load();
-    float barH = std::max(2.f, std::round(2.5f * k));
-    float txtSz = 11.5f * k * place_.numberMul();
-
-    d->AddRectFilled(at, {at.x + size.x, at.y + size.y}, theme::panel(0.72f * alpha));
-    d->AddRect(at, {at.x + size.x, at.y + size.y}, theme::line(0.85f * alpha));
-    float edgeW = std::max(2.f, std::round(2.f * k));
-    d->AddRectFilled({at.x + size.x - edgeW, at.y}, {at.x + size.x, at.y + size.y}, theme::accent(0.9f * alpha));
-
-    for (int i = 0; i < 4; i++) {
-        const auto& p = list[size_t(i)];
-        float pct = p.valid && p.max > 0 ? std::clamp(float(p.cur) / float(p.max), 0.f, 1.f) : 1.f;
-        std::string txt;
-        if (p.valid && m == 1) txt = std::to_string(int(std::lround(pct * 100.f))) + "%";
-        else if (p.valid && m == 2) txt = std::to_string(p.cur);
-
-        if (horiz) {
-            float cellW = std::max(icon, textWidth(k)) + std::round(4.f * k);
-            float cx = at.x + pad + float(i) * (cellW + gap);
-            ImVec2 ia{std::round(cx + (cellW - icon) * 0.5f), at.y + pad};
-            if (!p.id.empty()) icons::drawById(d, p.id, ia, icon, alpha);
-            float cy = ia.y + icon + std::round(2.f * k);
-            if (showBar_ && p.valid) {
-                d->AddRectFilled({ia.x, cy}, {ia.x + icon, cy + barH}, IM_COL32(0, 0, 0, int(170 * alpha)));
-                d->AddRectFilled({ia.x, cy}, {ia.x + std::round(icon * pct), cy + barH}, durColor(pct, alpha));
-                cy += barH + std::round(2.f * k);
-            }
-            if (!txt.empty()) {
-                ImVec2 ts = theme::mono()->CalcTextSizeA(txtSz, FLT_MAX, 0.f, txt.c_str());
-                d->AddText(theme::mono(), txtSz, {std::round(cx + (cellW - ts.x) * 0.5f), cy}, durColor(pct, alpha), txt.c_str());
-            }
-        } else {
-            float rowH = icon + (showBar_ ? std::round(4.f * k) : 0.f);
-            float ry = at.y + pad + float(i) * (rowH + gap);
-            ImVec2 ia{at.x + pad, ry};
-            if (!p.id.empty()) icons::drawById(d, p.id, ia, icon, alpha);
-            if (showBar_ && p.valid) {
-                float by = ia.y + icon + std::round(1.f * k);
-                d->AddRectFilled({ia.x, by}, {ia.x + icon, by + barH}, IM_COL32(0, 0, 0, int(170 * alpha)));
-                d->AddRectFilled({ia.x, by}, {ia.x + std::round(icon * pct), by + barH}, durColor(pct, alpha));
-            }
-            if (!txt.empty()) {
-                ImVec2 ts = theme::mono()->CalcTextSizeA(txtSz, FLT_MAX, 0.f, txt.c_str());
-                d->AddText(theme::mono(), txtSz, {std::round(ia.x + icon + 6.f * k), std::round(ia.y + (icon - ts.y) * 0.5f)},
-                           durColor(pct, alpha), txt.c_str());
-            }
+    const look::Look& l = place_.face();
+    const Sizes z = sizes(k);
+    const ImVec2 size = room(k, count);
+    const bool across = layout_ == 1;
+    const int mode = mode_, color = color_;
+    look::Box box{at, at + size};
+    box.round = 1.2f;
+    box.right = at.x + size.x * 0.5f > hud::middle().x;
+    if (l.boxAlpha > 0) look::box(d, l, box, k, alpha);
+    const float step = across ? z.cell.x + z.gap + std::round(3.f * k) : z.cell.y + z.gap;
+    const bool armor = count >= int(worn);
+    int place = 0;
+    for (size_t i = 0; i < slots; i++) {
+        const Piece& p = list[i];
+        if (p.id.empty()) {
+            place += armor && i < worn;
+            continue;
         }
+        const float along = step * float(place++);
+        const ImVec2 cell = at + ImVec2{z.pad, z.pad} + (across ? ImVec2{along, 0.f} : ImVec2{0.f, along});
+        const ImVec2 icon{across ? std::round(cell.x + (z.cell.x - z.icon) * 0.5f) : cell.x, cell.y};
+        if (l.tiles) {
+            const ImVec2 rim{std::round(2.f * k), std::round(2.f * k)};
+            look::slot(d, l, icon - rim, icon + ImVec2{z.icon, z.icon} + rim, k, alpha);
+        }
+        icons::drawById(d, p.id, icon, z.icon, alpha);
+        if (!p.valid || p.max <= 0) continue;
+        const float share = std::clamp(float(p.cur) / float(p.max), 0.f, 1.f), low = icon.y + z.icon + std::round(k);
+        if (z.bar > 0.f) look::meter(d, l, {icon.x, low}, {icon.x + z.icon, low + z.bar}, share, stateOf(share), alpha);
+        if (!mode) continue;
+        const std::string text = mode == 1 ? std::to_string(int(std::lround(share * 100.f))) + "%" : std::to_string(p.cur);
+        const ImU32 ink = color == 1 ? look::ink(l, l.boxAlpha > 0) : look::legible(l, l.boxAlpha > 0, color == 2 ? theme::accent2(1.f) : color == 3 ? theme::rgba(own_.rgb(), 1.f) : stateOf(share));
+        const float w = look::width(z.type, text), digits = z.type.base - z.type.top;
+        const ImVec2 spot = across ? ImVec2{cell.x + (z.cell.x - w) * 0.5f, cell.y + z.cell.y - digits * 0.5f} : ImVec2{icon.x + z.icon + std::round(8.f * k) + z.text - w, icon.y + z.icon * 0.5f};
+        look::put(d, l, z.type, spot, ink, text, k, alpha);
     }
 }
 
 void ArmorHud::onFrame(ImDrawList* draw) {
     if (!draws()) return;
     float k = place_.scale();
-    ImVec2 size = measure(k);
+    const Pieces list = pieces(false);
+    const ImVec2 full = measure(k), size = room(k, std::max(1, cells(list)));
+    ImVec2 at = place_.at(full, spot(full));
+    const ImVec2 middle = at + full * 0.5f;
+    if (middle.x > hud::middle().x) at.x += full.x - size.x;
+    if (middle.y > hud::middle().y) at.y += full.y - size.y;
     int from = draw->VtxBuffer.Size;
-    paint(draw, place_.at(size, spot(size)), k, 1.f, false);
+    paint(draw, at, k, 1.f, list);
     hud::dim(draw, from, place_.opacity);
 }
 
-void ArmorHud::save() {
-    auto& s = settings();
-    s["layout"] = layout_.load();
-    s["mode"] = mode_.load();
-    s["showBar"] = showBar_.load();
-    saved();
+void ArmorHud::drawText() {
+    pick("Arrangement", "layout", ahLayouts, layout_);
+    number("Gap between the pieces", gap_, "gap", 0, 24, "%d px", nullptr, &place_);
+    theme::heading("Text");
+    pick("Number", "mode", ahModes, mode_);
+    if (mode_) ink("Number color", "color", colors, color_, own_);
 }
 
 void ArmorHud::drawSettings() {
-    hud::settings(place_);
-    theme::heading("Look");
-    int l = layout_, m = mode_;
-    if (theme::chips("ahLayout", ahLayouts, l)) {
-        layout_ = l;
-        save();
-    }
-    if (theme::chips("ahMode", ahModes, m)) {
-        mode_ = m;
-        save();
-    }
-    bool sb = showBar_;
-    if (theme::toggleRow("Show durability bar", sb)) {
-        showBar_ = !sb;
-        save();
-    }
+    theme::heading("Show");
+    flag("Show durability bar", showBar_, "showBar");
+    flag("Tool or weapon in your hand", hand_, "hand");
+    flag("Shield or tool in your offhand", offhand_, "offhand");
+    number("Show from", below_, "below", 5, 100, "%d %%", "Hidden until a piece has this much durability left or less. 100 % shows it always.");
+}
+
+void ArmorHud::drawRare() {
+    number("Yellow below", amber_, "amber", 5, 95, "%d %%", nullptr, &place_);
+    number("Red below", red_, "red", 1, 95, "%d %%", nullptr, &place_);
 }
 
 static const i18n::Entry german[] = {
-    {"Worn armor with real icons and live durability.", "Getragene Rüstung mit echten Icons und Haltbarkeit."},
-    {"Shows your worn helmet, chestplate, leggings and boots with Minecraft's real item textures, "
-     "colour-coded durability bars and remaining durability numbers.",
-     "Zeigt Helm, Brustplatte, Hose und Schuhe mit echten Minecraft-Texturen, farbigen Haltbarkeitsbalken und Restpunkten."},
+    {"Your armor with its durability.", "Deine Rüstung mit Haltbarkeit."},
     {"Vertical", "Vertikal"},
     {"Horizontal", "Horizontal"},
-    {"Icon & bar", "Icon & Balken"},
     {"Percent", "Prozent"},
     {"Points", "Punkte"},
     {"Show durability bar", "Haltbarkeitsbalken zeigen"},
+    {"Gap between the pieces", "Abstand zwischen den Teilen"},
+    {"By durability", "Nach Haltbarkeit"},
+    {"Tool or weapon in your hand", "Werkzeug oder Waffe in der Hand"},
+    {"Shield or tool in your offhand", "Schild oder Werkzeug in der Offhand"},
+    {"Show from", "Zeigen ab"},
+    {"Your armor with Minecraft's own icons and how worn it is, if you like with the tool in your hand and your offhand.",
+     "Deine Rüstung mit Minecrafts eigenen Icons und ihrer Abnutzung, auf Wunsch mit dem Werkzeug in deiner Hand und der "
+     "Offhand."},
+    {"No number", "Keine Zahl"},
+    {"Hidden until a piece has this much durability left or less. 100 % shows it always.",
+     "Bleibt weg, bis ein Teil nur noch so viel Haltbarkeit hat. 100 % zeigt sie immer."},
+    {"Colors", "Farben"},
+    {"Yellow below", "Gelb unter"},
+    {"Red below", "Rot unter"},
 };
 static const i18n::Table table(german);

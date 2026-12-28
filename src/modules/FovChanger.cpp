@@ -1,4 +1,5 @@
 #include "FovChanger.hpp"
+#include "Scene.hpp"
 #include "core/Client.hpp"
 #include "core/Lang.hpp"
 #include "game/Camera.hpp"
@@ -8,16 +9,15 @@
 
 FovChanger::FovChanger()
     : Module("FOV Changer",
-             "Sets your world field of view from 30° to 160°, beyond Minecraft's own slider. Hand and UI stay crisp, "
-             "and sprint/speed FOV effects can stay proportional if you want.") {
-    present("FOV Changer", "Visual", "fov", "Change your field of view from 30° to 160°.");
+             "Sets your field of view beyond Minecraft's own slider. Your hand and the menus stay as they are.") {
+    present("FOV Changer", "Visual", "fov", "Your field of view, 30° to 160°.");
 }
 
 bool FovChanger::available() const { return camera::fovHooked(); }
 bool FovChanger::yields() const { return !client::facetFeel(); }
 
 std::string FovChanger::yieldNote() const {
-    return i18n::fmt("{} leads the camera, so FOV Changer rests. Set Camera & input to Facet in the loader to use it.",
+    return i18n::fmt("{} leads the camera, so FOV Changer rests. Set Camera & input to Facet in the launcher to use it.",
                      mainclient::name(client::mainChoice().main));
 }
 
@@ -34,35 +34,38 @@ void FovChanger::readSettings() {
 void FovChanger::onEnable() { sync(); }
 void FovChanger::onDisable() { camera::setFovOverride({false, float(fov_.load()), keepDynamic_.load()}); }
 
+void FovChanger::preview() {
+    scene::Look vanilla, mine;
+    vanilla.fov = 70.f;
+    mine.fov = float(fov_);
+    scene::Shot s;
+    s.hand = scene::Hand::sword;
+    scene::pair(s, vanilla, s, mine);
+}
+
 void FovChanger::drawSettings() {
-    int fov = fov_;
-    bool changed = theme::slider("Field of view", &fov, 30, 160, "%d°", true);
-    bool dyn = keepDynamic_;
-    if (theme::toggleRow("Keep sprint and speed FOV effects", dyn)) {
-        dyn = !dyn;
-        changed = true;
+    static constexpr const char* names[] = {"70°", "80°", "90°", "100°", "110°", "120°"};
+    preview();
+    int preset = fov_ % 10 == 0 && fov_ >= 70 && fov_ <= 120 ? (fov_ - 70) / 10 : -1;
+    if (theme::chips("preset", names, preset)) {
+        fov_ = 70 + preset * 10;
+        settings()["fov"] = fov_.load();
+        saved();
+        sync();
     }
-    theme::hint("Works together with Smooth FOV and Zoom without extra hooks.");
-    if (!changed) return;
-    fov_ = fov;
-    keepDynamic_ = dyn;
-    settings()["fov"] = fov;
-    settings()["keepDynamic"] = dyn;
-    saved();
-    sync();
+    theme::gap();
+    number("Field of view", fov_, "fov", 30, 160, "%d°");
+    flag("Keep sprint and speed effects", keepDynamic_, "keepDynamic", "How strong they are is set in PvP Camera.");
 }
 
 static const i18n::Entry german[] = {
-    {"Change your field of view from 30° to 160°.", "Stellt dein Sichtfeld von 30° bis 160° ein."},
-    {"Sets your world field of view from 30° to 160°, beyond Minecraft's own slider. Hand and UI stay crisp, "
-     "and sprint/speed FOV effects can stay proportional if you want.",
-     "Stellt dein Sichtfeld von 30° bis 160° ein, über Minecrafts Regler hinaus. Hand und Menü bleiben unverändert, "
-     "und Sprint- sowie Tempo-Effekte bleiben auf Wunsch proportional."},
-    {"{} leads the camera, so FOV Changer rests. Set Camera & input to Facet in the loader to use it.",
-     "{} führt die Kamera, deshalb ruht FOV Changer. Stell im Loader Kamera & Eingabe auf Facet, um es zu nutzen."},
+    {"Your field of view, 30° to 160°.", "Dein Sichtfeld von 30° bis 160°."},
+    {"{} leads the camera, so FOV Changer rests. Set Camera & input to Facet in the launcher to use it.",
+     "{} führt die Kamera, deshalb ruht FOV Changer. Stell im Launcher Kamera & Eingabe auf Facet, um es zu nutzen."},
     {"Field of view", "Sichtfeld"},
-    {"Keep sprint and speed FOV effects", "Sprint- und Tempo-Sichtfeld behalten"},
-    {"Works together with Smooth FOV and Zoom without extra hooks.",
-     "Arbeitet direkt mit Smooth FOV und Zoom zusammen, ohne zusätzliche Hooks."},
+    {"Sets your field of view beyond Minecraft's own slider. Your hand and the menus stay as they are.",
+     "Stellt dein Sichtfeld über Minecrafts Regler hinaus ein. Deine Hand und die Menüs bleiben, wie sie sind."},
+    {"Keep sprint and speed effects", "Sprint- und Tempo-Effekte behalten"},
+    {"How strong they are is set in PvP Camera.", "Wie stark sie sind, stellst du in PvP Camera ein."},
 };
 static const i18n::Table table(german);

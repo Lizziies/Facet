@@ -1,4 +1,5 @@
 #include "ItemCounter.hpp"
+#include "Scene.hpp"
 #include "ItemGlow.hpp"
 #include "ItemIcons.hpp"
 #include "core/Client.hpp"
@@ -54,7 +55,10 @@ constexpr theme::Swatch swatches[] = {
 };
 constexpr int swatchCount = int(std::size(swatches));
 
-constexpr const char* styleNames[] = {"Pill", "Tiles", "Clean"};
+constexpr theme::Swatch lowSwatches[] = {{"Red", 0xFF5A6E}, {"Orange", 0xFF9F5A}, {"Gold", 0xFFD27A}, {"White", 0xFFFFFF}};
+constexpr int lowCount = int(std::size(lowSwatches));
+
+constexpr const char* styleNames[] = {"One box", "Tiles", "No box"};
 constexpr const char* layoutNames[] = {"Row", "Column"};
 constexpr const char* showNames[] = {"Always", "Holding one", "In fights", "Running low"};
 
@@ -85,23 +89,23 @@ int digits(int n) {
 }
 
 struct Metrics {
-    float icon, text, name, small, padX, padY, gap, iconGap, nameGap, tile, tileIcon;
+    look::Type value, name, small;
+    float icon, padX, padY, gap, iconGap, nameGap, tile, tileIcon, line;
 };
 
-Metrics metrics(float k, int style, int layout, int spacing, float numMul, float textMul) {
-    Metrics m{};
-    m.icon = std::round(18.f * k);
-    m.text = std::round(15.f * k * numMul);
-    m.name = std::round(12.5f * k * textMul);
-    m.small = std::round(12.f * k * numMul);
-    m.padX = style == ItemCounter::Pill ? std::round(11.f * k) : 0.f;
-    m.padY = style == ItemCounter::Pill ? std::round((layout == ItemCounter::Row ? 6.f : 9.f) * k) : 0.f;
-    float gap = float(spacing) * k;
-    m.gap = std::round(style == ItemCounter::Tiles ? gap * 0.5f : layout == ItemCounter::Row ? gap : gap * 0.55f);
-    m.iconGap = std::round(5.f * k);
-    m.nameGap = std::round(8.f * k);
-    m.tile = std::round(32.f * k);
-    m.tileIcon = std::round(20.f * k);
+Metrics metrics(const look::Look& l, float k, int style, int layout, int spacing, float iconMul, float numMul, float textMul) {
+    Metrics m{look::figures(l, 17.f * k * l.grown * numMul), look::words(l, 12.5f * k * l.grown * textMul), look::figures(l, 13.f * k * l.grown * numMul)};
+    const float gap = float(spacing) * k, room = float(l.room) / 100.f;
+    const bool boxed = style == ItemCounter::Pill && l.boxAlpha > 0, across = layout == ItemCounter::Row;
+    m.icon = std::round(20.f * k * iconMul);
+    m.padX = boxed ? std::round(11.f * k * room) : 0.f;
+    m.padY = boxed ? std::round((across ? 7.f : 10.f) * k * room) : 0.f;
+    m.gap = std::round(style == ItemCounter::Tiles ? gap * 0.5f : across ? gap * 1.2f : gap * 0.6f);
+    m.iconGap = std::round(6.f * k);
+    m.nameGap = std::round(9.f * k);
+    m.tile = std::round(36.f * k);
+    m.tileIcon = std::round(std::min(22.f * iconMul, 32.f) * k);
+    m.line = std::max(m.icon, std::ceil(std::max(m.value.base - m.value.top, m.name.base - m.name.top)));
     return m;
 }
 
@@ -113,7 +117,7 @@ struct Extent {
 float numberWidth(const Metrics& m, int count, int least = 2) {
     static const char zeros[] = "00000";
     int n = std::clamp(digits(count), least, 5);
-    return std::ceil(textSize(theme::bold(), m.text, zeros + (5 - n)).x);
+    return look::width(m.value, zeros + (5 - n));
 }
 
 // The game's own icon, from the player's texture pack or else the vanilla pack in the game folder. If neither can be
@@ -138,10 +142,9 @@ bool textured(int item) { return icons::texture(items[item].icon) != 0; }
 
 ItemCounter::ItemCounter()
     : Module("Item Counter",
-             "Shows how many End Crystals, anchors, glowstone, obsidian, pearls, golden apples and XP bottles you still "
-             "carry, hotbar, inventory and offhand together. Pick the items, the look and when it shows; a count turns "
-             "red when it runs low. Facet only reads your own inventory once per tick and sends nothing.") {
-    present("Item Counter", "Crystal", "counter", "How many crystals, anchors and pearls you have left.");
+             "Counts your crystals, anchors, pearls, golden apples and more, hotbar, inventory and offhand together. A count "
+             "changes color when it runs low.") {
+    present("Item Counter", "Crystal", "counter", "How much you have left.");
     for (auto& c : counts_) c = -1;
     world::onTick([this](uintptr_t player) { tick(player); }, "Item Counter tick");
     game::onAttack([this](const game::Ref&) { fight_ = GetTickCount64(); });
@@ -194,10 +197,15 @@ void ItemCounter::readSettings() {
     hideEmpty_ = config::read(s, "hideEmpty", false);
     warnLow_ = config::read(s, "warn", true);
     pulse_ = config::read(s, "pulse", true);
+    iconSize_ = std::clamp(config::read(s, "iconSize", 100), 60, 160);
+    lowColor_ = std::clamp(config::read(s, "lowColor", 0), 0, lowCount);
+    lowOwn_.load(s, "lowColorCustom");
     animate_ = config::read(s, "animate", true);
     deltas_ = config::read(s, "deltas", false);
     place_.load(s);
 }
+
+unsigned ItemCounter::lowRgb() const { return lowColor_ < lowCount ? lowSwatches[lowColor_].rgb : lowOwn_.rgb(); }
 
 unsigned ItemCounter::numberRgb() const { return color_ < swatchCount ? swatches[color_].rgb : own_.rgb(); }
 
@@ -218,6 +226,9 @@ void ItemCounter::save() {
     s["hideEmpty"] = hideEmpty_;
     s["warn"] = warnLow_;
     s["pulse"] = pulse_;
+    s["iconSize"] = iconSize_;
+    s["lowColor"] = lowColor_;
+    if (lowColor_ == lowCount) lowOwn_.store(s, "lowColorCustom");
     s["animate"] = animate_;
     s["deltas"] = deltas_;
     place_.store(s);
@@ -337,157 +348,127 @@ bool ItemCounter::draws() const { return alpha_ > 0.f || wanted(); }
 
 ImVec2 ItemCounter::spot(ImVec2 size) const {
     auto& io = ImGui::GetIO();
-    return {std::floor(18.f * ui::scale()), std::floor((io.DisplaySize.y - size.y) * 0.5f)};
+    return {look::margin(), std::floor(io.DisplaySize.y * 0.56f - size.y * 0.5f)};
 }
 
 ImVec2 ItemCounter::measure(const Cell* cells, int n, float k) const {
-    Metrics m = metrics(k, style_, layout_, spacing_, place_.numberMul(), place_.textMul());
-    float textH = std::round(textSize(theme::bold(), m.text, "0").y);
+    const Metrics m = metrics(place_.face(), k, style_, layout_, spacing_, float(iconSize_) / 100.f, place_.numberMul(), place_.textMul());
     float num = 0.f, name = 0.f;
     for (int i = 0; i < n; i++) {
         num = std::max(num, numberWidth(m, cells[i].count));
-        if (names_) name = std::max(name, std::ceil(textSize(theme::regular(), m.name, i18n::tr(items[cells[i].item].label)).x));
+        if (names_) name = std::max(name, look::width(m.name, i18n::tr(items[cells[i].item].label)));
     }
     float along = 0.f, across = 0.f, weight = 0.f;
     for (int i = 0; i < n; i++) {
         const Cell& c = cells[i];
-        float s = ease(c.shown);
+        const float s = ease(c.shown);
         float w, h;
         if (style_ == Tiles) {
             w = m.tile + (names_ && layout_ == Column ? m.nameGap + name : 0.f);
             h = m.tile;
         } else {
-            float myNum = layout_ == Column ? num : numberWidth(m, c.count, 1);
-            float myName = !names_ ? 0.f : layout_ == Column ? name : std::ceil(textSize(theme::regular(), m.name, i18n::tr(items[c.item].label)).x);
+            const float myNum = layout_ == Column ? num : numberWidth(m, c.count, 1);
+            const float myName = !names_ ? 0.f : layout_ == Column ? name : look::width(m.name, i18n::tr(items[c.item].label));
             w = m.icon + m.iconGap + myNum + (names_ ? m.nameGap + myName : 0.f);
-            h = std::max(m.icon, textH);
+            h = m.line;
         }
         along += (layout_ == Row ? w : h) * s;
         across = std::max(across, layout_ == Row ? h : w);
         weight += s;
     }
     along += m.gap * std::max(0.f, weight - 1.f);
-    if (n == 0) across = std::round(m.icon);
-    ImVec2 size = layout_ == Row ? ImVec2{along, across} : ImVec2{across, along};
+    if (n == 0) across = m.icon;
+    const ImVec2 size = layout_ == Row ? ImVec2{along, across} : ImVec2{across, along};
     return {std::round(size.x + m.padX * 2.f), std::round(size.y + m.padY * 2.f)};
 }
 
 void ItemCounter::paint(ImDrawList* d, ImVec2 at, float k, float alpha, const Cell* cells, int n) const {
-    Metrics m = metrics(k, style_, layout_, spacing_, place_.numberMul(), place_.textMul());
-    ImVec2 size = measure(cells, n, k);
-    float a = ease(alpha);
-    float t = float(ImGui::GetTime());
-    float textH = std::round(textSize(theme::bold(), m.text, "0").y);
+    const look::Look& l = place_.face();
+    const Metrics m = metrics(l, k, style_, layout_, spacing_, float(iconSize_) / 100.f, place_.numberMul(), place_.textMul());
+    const ImVec2 size = measure(cells, n, k);
+    const float a = ease(alpha), t = float(ImGui::GetTime());
+    const bool tiles = style_ == Tiles, boxed = style_ == Pill && l.boxAlpha > 0, right = at.x + size.x * 0.5f > hud::middle().x;
     float num = 0.f;
     for (int i = 0; i < n; i++) num = std::max(num, numberWidth(m, cells[i].count));
     if (style_ == Pill) {
-        float r = layout_ == Row ? std::floor(size.y * 0.5f) : std::min(std::round(12.f * k), std::floor(size.y * 0.5f));
-        d->AddRectFilled(at, {at.x + size.x, at.y + size.y}, theme::panel(0.86f * a), r);
-        d->AddRect(at, {at.x + size.x, at.y + size.y}, theme::muted(0.22f * a), r, 0, 1.f);
+        look::Box box{at, at + size};
+        box.round = 1.2f;
+        box.right = right;
+        look::box(d, l, box, k, a);
     }
 
     struct Placed {
-        ImVec2 box;
-        float w, h, alpha;
+        ImVec2 box, icon;
+        float w, h, side, alpha;
         bool low;
     } placed[ItemCount];
     float cursor = layout_ == Row ? at.x + m.padX : at.y + m.padY;
-    float rowH = std::max(m.icon, textH);
     for (int i = 0; i < n; i++) {
         const Cell& c = cells[i];
-        float s = ease(c.shown);
-        float h = style_ == Tiles ? m.tile : rowH;
-        float w = style_ == Tiles ? m.tile : m.icon + m.iconGap + (layout_ == Column ? num : numberWidth(m, c.count, 1));
-        ImVec2 box = layout_ == Row ? ImVec2{std::round(cursor), std::round(at.y + (size.y - h) * 0.5f)} : ImVec2{std::round(at.x + m.padX), std::round(cursor)};
-        placed[i] = {box, w, h, a * s, low(c.item, c.count)};
+        const float s = ease(c.shown), h = tiles ? m.tile : m.line, w = tiles ? m.tile : m.icon + m.iconGap + (layout_ == Column ? num : numberWidth(m, c.count, 1));
+        const ImVec2 box = layout_ == Row ? ImVec2{std::round(cursor), std::round(at.y + (size.y - h) * 0.5f)} : ImVec2{std::round(at.x + m.padX), std::round(cursor)};
+        const float side = tiles ? m.tileIcon : m.icon;
+        const ImVec2 icon = tiles ? ImVec2{box.x + std::round((m.tile - side) * 0.5f), box.y + std::round((m.tile - side) * 0.5f - 2.f * k)} : ImVec2{box.x, box.y + std::round((h - side) * 0.5f)};
+        placed[i] = {box, icon, w, h, side, a * s, low(c.item, c.count)};
         float extent = layout_ == Row ? w : h;
-        if (layout_ == Row && names_ && style_ != Tiles)
-            extent += m.nameGap + std::ceil(textSize(theme::regular(), m.name, i18n::tr(items[c.item].label)).x);
+        if (layout_ == Row && names_ && !tiles) extent += m.nameGap + look::width(m.name, i18n::tr(items[c.item].label));
         cursor += (extent + m.gap) * s;
     }
 
-    // tiles and stand-in icons first, then every icon with the sampler that keeps pixels sharp, then the text
     for (int i = 0; i < n; i++) {
         const Placed& p = placed[i];
         if (p.alpha <= 0.f) continue;
-        if (style_ == Tiles) {
-            ImVec2 b{p.box.x + m.tile, p.box.y + m.tile};
-            float r = std::round(7.f * k);
-            d->AddRectFilled(p.box, b, theme::panel(0.84f * p.alpha), r);
-            ImU32 edge = p.low ? theme::bad(0.75f * p.alpha) : theme::muted(0.22f * p.alpha);
-            d->AddRect(p.box, b, edge, r, 0, p.low ? 1.5f * k : 1.f);
+        if (tiles) {
+            look::Box box{p.box, {p.box.x + m.tile, p.box.y + m.tile}};
+            box.right = right;
+            if (p.low) box.tone = theme::rgba(lowRgb(), 1.f);
+            look::box(d, l, box, k, p.alpha);
+        } else if (l.tiles && boxed) {
+            const ImVec2 rim{std::round(2.f * k), std::round(2.f * k)};
+            look::slot(d, l, p.icon - rim, p.icon + ImVec2{p.side, p.side} + rim, k, p.alpha);
         }
-        if (!textured(cells[i].item)) {
-            float side = style_ == Tiles ? m.tileIcon : m.icon;
-            ImVec2 o = style_ == Tiles ? ImVec2{p.box.x + std::round((m.tile - side) * 0.5f), p.box.y + std::round((m.tile - side) * 0.5f) - std::round(2.f * k)}
-                                       : ImVec2{p.box.x, p.box.y + std::round((p.h - side) * 0.5f)};
-            drawIcon(d, cells[i].item, o, side, (cells[i].count > 0 ? 1.f : 0.45f) * p.alpha);
-        }
+        if (!textured(cells[i].item)) drawIcon(d, cells[i].item, p.icon, p.side, (cells[i].count > 0 ? 1.f : 0.45f) * p.alpha);
     }
     auto& pio = ImGui::GetPlatformIO();
     if (pio.DrawCallback_SetSamplerNearest) d->AddCallback(pio.DrawCallback_SetSamplerNearest, nullptr);
     for (int i = 0; i < n; i++) {
         const Placed& p = placed[i];
-        if (p.alpha <= 0.f || !textured(cells[i].item)) continue;
-        float side = style_ == Tiles ? m.tileIcon : m.icon;
-        ImVec2 o = style_ == Tiles ? ImVec2{p.box.x + std::round((m.tile - side) * 0.5f), p.box.y + std::round((m.tile - side) * 0.5f) - std::round(2.f * k)}
-                                   : ImVec2{p.box.x, p.box.y + std::round((p.h - side) * 0.5f)};
-        drawIcon(d, cells[i].item, o, side, (cells[i].count > 0 ? 1.f : 0.45f) * p.alpha);
+        if (p.alpha > 0.f && textured(cells[i].item)) drawIcon(d, cells[i].item, p.icon, p.side, (cells[i].count > 0 ? 1.f : 0.45f) * p.alpha);
     }
     if (pio.DrawCallback_SetSamplerLinear) d->AddCallback(pio.DrawCallback_SetSamplerLinear, nullptr);
 
+    look::Look count = l;
+    if (tiles && count.textShadow == look::NoShadow) count.textShadow = look::HardShadow;
+    const ImU32 soft = look::quiet(l, boxed);
     for (int i = 0; i < n; i++) {
         const Cell& c = cells[i];
         const Placed& p = placed[i];
         if (p.alpha <= 0.f) continue;
-        ImU32 ink = c.count == 0 ? theme::muted(p.alpha) : theme::rgba(numberRgb(), p.alpha);
-        if (p.low) {
-            float beat = pulse_ ? 0.5f + 0.5f * std::sin(t * 5.5f) : 1.f;
-            ink = blend(theme::rgba(numberRgb(), p.alpha), theme::bad(p.alpha), 0.55f + 0.45f * beat);
-        }
-        if (c.flash > 0.f) ink = blend(ink, theme::accent(p.alpha), c.flash);
-        else if (c.flash < 0.f) ink = blend(ink, theme::bad(p.alpha), -c.flash * 0.8f);
-        std::string label = std::to_string(c.count);
-        float grow = 1.f + 0.24f * ease(c.bump);
-        ImVec2 numAt;
-        float size1;
-        if (style_ == Tiles) {
-            size1 = m.small;
-            ImVec2 ts = textSize(theme::bold(), size1, label.c_str());
-            numAt = {p.box.x + m.tile - ts.x - std::round(4.f * k), p.box.y + m.tile - ts.y - std::round(1.f * k)};
-        } else {
-            size1 = m.text;
-            numAt = {p.box.x + m.icon + m.iconGap, std::round(p.box.y + (p.h - textH) * 0.5f)};
-        }
-        ImVec2 base = textSize(theme::bold(), size1, label.c_str());
-        float sizeNow = size1 * grow;
-        ImVec2 big = textSize(theme::bold(), sizeNow, label.c_str());
-        // grows around its own middle in rows and tiles, from its left edge in a column, so the column stays aligned
-        float dx = layout_ == Column && style_ != Tiles ? 0.f : (big.x - base.x) * 0.5f;
-        ImVec2 pos{std::round(numAt.x - dx), std::round(numAt.y - (big.y - base.y) * 0.5f)};
-        if (style_ != Pill) d->AddText(theme::bold(), sizeNow, {pos.x + std::max(1.f, std::round(k)), pos.y + std::max(1.f, std::round(k))}, IM_COL32(0, 0, 0, int(150.f * p.alpha)), label.c_str());
-        d->AddText(theme::bold(), sizeNow, pos, ink, label.c_str());
+        const ImU32 plain = color_ == 0 ? look::ink(l, boxed) : look::legible(l, boxed, theme::rgba(numberRgb(), 1.f));
+        ImU32 ink = c.count == 0 ? soft : plain;
+        if (p.low) ink = blend(plain, look::legible(l, boxed, theme::rgba(lowRgb(), 1.f)), 0.55f + 0.45f * (pulse_ ? 0.5f + 0.5f * std::sin(t * 5.5f) : 1.f));
+        if (c.flash > 0.f) ink = blend(ink, look::legible(l, boxed, theme::accent(1.f)), c.flash);
+        else if (c.flash < 0.f) ink = blend(ink, look::legible(l, boxed, theme::bad(1.f)), -c.flash * 0.8f);
+        const std::string label = std::to_string(c.count);
+        const look::Type& type = tiles ? m.small : m.value;
+        look::Type now = type;
+        const float grow = 1.f + 0.24f * ease(c.bump), wide = look::width(type, label);
+        now.size *= grow;
+        now.top *= grow;
+        now.base *= grow;
+        const float middle = tiles ? p.box.y + m.tile - (type.base - type.top) * 0.5f - std::round(4.f * k) : p.box.y + p.h * 0.5f;
+        const float x = tiles ? p.box.x + m.tile - wide - std::round(4.f * k) : p.box.x + m.icon + m.iconGap;
+        const float shift = layout_ == Column && !tiles ? 0.f : wide * (grow - 1.f) * 0.5f;
+        look::put(d, count, now, {x - shift, middle}, ink, label, k, p.alpha);
 
-        if (names_ && (style_ != Tiles || layout_ == Column)) {
-            const char* name = i18n::tr(items[c.item].label);
-            float x = style_ == Tiles ? p.box.x + m.tile + m.nameGap
-                                      : p.box.x + m.icon + m.iconGap + (layout_ == Column ? num : numberWidth(m, c.count, 1)) + m.nameGap;
-            ImVec2 ns = textSize(theme::regular(), m.name, name);
-            ImVec2 np{std::round(x), std::round(p.box.y + (p.h - ns.y) * 0.5f)};
-            if (style_ == Clean) d->AddText(theme::regular(), m.name, {np.x + 1.f, np.y + 1.f}, IM_COL32(0, 0, 0, int(130.f * p.alpha)), name);
-            d->AddText(theme::regular(), m.name, np, theme::muted(p.alpha), name);
+        if (names_ && (!tiles || layout_ == Column)) {
+            const float after = tiles ? p.box.x + m.tile + m.nameGap : p.box.x + m.icon + m.iconGap + (layout_ == Column ? num : numberWidth(m, c.count, 1)) + m.nameGap;
+            look::put(d, l, m.name, {after, p.box.y + p.h * 0.5f}, look::names(l, boxed), i18n::tr(items[c.item].label), k, p.alpha);
         }
-
-        if (c.delta != 0 && c.deltaAge < 1.f) {
-            std::string change = c.delta > 0 ? "+" + std::to_string(c.delta) : "-" + std::to_string(-c.delta);
-            float fade = (1.f - c.deltaAge) * (1.f - c.deltaAge) * p.alpha;
-            ImVec2 cs = textSize(theme::bold(), m.small, change.c_str());
-            float rise = std::round(14.f * k * ease(c.deltaAge));
-            ImVec2 cp{std::round(numAt.x + base.x * 0.5f - cs.x * 0.5f), std::round(numAt.y - cs.y * 0.7f - rise)};
-            ImU32 col = c.delta > 0 ? theme::accent(fade) : theme::bad(fade);
-            d->AddText(theme::bold(), m.small, {cp.x + 1.f, cp.y + 1.f}, IM_COL32(0, 0, 0, int(140.f * fade)), change.c_str());
-            d->AddText(theme::bold(), m.small, cp, col, change.c_str());
-        }
+        if (c.delta == 0 || c.deltaAge >= 1.f) continue;
+        const std::string change = c.delta > 0 ? "+" + std::to_string(c.delta) : "-" + std::to_string(-c.delta);
+        const float fade = (1.f - c.deltaAge) * (1.f - c.deltaAge) * p.alpha, rise = std::round(14.f * k * ease(c.deltaAge));
+        look::put(d, count, m.small, {x + (wide - look::width(m.small, change)) * 0.5f, middle - (type.base - type.top) - std::round(4.f * k) - rise}, look::legible(l, boxed, c.delta > 0 ? theme::accent(1.f) : theme::bad(1.f)), change, k, fade);
     }
 }
 
@@ -580,37 +561,27 @@ void ItemCounter::onFrame(ImDrawList* draw) {
 }
 
 void ItemCounter::preview() {
-    float sc = ui::scale();
-    float width = ImGui::GetContentRegionAvail().x;
     Cell cells[ItemCount];
     int n = fresh() ? sample(cells, FromGame) : 0;
     if (n == 0) n = sample(cells, Demo);
-    float k = place_.scale();
+    const scene::Canvas c = scene::canvas(0.f);
+    const float sc = c.unit, w = c.b.x - c.a.x, h = c.b.y - c.a.y;
+    const float pad = std::round(h * 0.09f);
+    float k = sc * (scene::live() ? 1.f : 1.35f) * float(place_.size) / 100.f;
     ImVec2 box = measure(cells, n, k);
-    float room = width - 24.f * sc;
-    if (box.x > room && box.x > 0.f) {
-        k *= room / box.x;
-        box = measure(cells, n, k);
-    }
-    float h = std::max(box.y + 28.f * sc, 92.f * sc);
-    ImVec2 p = ImGui::GetCursorScreenPos();
-    ImDrawList* d = ImGui::GetWindowDrawList();
-    float r = theme::corner();
-    d->AddRectFilled(p, {p.x + width, p.y + h}, theme::raised(1.f), r);
-    d->AddRect(p, {p.x + width, p.y + h}, theme::line(1.f), r, 0, 1.f);
-    if (n > 0) {
-        int from = d->VtxBuffer.Size;
-        paint(d, {std::floor(p.x + (width - box.x) * 0.5f), std::floor(p.y + (h - box.y) * 0.5f)}, k, 1.f, cells, n);
-        hud::dim(d, from, place_.opacity);
-    } else {
+    if (box.x > 0.f && box.y > 0.f) k *= std::min({1.f, (w - pad * 2.f) / box.x, (h - pad * 2.f) / box.y});
+    box = measure(cells, n, k);
+    const ImVec2 to = scene::live() ? ImVec2{0.5f, 0.5f} : hud::side(this);
+    if (c.seen) scene::land(c.d, c.a, c.b, to, 1.4f);
+    if (c.seen && n > 0) {
+        int from = c.d->VtxBuffer.Size;
+        paint(c.d, {std::floor(c.a.x + pad + (w - pad * 2.f - box.x) * to.x), std::floor(c.a.y + pad + (h - pad * 2.f - box.y) * to.y)}, k, 1.f, cells, n);
+        hud::dim(c.d, from, place_.opacity);
+    } else if (c.seen) {
         const char* none = i18n::tr("Turn on at least one item below.");
         ImVec2 t = textSize(theme::regular(), 13.f * sc, none);
-        d->AddText(theme::regular(), 13.f * sc, {std::round(p.x + (width - t.x) * 0.5f), std::round(p.y + (h - t.y) * 0.5f)}, theme::muted(1.f), none);
+        c.d->AddText(theme::regular(), 13.f * sc, {std::round(c.a.x + (w - t.x) * 0.5f), std::round(c.a.y + (h - t.y) * 0.5f)}, theme::text(1.f), none);
     }
-    ImGui::Dummy({width, h});
-    bool packIcons = true;
-    for (int i = 0; i < ItemCount; i++) packIcons &= !on_[size_t(i)] || icons::fromPack(items[i].icon);
-    if (!packIcons) theme::hint("Icons come from your texture pack once the item has been in a slot on screen; until then the game's own.");
 }
 
 bool ItemCounter::arrow(const char* id, bool up, bool usable) {
@@ -684,82 +655,82 @@ void ItemCounter::itemRow(int pos) {
             warn_[size_t(i)] = warn;
             save();
         }
-        theme::hint("The count turns red at this number and below. 0 only warns when it's gone.");
-        ImGui::Dummy({0.f, 4.f * sc});
+        theme::tooltip("The count changes color at this number and below. 0 only warns when it's gone.");
+        theme::gap(4.f);
     }
     ImGui::PopID();
 }
 
-void ItemCounter::drawSettings() {
-    float sc = ui::scale();
+bool ItemCounter::choice(const char* label, const char* id, std::span<const char* const> names, int& value) {
+    if (label) theme::name(label);
+    const bool changed = theme::chips(id, names, value);
+    theme::gap();
+    if (changed) save();
+    return changed;
+}
+
+bool ItemCounter::tick(const char* label, bool& value, bool usable) {
+    if (!theme::toggleRow(label, value, usable)) return false;
+    value = !value;
+    save();
+    return true;
+}
+
+void ItemCounter::drawTop() {
+    if (!scene::placed()) return;
     preview();
-    ImGui::Dummy({0.f, 4.f * sc});
-    auto pick = [&](const char* id, std::span<const char* const> names, int& value) {
-        int v = value;
-        if (!theme::chips(id, names, v)) return;
-        value = v;
-        save();
-    };
-    auto flag = [&](const char* label, bool& value, bool usable = true) {
-        if (!theme::toggleRow(label, value, usable)) return;
-        value = !value;
-        save();
-    };
+    theme::gap();
+}
 
-    theme::heading("Look");
-    pick("style", styleNames, style_);
-    ImGui::Dummy({0.f, 4.f * sc});
-    pick("layout", layoutNames, layout_);
-    ImGui::Dummy({0.f, 6.f * sc});
-    hud::settings(place_);
+void ItemCounter::drawText() {
+    choice("Arrangement", "layout", layoutNames, layout_);
+    choice("Box", "style", styleNames, style_);
+    if (hud::slider(place_, "Icon size", &iconSize_, 60, 160, "%d %%")) save();
     if (hud::slider(place_, "Spacing", &spacing_, 0, 30, "%d px")) save();
-    flag("Item names", names_);
-    flag("Hide items you don't have", hideEmpty_);
-    ImVec2 row = ImGui::GetCursorScreenPos();
-    theme::rowLabel("Number color", 18.f * sc);
-    ImGui::SetCursorScreenPos({row.x, row.y + 26.f * sc});
-    if (theme::ownSwatches("color", swatches, color_, own_)) save();
-    ImGui::Dummy({0.f, 2.f * sc});
-
-    theme::heading("When it shows");
-    pick("show", showNames, show_);
-    ImGui::Dummy({0.f, 6.f * sc});
-    static const char* const showHints[] = {
-        "Always while you're in a world.",
-        "Only while one of the counted items is in your hand.",
-        "From your first hit or used item until a moment after the fight.",
-        "Only while one of the items is at its warning or below.",
-    };
-    theme::hint(showHints[show_]);
-    ImGui::Dummy({0.f, 4.f * sc});
-    if (show_ == Fights && theme::slider("Stays after a fight", &stay_, 5, 60, i18n::tr("%d s"))) save();
-
-    theme::heading("Running low");
-    flag("Warn when running low", warnLow_);
-    flag("Pulse", pulse_, warnLow_);
-    if (warnLow_) theme::hint("Click an item below to set where its warning starts.");
-
-    theme::heading("Changes");
-    flag("Animate changes", animate_);
-    flag("Show + and - on change", deltas_);
-
     theme::heading("Items");
     for (int pos = 0; pos < ItemCount; pos++) itemRow(pos);
-    theme::hint("The arrows change the order. Totems are left out on purpose: OderSo's Totem Count shows them.");
-    ImGui::Dummy({0.f, 6.f * sc});
+    static constexpr const char* orders[] = {"The arrows change the order.", "The arrows change the order. Click an item to set where its warning starts."};
+    theme::hintOf(orders, warnLow_);
+    bool packIcons = true;
+    for (int i = 0; i < ItemCount; i++) packIcons &= !on_[size_t(i)] || icons::fromPack(items[i].icon);
+    if (!packIcons) theme::hint("Icons come from your texture pack once the item has been in a slot on screen; until then the game's own.");
+    theme::heading("Text");
+    tick("Item names", names_);
+    theme::name("Number color");
+    auto shown = std::to_array(swatches);
+    shown[0] = look::plain(place_.face(), style_ == Pill && place_.face().boxAlpha > 0);
+    if (theme::ownSwatches("color", shown, color_, own_)) save();
+    theme::gap();
+}
+
+void ItemCounter::drawSettings() {
+    theme::heading("When it shows");
+    choice(nullptr, "show", showNames, show_);
+    if (show_ == Fights) {
+        theme::hint("From your first hit or used item until a moment after the fight.");
+        if (theme::slider("Stays after a fight", &stay_, 5, 60, i18n::tr("%d s"))) save();
+    }
+    tick("Hide items you don't have", hideEmpty_);
+
+    theme::heading("Running low");
+    tick("Warn when running low", warnLow_);
+    if (warnLow_) {
+        theme::name("Warning color");
+        if (theme::ownSwatches("lowColor", lowSwatches, lowColor_, lowOwn_)) save();
+        theme::gap();
+        tick("Pulse", pulse_);
+    }
     const char* state = inv::broken() ? "not found on this version" : !enabled() ? "starts when the module is on" : searching_ ? "looking for it" : fresh() ? "read every tick" : "waiting for a world";
-    theme::stat("Your inventory", i18n::tr(state));
-    ImGui::Dummy({0.f, 12.f * sc});
+    theme::live("Your inventory", i18n::tr(state));
+}
+
+void ItemCounter::drawRare() {
+    tick("Animate changes", animate_);
+    tick("Show + and - on change", deltas_);
 }
 
 static const i18n::Entry german[] = {
-    {"How many crystals, anchors and pearls you have left.", "Wie viele Crystals, Anker und Perlen du noch hast."},
-    {"Shows how many End Crystals, anchors, glowstone, obsidian, pearls, golden apples and XP bottles you still "
-     "carry, hotbar, inventory and offhand together. Pick the items, the look and when it shows; a count turns "
-     "red when it runs low. Facet only reads your own inventory once per tick and sends nothing.",
-     "Zeigt, wie viele End-Crystals, Anker, Glowstone, Obsidian, Perlen, goldene Äpfel und XP-Flaschen du noch dabei hast: "
-     "Hotbar, Inventar und Offhand zusammen. Du wählst die Items, den Look und wann es erscheint; eine Zahl wird rot, wenn "
-     "es knapp wird. Facet liest nur einmal pro Tick dein eigenes Inventar und sendet nichts."},
+    {"How much you have left.", "Was du noch dabei hast."},
     {"End Crystals", "End-Crystals"},
     {"Respawn Anchors", "Anker"},
     {"Glowstone", "Glowstone"},
@@ -772,16 +743,15 @@ static const i18n::Entry german[] = {
     {"Firework Rockets", "Feuerwerksraketen"},
     {"Wind Charges", "Windkugeln"},
     {"Cobwebs", "Spinnweben"},
-    {"Pill", "Pille"},
+    {"One box", "Eine Box"},
     {"Tiles", "Kacheln"},
-    {"Clean", "Schlicht"},
+    {"No box", "Ohne Box"},
     {"Row", "Zeile"},
     {"Column", "Spalte"},
     {"Always", "Immer"},
     {"Holding one", "In der Hand"},
     {"In fights", "Im Kampf"},
     {"Running low", "Wenn knapp"},
-    {"Look", "Aussehen"},
     {"Spacing", "Abstand"},
     {"Item names", "Item-Namen"},
     {"Hide items you don't have", "Items ausblenden, die du nicht hast"},
@@ -794,29 +764,17 @@ static const i18n::Entry german[] = {
     {"Mint", "Minze"},
     {"Sky", "Himmel"},
     {"When it shows", "Wann es erscheint"},
-    {"Always while you're in a world.", "Immer, solange du in einer Welt bist."},
-    {"Only while one of the counted items is in your hand.", "Nur, solange eins der gezählten Items in deiner Hand ist."},
     {"From your first hit or used item until a moment after the fight.",
      "Ab deinem ersten Schlag oder verbrauchten Item bis kurz nach dem Kampf."},
-    {"Only while one of the items is at its warning or below.", "Nur, solange eins der Items bei seiner Warnung oder darunter ist."},
     {"Stays after a fight", "Bleibt nach dem Kampf"},
     {"%d s", "%d s"},
-    {"Hide in game screens", "In Spiel-Menüs ausblenden"},
-    {"Inventory, chests and the pause screen. Off, it shows there too, which helps while you refill.",
-     "Inventar, Kisten und Pausenmenü. Aus heißt, es bleibt dort sichtbar, das hilft beim Nachfüllen."},
     {"Warn when running low", "Warnen, wenn es knapp wird"},
     {"Pulse", "Pulsieren"},
-    {"Click an item below to set where its warning starts.", "Klick unten auf ein Item, um einzustellen, ab wann es warnt."},
-    {"Changes", "Änderungen"},
     {"Animate changes", "Änderungen animieren"},
     {"Show + and - on change", "+ und - bei Änderung zeigen"},
     {"Items", "Items"},
     {"warn at {}", "Warnung bei {}"},
     {"Warn at", "Warnen bei"},
-    {"The count turns red at this number and below. 0 only warns when it's gone.",
-     "Die Zahl wird bei diesem Wert und darunter rot. 0 warnt erst, wenn nichts mehr da ist."},
-    {"The arrows change the order. Totems are left out on purpose: OderSo's Totem Count shows them.",
-     "Mit den Pfeilen änderst du die Reihenfolge. Totems fehlen mit Absicht, die zeigt OderSos Totem Count."},
     {"Your inventory", "Dein Inventar"},
     {"not found on this version", "auf dieser Version nicht gefunden"},
     {"starts when the module is on", "startet, sobald das Modul an ist"},
@@ -826,5 +784,17 @@ static const i18n::Entry german[] = {
     {"Turn on at least one item below.", "Schalte unten mindestens ein Item an."},
     {"Icons come from your texture pack once the item has been in a slot on screen; until then the game's own.",
      "Die Icons kommen aus deinem Texturenpaket, sobald das Item einmal in einem Slot zu sehen war, bis dahin die des Spiels."},
+    {"Counts your crystals, anchors, pearls, golden apples and more, hotbar, inventory and offhand together. A count changes "
+     "color when it runs low.",
+     "Zählt deine Crystals, Anker, Perlen, goldenen Äpfel und mehr, Hotbar, Inventar und Offhand zusammen. Wird etwas knapp, "
+     "wechselt die Zahl die Farbe."},
+    {"Icon size", "Icon-Größe"},
+    {"Warning color", "Warnfarbe"},
+    {"Orange", "Orange"},
+    {"The arrows change the order.", "Mit den Pfeilen änderst du die Reihenfolge."},
+    {"The arrows change the order. Click an item to set where its warning starts.",
+     "Mit den Pfeilen änderst du die Reihenfolge. Klick ein Item an und stell ein, ab wann es warnt."},
+    {"The count changes color at this number and below. 0 only warns when it's gone.",
+     "Ab diesem Wert wechselt die Zahl die Farbe. 0 warnt erst, wenn nichts mehr da ist."},
 };
 static const i18n::Table table(german);

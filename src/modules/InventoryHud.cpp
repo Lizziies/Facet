@@ -10,15 +10,20 @@
 #include "ui/Ui.hpp"
 
 #include <algorithm>
-#include <cfloat>
 #include <cmath>
 #include <string>
 
+namespace {
+
+constexpr const char* colors[] = {"White", "Accent", "Custom"};
+
+}
+
 InventoryHud::InventoryHud()
     : Module("Inventory HUD",
-             "Shows your 9×3 main inventory on screen with real Minecraft item icons and stack counts, so you can "
-             "check spare totems, pearls, XP bottles and blocks without opening your inventory.") {
-    present("Inventory HUD", "HUD", "inventory", "Live 9×3 inventory grid with real icons and counts.");
+             "The three rows of your inventory on screen, so you see your spare totems, pearls and XP bottles without opening "
+             "it.") {
+    present("Inventory HUD", "HUD", "inventory", "Your inventory live on the screen.");
     hud::add({this, &place_, [this](float k) { return measure(k); }, [this](ImVec2 size) { return spot(size); },
               [this](ImDrawList* d, ImVec2 at, float k, float alpha) { paint(d, at, k, alpha, true); }});
     world::onTick([this](uintptr_t player) { tick(player); }, "Inventory HUD tick");
@@ -27,6 +32,12 @@ InventoryHud::InventoryHud()
 bool InventoryHud::available() const { return world::hooked() && !inv::broken(); }
 
 void InventoryHud::readSettings() {
+    slots_ = setting("slots", true);
+    counts_ = setting("counts", true);
+    hideEmpty_ = setting("hideEmpty", false);
+    gap_ = std::clamp(setting("gap", 3), 0, 12);
+    color_ = std::clamp(setting("color", 0), 0, int(std::size(colors)) - 1);
+    own_.load(settings(), "colorCustom");
     place_.load(settings());
 }
 
@@ -58,6 +69,7 @@ void InventoryHud::tick(uintptr_t player) {
             if (id != "minecraft:air") next[size_t(i)] = {std::move(id), curCnt[size_t(i)]};
         }
     }
+    holds_.store(std::ranges::any_of(next, [](const SlotData& s) { return !s.id.empty(); }), std::memory_order_relaxed);
     lastItemPtr_ = curPtr;
     lastCount_ = curCnt;
     static std::atomic<bool> told{false};
@@ -67,18 +79,24 @@ void InventoryHud::tick(uintptr_t player) {
 }
 
 bool InventoryHud::draws() const {
+    if (hideEmpty_ && !holds_.load(std::memory_order_relaxed)) return false;
     return place_.visible() && GetTickCount64() - seenAt_.load(std::memory_order_relaxed) < 1500;
 }
 
+InventoryHud::Sizes InventoryHud::sizes(float k) const {
+    const look::Look& l = place_.face();
+    return {std::round(24.f * k), std::round(20.f * k), std::round(float(gap_) * k), l.boxAlpha > 0 ? std::round(8.f * k * float(l.room) / 100.f) : 0.f};
+}
+
 ImVec2 InventoryHud::measure(float k) const {
-    float cell = std::round(24.f * k), gap = std::round(3.f * k), pad = std::round(6.f * k);
-    return {std::round(pad * 2.f + cell * 9.f + gap * 8.f), std::round(pad * 2.f + cell * 3.f + gap * 2.f)};
+    const Sizes z = sizes(k);
+    return {z.pad * 2.f + z.cell * 9.f + z.gap * 8.f, z.pad * 2.f + z.cell * 3.f + z.gap * 2.f};
 }
 
 ImVec2 InventoryHud::spot(ImVec2 size) const {
     float sc = ui::scale();
     ImVec2 view = ImGui::GetIO().DisplaySize;
-    return {std::floor(view.x - size.x - 12.f * sc), std::max(12.f * sc, std::floor(view.y - size.y - 160.f * sc))};
+    return {std::floor(view.x - size.x - look::margin()), std::max(look::margin(), std::floor(view.y - size.y - 176.f * sc))};
 }
 
 void InventoryHud::paint(ImDrawList* d, ImVec2 at, float k, float alpha, bool sample) const {
@@ -98,32 +116,29 @@ void InventoryHud::paint(ImDrawList* d, ImVec2 at, float k, float alpha, bool sa
         list = grid_;
     }
 
-    ImVec2 size = measure(k);
-    float cell = std::round(24.f * k), gap = std::round(3.f * k), pad = std::round(6.f * k);
-    float icon = std::round(20.f * k), inset = std::floor((cell - icon) * 0.5f);
-    float cntSz = 10.f * k * place_.numberMul();
-
-    d->AddRectFilled(at, {at.x + size.x, at.y + size.y}, theme::panel(0.72f * alpha));
-    d->AddRect(at, {at.x + size.x, at.y + size.y}, theme::line(0.85f * alpha));
-    d->AddRectFilled(at, {at.x + size.x, at.y + std::max(2.f, std::round(2.f * k))}, theme::accent(0.9f * alpha));
-
-    for (int r = 0; r < 3; r++) {
-        for (int c = 0; c < 9; c++) {
-            const auto& slot = list[size_t(r * 9 + c)];
-            ImVec2 sa{at.x + pad + float(c) * (cell + gap), at.y + pad + float(r) * (cell + gap)};
-            ImVec2 sb{sa.x + cell, sa.y + cell};
-            d->AddRectFilled(sa, sb, IM_COL32(0, 0, 0, int(75 * alpha)));
-            d->AddRect(sa, sb, theme::line(0.45f * alpha));
-            if (slot.id.empty() || slot.count <= 0) continue;
-            icons::drawById(d, slot.id, {sa.x + inset, sa.y + inset}, icon, alpha);
-            if (slot.count > 1) {
-                std::string txt = std::to_string(slot.count);
-                ImVec2 ts = theme::mono()->CalcTextSizeA(cntSz, FLT_MAX, 0.f, txt.c_str());
-                ImVec2 tp{std::round(sb.x - ts.x - 1.f), std::round(sb.y - ts.y)};
-                d->AddText(theme::mono(), cntSz, {tp.x + 1.f, tp.y + 1.f}, IM_COL32(0, 0, 0, int(210 * alpha)), txt.c_str());
-                d->AddText(theme::mono(), cntSz, tp, theme::text(alpha), txt.c_str());
-            }
-        }
+    const look::Look& l = place_.face();
+    const Sizes z = sizes(k);
+    const ImVec2 size = measure(k);
+    look::Box box{at, at + size};
+    box.round = 1.2f;
+    box.right = at.x + size.x * 0.5f > hud::middle().x;
+    if (l.boxAlpha > 0) look::box(d, l, box, k, alpha);
+    const float inset = std::floor((z.cell - z.icon) * 0.5f);
+    const look::Type type = look::figures(l, 12.f * k * l.grown * place_.numberMul());
+    const ImU32 ink = color_ == 1 ? theme::accent2(1.f) : color_ == 2 ? theme::rgba(own_.rgb(), 1.f) : theme::text(1.f);
+    look::Look count = l;
+    if (count.textShadow == look::NoShadow) count.textShadow = look::HardShadow;
+    auto cornerOf = [&](size_t i) { return at + ImVec2{z.pad + float(i % 9) * (z.cell + z.gap), z.pad + float(i / 9) * (z.cell + z.gap)}; };
+    if (slots_)
+        for (size_t i = 0; i < list.size(); i++) look::slot(d, l, cornerOf(i), cornerOf(i) + ImVec2{z.cell, z.cell}, k, alpha);
+    for (size_t i = 0; i < list.size(); i++) {
+        const SlotData& slot = list[i];
+        if (slot.id.empty() || slot.count <= 0) continue;
+        const ImVec2 a = cornerOf(i);
+        icons::drawById(d, slot.id, a + ImVec2{inset, inset}, z.icon, alpha);
+        if (slot.count < 2 || !counts_) continue;
+        const std::string text = std::to_string(slot.count);
+        look::put(d, count, type, {a.x + z.cell - look::width(type, text), a.y + z.cell - (type.base - type.top) * 0.5f - std::round(k)}, ink, text, k, alpha);
     }
 }
 
@@ -136,16 +151,29 @@ void InventoryHud::onFrame(ImDrawList* draw) {
     hud::dim(draw, from, place_.opacity);
 }
 
+void InventoryHud::drawText() {
+    number("Gap between the slots", gap_, "gap", 0, 12, "%d px", nullptr, &place_);
+    theme::heading("Numbers");
+    flag("Stack counts", counts_, "counts");
+    if (counts_) ink("Number color", "color", colors, color_, own_);
+}
+
 void InventoryHud::drawSettings() {
-    hud::settings(place_);
+    theme::heading("Slots");
+    flag("Show the slots", slots_, "slots");
+    flag("Hide while it is empty", hideEmpty_, "hideEmpty");
 }
 
 static const i18n::Entry german[] = {
-    {"Live 9×3 inventory grid with real icons and counts.", "Live-9×3-Inventar mit echten Icons und Mengen."},
-    {"Shows your 9×3 main inventory on screen with real Minecraft item icons and stack counts, so you can "
-     "check spare totems, pearls, XP bottles and blocks without opening your inventory.",
-     "Zeigt dein 9×3-Inventar direkt auf dem Bildschirm mit echten Minecraft-Icons und Stückzahlen, "
-     "damit du Reserve-Totems, Perlen, XP-Flaschen und Blöcke im Blick hast, ohne das Inventar zu öffnen."},
-    {"Hide while a game screen is open", "Ausblenden, wenn ein Spielmenü offen ist"},
+    {"Slots", "Felder"},
+    {"Show the slots", "Felder zeigen"},
+    {"Gap between the slots", "Abstand zwischen den Feldern"},
+    {"Your inventory live on the screen.", "Dein Inventar live im Bild."},
+    {"The three rows of your inventory on screen, so you see your spare totems, pearls and XP bottles without opening it.",
+     "Die drei Reihen deines Inventars im Bild. So siehst du deine Reserve an Totems, Perlen und XP-Flaschen, ohne es zu "
+     "öffnen."},
+    {"Hide while it is empty", "Ausblenden, solange es leer ist"},
+    {"Numbers", "Zahlen"},
+    {"Stack counts", "Stückzahlen"},
 };
 static const i18n::Table table(german);

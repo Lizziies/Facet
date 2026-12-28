@@ -7,6 +7,7 @@
 #include "sig/Sigs.hpp"
 #include "ui/Theme.hpp"
 
+#include <algorithm>
 #include <atomic>
 
 namespace {
@@ -56,10 +57,11 @@ bool lower(uintptr_t hands, Hand h) {
     return mem::writeLive(hands + h.now, lowered);
 }
 
-void raise(uintptr_t hands, Hand h) {
+void raise(uintptr_t hands, Hand h, float dip) {
     if (!looksRight(hands, h)) return;
+    const bool switched = mem::get<float>(hands + h.now, raised) < 0.2f;
     mem::writeLive(hands + h.now, raised);
-    mem::writeLive(hands + h.before, raised);
+    mem::writeLive(hands + h.before, switched ? raised - dip : raised);
 }
 
 void tick(uintptr_t hands, uintptr_t player) {
@@ -74,8 +76,9 @@ void tick(uintptr_t hands, uintptr_t player) {
     });
     original(hands, player);
     guard::call("instant switch", [&] {
-        if (lowMain) raise(hands, main);
-        if (lowOff) raise(hands, off);
+        const float dip = self->dip();
+        if (lowMain) raise(hands, main, dip);
+        if (lowOff) raise(hands, off, dip);
         static std::atomic<bool> told{false};
         if (lowMain || lowOff) logger::once(told, "instant switch: keeping the hand up");
     });
@@ -85,10 +88,9 @@ void tick(uintptr_t hands, uintptr_t player) {
 
 InstantSwitch::InstantSwitch()
     : Module("Instant Switch",
-             "Skips the animation where the hand goes down and comes back up when you switch items. The crystal, "
-             "anchor or totem is in your hand the moment you pick its slot. Only changes what you see, sends "
-             "nothing and doesn't make you place faster.") {
-    present("Instant Switch", "Combat", "switch", "No hand dip when you switch items.");
+             "The new item is in your hand the moment you pick its slot, without the hand going down and up again. It only "
+             "changes what you see and doesn't make you place faster.") {
+    present("Instant Switch", "Combat", "switch", "Switch items without the hand dip.");
     self = this;
     const char* name = "ItemInHandRenderer::updateArms";
     uintptr_t fn = sigs::address(name);
@@ -106,38 +108,31 @@ InstantSwitch::InstantSwitch()
 void InstantSwitch::readSettings() {
     main_ = setting("mainHand", true);
     off_ = setting("offhand", true);
+    dip_ = std::clamp(setting("dip", 0), 0, 60);
 }
 
 bool InstantSwitch::available() const { return installed; }
 
 void InstantSwitch::drawSettings() {
-    bool changed = false;
-    if (theme::toggleRow("Main hand", main_)) {
-        main_ = !main_;
-        changed = true;
-    }
-    if (theme::toggleRow("Offhand", off_)) {
-        off_ = !off_;
-        changed = true;
-    }
-    theme::hint("With the offhand on, a new totem is there at once after a pop instead of rising into view.");
-    if (!changed) return;
-    settings()["mainHand"] = main_.load();
-    settings()["offhand"] = off_.load();
-    saved();
+    flag("Main hand", main_, "mainHand");
+    flag("Offhand", off_, "offhand", "With the offhand on, a new totem is there at once after a pop instead of rising into view.");
+    if (main_ || off_)
+        number("Small dip", dip_, "dip", 0, 60, dip_ ? "%d %%" : "Off",
+               "The new item comes up from a little lower within a twentieth of a second, so you still notice the switch.");
 }
 
 static const i18n::Entry german[] = {
-    {"No hand dip when you switch items.", "Kein Absenken der Hand beim Item-Wechsel."},
-    {"Skips the animation where the hand goes down and comes back up when you switch items. The crystal, anchor or "
-     "totem is in your hand the moment you pick its slot. Only changes what you see, sends nothing and doesn't make "
-     "you place faster.",
-     "Überspringt die Animation, bei der die Hand beim Item-Wechsel runter und wieder hoch geht. Crystal, Anchor oder "
-     "Totem sind in der Hand, sobald du den Slot wählst. Ändert nur, was du siehst, sendet nichts und lässt dich nicht "
-     "schneller placen."},
+    {"Switch items without the hand dip.", "Item wechseln, Hand bleibt oben."},
     {"Main hand", "Haupthand"},
     {"Offhand", "Offhand"},
     {"With the offhand on, a new totem is there at once after a pop instead of rising into view.",
      "Mit Offhand ist nach einem Pop das neue Totem sofort da, statt erst hochzufahren."},
+    {"The new item is in your hand the moment you pick its slot, without the hand going down and up again. It only changes "
+     "what you see and doesn't make you place faster.",
+     "Das neue Item ist sofort in der Hand, ohne dass sie erst runter und wieder hoch geht. Das ändert nur, was du siehst, "
+     "und lässt dich nicht schneller placen."},
+    {"Small dip", "Kleines Absenken"},
+    {"The new item comes up from a little lower within a twentieth of a second, so you still notice the switch.",
+     "Das neue Item kommt in einer zwanzigstel Sekunde ein kleines Stück hoch, so merkst du den Wechsel noch."},
 };
 static const i18n::Table table(german);

@@ -16,8 +16,10 @@ public:
     void readSettings() override;
     void mainChanged() override { sync(); }
     void drawSettings() override;
+    void preview() override;
 
 private:
+    void applied() override { sync(); }
     void sync();
 
     std::atomic<int> fov_{95};

@@ -14,7 +14,12 @@ public:
     bool available() const override;
     bool draws() const override;
     void onFrame(ImDrawList* draw) override;
+    void drawTop() override;
+    void drawText() override;
     void drawSettings() override;
+    void drawRare() override;
+    bool displayFirst() const override { return false; }
+    void preview() override;
     void readSettings() override;
     void onDisable() override;
 
@@ -33,6 +38,9 @@ private:
     std::atomic<int> blast_{6};
     std::atomic<bool> close_{false};
     std::atomic<bool> guard_{false};
+    std::atomic<bool> bar_{true}, digits_{true}, hideEmpty_{false}, glow_{true}, says_{true};
+    std::atomic<int> color_{0}, fullColor_{0};
+    theme::Own own_, fullOwn_;
     bool logged_ = false;
     bool holdLogged_ = false;
     float fade_ = 0.f;

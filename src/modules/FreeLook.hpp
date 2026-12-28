@@ -24,6 +24,8 @@ public:
 private:
     void syncKey();
     void syncState(bool active);
+    bool refuses() const;
+    void applied() override { syncKey(); }
     void save();
 
     std::atomic<int> key_{'F'};
@@ -32,4 +34,5 @@ private:
     std::atomic<bool> invertX_{false};
     std::atomic<bool> invertY_{false};
     std::atomic<int> sens_{100};
+    bool forbidden_ = false;
 };

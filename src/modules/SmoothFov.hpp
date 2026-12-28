@@ -10,6 +10,7 @@ public:
     void drawSettings() override;
     void readSettings() override;
     void mainChanged() override;
+    void applied() override { mainChanged(); }
     void onEnable() override;
     void onDisable() override;
 };

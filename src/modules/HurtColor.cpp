@@ -1,4 +1,5 @@
 #include "HurtColor.hpp"
+#include "Scene.hpp"
 #include "core/Lang.hpp"
 #include "game/RenderHooks.hpp"
 #include "ui/Theme.hpp"
@@ -8,115 +9,76 @@
 
 namespace {
 constexpr theme::Swatch hcPalette[] = {
-    {"Princess Pink", 0xF850F8}, {"Facet Pink", 0xF28DB2}, {"Purple", 0xB79CFF}, {"Cyan", 0x5CE1E6},
-    {"Mint", 0x7FE8C3},          {"Gold", 0xFFD27A},       {"Red", 0xFF3344},    {"White", 0xFFFFFF},
-    {"Custom", 0xF850F8, true},
+    {"Strong pink", 0xF850F8}, {"Pink", 0xF28DB2}, {"Purple", 0xB79CFF}, {"Cyan", 0x5CE1E6},
+    {"Mint", 0x7FE8C3},        {"Gold", 0xFFD27A}, {"Red", 0xFF3344},    {"White", 0xFFFFFF},
 };
-constexpr int customIdx = int(std::size(hcPalette)) - 1;
+constexpr int ownAt = int(std::size(hcPalette));
 constexpr const char* targetLabels[] = {"All", "Enemies only", "Only me"};
 }
 
 HurtColor::HurtColor()
     : Module("Hurt Color",
-             "Changes the flash colour when players and mobs take damage and replaces hit-color resource packs "
-             "(defaults to Princess Pink) with full live colour, opacity, target filter and rainbow controls.") {
-    present("Hurt Color", "Combat", "hurt", "Custom hit flash colour on players and mobs.");
+             "Players and mobs flash in your own color when they take damage, as strong as you like.") {
+    present("Hurt Color", "Combat", "hurt", "Your own color for hits.");
 }
 
 bool HurtColor::available() const { return renderhooks::hurtColorAvailable(); }
 
+ImVec4 HurtColor::color() const {
+    return scene::color(swatch_ < ownAt ? hcPalette[swatch_].rgb : own_.rgb(), float(opacity_) / 100.f);
+}
+
 void HurtColor::sync() {
-    float r = 0.973f, g = 0.314f, b = 0.973f;
-    int idx = std::clamp(swatch_.load(), 0, customIdx);
-    if (idx == customIdx) {
-        ImGui::ColorConvertHSVtoRGB(std::fmod(hue_, 360.f) / 360.f, sat_ / 100.f, val_ / 100.f, r, g, b);
-    } else {
-        unsigned hex = hcPalette[idx].rgb;
-        r = float((hex >> 16) & 0xFF) / 255.f;
-        g = float((hex >> 8) & 0xFF) / 255.f;
-        b = float(hex & 0xFF) / 255.f;
-    }
-    renderhooks::setHurtColor({active(), rainbow_.load(), r, g, b, float(opacity_.load()) / 100.f, target_.load()});
+    const auto [r, g, b, a] = color();
+    renderhooks::setHurtColor({active(), rainbow_.load(), r, g, b, a, target_.load(), float(speed_) / 100.f});
 }
 
 void HurtColor::readSettings() {
-    swatch_ = std::clamp(setting("swatch", 0), 0, customIdx);
+    swatch_ = std::clamp(setting("swatch", 0), 0, ownAt);
     rainbow_ = setting("rainbow", false);
+    speed_ = std::clamp(setting("rainbowSpeed", 100), 25, 300);
     opacity_ = std::clamp(setting("opacity", 80), 15, 100);
     target_ = std::clamp(setting("target", 0), 0, 2);
-    hue_ = std::clamp(setting("hue", 300.f), 0.f, 360.f);
-    sat_ = std::clamp(setting("sat", 68.f), 0.f, 100.f);
-    val_ = std::clamp(setting("val", 97.f), 0.f, 100.f);
+    ownColor(own_, "swatchCustom", {300.f, 68.f, 97.f});
     sync();
 }
 
 void HurtColor::onEnable() { sync(); }
 void HurtColor::onDisable() { sync(); }
 
-void HurtColor::save() {
-    auto& s = settings();
-    s["swatch"] = swatch_.load();
-    s["rainbow"] = rainbow_.load();
-    s["opacity"] = opacity_.load();
-    s["target"] = target_.load();
-    s["hue"] = hue_;
-    s["sat"] = sat_;
-    s["val"] = val_;
-    saved();
-    sync();
+void HurtColor::preview() {
+    scene::Shot s;
+    s.hand = scene::Hand::none;
+    s.self = true;
+    s.flash = s.ownFlash = 1.f;
+    scene::Look vanilla, mine;
+    vanilla.fov = mine.fov = 60.f;
+    ImVec4 c = color();
+    if (rainbow_) c = scene::rainbow(float(speed_) / 100.f, c.w);
+    if (target_ != 2) mine.flash = c;
+    if (target_ != 1) mine.ownFlash = c;
+    scene::pair(s, vanilla, s, mine);
 }
 
 void HurtColor::drawSettings() {
-    theme::heading("Applies to");
-    int tgt = target_;
-    if (theme::chips("hcTarget", targetLabels, tgt)) {
-        target_ = tgt;
-        save();
-    }
-
-    theme::heading("Color");
-    theme::Swatch picks[std::size(hcPalette)];
-    for (size_t i = 0; i < std::size(hcPalette); i++) picks[i] = hcPalette[i];
-    float cr, cg, cb;
-    ImGui::ColorConvertHSVtoRGB(std::fmod(hue_, 360.f) / 360.f, sat_ / 100.f, val_ / 100.f, cr, cg, cb);
-    picks[customIdx].rgb = (unsigned(cr * 255.f + 0.5f) << 16) | (unsigned(cg * 255.f + 0.5f) << 8) | unsigned(cb * 255.f + 0.5f);
-
-    int pick = swatch_;
-    if (theme::swatches("hcSwatches", picks, pick, !rainbow_)) {
-        swatch_ = pick;
-        rainbow_ = false;
-        save();
-    }
-    if (swatch_ == customIdx && !rainbow_) {
-        if (theme::colorEdit("hcCustom", hue_, sat_, val_)) save();
-    }
-    bool rb = rainbow_;
-    if (theme::toggleRow("Rainbow", rb)) {
-        rainbow_ = !rb;
-        save();
-    }
-    int op = opacity_;
-    if (theme::slider("Intensity", &op, 15, 100, "%d %%")) {
-        opacity_ = op;
-        save();
-    }
-    theme::hint("Matches your HitColor resource pack out of the box (Princess Pink, 80 %). Restores vanilla red automatically when turned off.");
+    preview();
+    flag("Rainbow", rainbow_, "rainbow");
+    if (rainbow_) number("Rainbow speed", speed_, "rainbowSpeed", 25, 300, "%d %%");
+    else tint("Color", "swatch", hcPalette, swatch_, own_);
+    number("Intensity", opacity_, "opacity", 15, 100, "%d %%");
+    pick("Who", "target", targetLabels, target_);
 }
 
 static const i18n::Entry german[] = {
-    {"Custom hit flash colour on players and mobs.", "Eigene Trefferfarbe bei Spielern und Mobs."},
-    {"Changes the flash colour when players and mobs take damage and replaces hit-color resource packs "
-     "(defaults to Princess Pink) with full live colour, opacity, target filter and rainbow controls.",
-     "Ändert die Trefferfarbe bei Spielern und Mobs und ersetzt dein HitColor-Texture-Pack direkt im Client "
-     "(Standard: Princess Pink) mit Live-Farbwahl, Stärke, Ziel-Filter und Regenbogen."},
-    {"Applies to", "Gilt für"},
+    {"Your own color for hits.", "Eigene Farbe für Treffer."},
     {"All", "Alle"},
     {"Enemies only", "Nur Gegner"},
     {"Only me", "Nur ich"},
-    {"Princess Pink", "Princess Pink"},
     {"Facet Pink", "Facet-Rosa"},
     {"Intensity", "Stärke"},
-    {"Matches your HitColor resource pack out of the box (Princess Pink, 80 %). Restores vanilla red automatically when turned off.",
-     "Entspricht direkt deinem HitColor-Pack (Princess Pink, 80 %). Stellt beim Ausschalten automatisch Vanilla-Rot wieder her."},
+    {"Players and mobs flash in your own color when they take damage, as strong as you like.",
+     "Spieler und Mobs leuchten in deiner eigenen Farbe auf, wenn sie Schaden bekommen, so stark du willst."},
+    {"Who", "Wer"},
+    {"Strong pink", "Kräftiges Rosa"},
 };
 static const i18n::Table table(german);

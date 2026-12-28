@@ -1,9 +1,11 @@
 #include "DynamicLighting.hpp"
+#include "Scene.hpp"
 #include "core/Client.hpp"
 #include "core/Lang.hpp"
 #include "core/Log.hpp"
 #include "game/Equipment.hpp"
 #include "game/Game.hpp"
+#include "game/LightColor.hpp"
 #include "game/Memory.hpp"
 #include "sig/Sigs.hpp"
 #include "ui/Theme.hpp"
@@ -19,6 +21,16 @@ namespace {
 constexpr const char* paceNames[] = {"Smooth", "Balanced", "Saving"};
 // the least time between two moves of the light; each move lights the chunks around it anew
 constexpr ULONGLONG paceMs[] = {50, 150, 350};
+
+constexpr ULONGLONG fadeMs = 80;
+
+constexpr theme::Swatch tones[] = {
+    {"Warm", 0xFFA648}, {"Pink", 0xFF8FC0}, {"Purple", 0xB48CFF}, {"Soul fire", 0x5FD8E8},
+    {"Mint", 0x86F0BE}, {"Red", 0xFF5A4A}, {"White", 0xFFFFFF},
+};
+constexpr int toneCount = int(std::size(tones));
+
+unsigned toneOf(int picked, const theme::Own& own) { return picked < toneCount ? tones[picked].rgb : own.rgb(); }
 
 constexpr std::string_view typeNames[] = {
     "minecraft:air",            "minecraft:light_block_0",  "minecraft:light_block_1",  "minecraft:light_block_2",
@@ -81,12 +93,10 @@ bool usable(uintptr_t block, uintptr_t air, uintptr_t mine) {
 
 DynamicLighting::DynamicLighting()
     : Module("Dynamic Lighting",
-             "A torch, lantern or another glowing item in your hand lights up the blocks around you the way it would "
-             "once placed, and the light walks with you. Only on your screen: Facet sets an invisible light block "
-             "at your head in your own copy of the world, the server and other players see nothing.") {
-    present("Dynamic Lights", "Visual", "dynlight", "A torch in your hand lights up the world around you.");
-    warning_ = "Every step with a light lights the chunks around you anew, which can cost a little performance. "
-               "Costs nothing while you hold no light.";
+             "A torch, lantern or another glowing item in your hand lights up the blocks around you, and the light walks with "
+             "you. Only on your screen, others see nothing.") {
+    present("Dynamic Lights", "Visual", "dynlight", "The torch in your hand gives light.");
+    warning_ = "Can cost a little performance while you walk with a light. Costs nothing without one in your hand.";
     world::onTick([this](uintptr_t player) { tick(player); }, "Dynamic Lights tick");
 }
 
@@ -98,8 +108,14 @@ bool DynamicLighting::available() const {
 
 // The light is only ever touched on the game thread. Off, the next tick takes it back; at unload Facet waits for
 // that tick a moment, and without one (a paused game, a left world) the light stays in a copy that is going away.
+void DynamicLighting::onEnable() { sync(); }
+
+void DynamicLighting::mainChanged() { sync(); }
+
 void DynamicLighting::onDisable() {
+    lightcolor::set({});
     if (!client::unloading()) return;
+    lightcolor::finish(200);
     closing_.store(true, std::memory_order_release);
     for (int i = 0; i < 30 && lit_.load(std::memory_order_acquire); i++) Sleep(10);
 }
@@ -112,18 +128,19 @@ void DynamicLighting::readSettings() {
     srcTorches_ = setting("srcTorches", true);
     srcBlocks_ = setting("srcBlocks", true);
     srcDim_ = setting("srcDim", true);
+    fade_ = setting("fade", true);
+    toned_ = setting("toned", true);
+    tone_ = std::clamp(setting("tone", 0), 0, toneCount);
+    toneStrength_ = std::clamp(setting("toneStrength", 50), 10, 100);
+    glow_ = std::clamp(setting("glow", 100), 50, 130);
+    toneOwn_.load(settings(), settings().contains("toneCustom") ? "toneCustom" : "toneOwn");
+    sync();
 }
 
-void DynamicLighting::save() {
-    auto& s = settings();
-    s["ownLevel"] = ownLevel_.load();
-    s["level"] = level_.load();
-    s["pace"] = pace_.load();
-    s["offhand"] = offhand_.load();
-    s["srcTorches"] = srcTorches_.load();
-    s["srcBlocks"] = srcBlocks_.load();
-    s["srcDim"] = srcDim_.load();
-    saved();
+void DynamicLighting::sync() {
+    if (!active()) return lightcolor::set({});
+    const bool toned = toned_;
+    lightcolor::set({toned || glow_ != 100, toneOf(tone_, toneOwn_), toned ? float(toneStrength_) / 100.f : 0.f, float(glow_) / 100.f});
 }
 
 int DynamicLighting::wanted(uintptr_t player) {
@@ -177,6 +194,7 @@ void DynamicLighting::takeBack(uintptr_t player) {
 void DynamicLighting::tick(uintptr_t player) {
     bool on = active() && !closing_.load(std::memory_order_acquire);
     if (!on && !placed_.on) {
+        shown_ = 0;
         liveLight_.store(0, std::memory_order_relaxed);
         return;
     }
@@ -186,8 +204,16 @@ void DynamicLighting::tick(uintptr_t player) {
         placed_.on = false;
         lit_.store(false, std::memory_order_release);
     }
-    int lvl = on && player ? wanted(player) : 0;
-    liveLight_.store(lvl, std::memory_order_relaxed);
+    const int target = on && player ? wanted(player) : 0;
+    liveLight_.store(target, std::memory_order_relaxed);
+    const ULONGLONG now = GetTickCount64();
+    if (!on || !fade_.load(std::memory_order_relaxed)) {
+        shown_ = target;
+    } else if (shown_ != target && now - faded_ >= fadeMs) {
+        shown_ = lighttint::faded(shown_, target);
+        faded_ = now;
+    }
+    const int lvl = shown_;
     if (lvl <= 0 || !resolve(level)) {
         if (placed_.on) takeBack(player);
         return;
@@ -206,8 +232,7 @@ void DynamicLighting::tick(uintptr_t player) {
     uintptr_t light = lights_[size_t(lvl)];
     if (placed_.on && placed_.pos == head && placed_.light == light) return;
 
-    ULONGLONG now = GetTickCount64();
-    ULONGLONG gap = paceMs[std::clamp(pace_.load(std::memory_order_relaxed), 0, int(std::size(paceMs)) - 1)];
+    const ULONGLONG gap = placed_.light != light ? 0 : paceMs[std::clamp(pace_.load(std::memory_order_relaxed), 0, int(std::size(paceMs)) - 1)];
     if (now < failedUntil_ || (placed_.on && now - moved_ < gap)) return;
 
     // only air takes the light, and the light itself where it already is
@@ -249,105 +274,105 @@ void DynamicLighting::tick(uintptr_t player) {
     }
 }
 
+void DynamicLighting::preview() {
+    scene::Shot s;
+    s.night = true;
+    s.hand = scene::Hand::torch;
+    scene::Look mine;
+    if (srcTorches_) mine.torch = ownLevel_ ? 14.f : float(level_);
+    if (settable(lightcolor::available())) {
+        const ImVec4 own = scene::color(toneOf(tone_, toneOwn_)), plain = mine.flame;
+        const float most = std::max({own.x, own.y, own.z, 0.01f}), part = toned_ ? float(toneStrength_) / 100.f : 0.f;
+        mine.flame = {plain.x + (own.x / most - plain.x) * part, plain.y + (own.y / most - plain.y) * part,
+                      plain.z + (own.z / most - plain.z) * part, float(glow_) / 100.f};
+    }
+    scene::pair(s, mine);
+}
+
 void DynamicLighting::drawSettings() {
-    theme::hint("Under water and inside blocks the light stays off.");
+    preview();
+    theme::heading("Light in your hand");
+    flag("Each item as bright as when placed", ownLevel_, "ownLevel", "A torch gives 14, a lantern 15, a soul torch 10 and a redstone torch 7.");
+    if (!ownLevel_) number("Light level", level_, "level", 1, 15, "%d", "The same for every light you hold. 15 is as bright as glowstone.");
+    flag("Also from the offhand", offhand_, "offhand");
 
-    bool own = ownLevel_;
-    if (theme::toggleRow("Each item's own brightness", own)) {
-        ownLevel_ = !own;
-        save();
-    }
-    theme::tooltip("A torch gives 14, a lantern 15, a soul torch 10 and a redstone torch 7, like the blocks once placed.");
-    if (!ownLevel_) {
-        int lvl = level_;
-        if (theme::slider("Light level", &lvl, 1, 15, "%d")) {
-            level_ = lvl;
-            save();
-        }
-        theme::tooltip("One light level for every light you hold. 15 is the brightest, like glowstone.");
-    }
+    colorSettings();
 
-    theme::heading("Updates");
-    int pace = pace_;
-    if (theme::chips("dlPace", paceNames, pace)) {
-        pace_ = pace;
-        save();
-    }
-    theme::tooltip("Each step into a new block lights the chunks around you anew. Smooth follows every step, Saving "
-                   "waits longest between them and costs the least.");
+    theme::heading("Which items");
+    flag("Torches and lanterns", srcTorches_, "srcTorches", "Torch, copper torch, lantern, campfire and end rod.");
+    flag("Glowing blocks and lava", srcBlocks_, "srcBlocks",
+         "Glowstone, sea lantern, shroomlight, froglights, lava bucket, jack o'lantern, beacon, conduit and glow berries.");
+    flag("Soul lights and dim items", srcDim_, "srcDim",
+         "Soul torch, soul lantern, soul campfire, crying obsidian, blaze rod, redstone torch, glow lichen, enchanting table, ender chest, "
+         "sculk catalyst, amethyst cluster and magma.");
 
-    bool oh = offhand_;
-    if (theme::toggleRow("Also from the offhand", oh)) {
-        offhand_ = !oh;
-        save();
-    }
-    theme::tooltip("A torch or lantern in your offhand gives light too.");
-
-    theme::heading("Light sources");
-    auto flag = [&](const char* label, const char* tip, std::atomic<bool>& v) {
-        bool on = v;
-        if (theme::toggleRow(label, on)) {
-            v = !on;
-            save();
-        }
-        theme::tooltip(tip);
-    };
-    flag("Torches & lanterns", "Torch, copper torch, lantern, campfire and end rod.", srcTorches_);
-    flag("Glow blocks & lava", "Glowstone, sea lantern, shroomlight, froglights, lava bucket, jack o'lantern, beacon, "
-                               "conduit and glow berries.", srcBlocks_);
-    flag("Soul & dim items", "Soul torch, soul lantern, soul campfire, crying obsidian, blaze rod, redstone torch, "
-                             "glow lichen, enchanting table, ender chest, sculk catalyst, amethyst cluster and magma.",
-         srcDim_);
-
-    int lvl = liveLight_.load(std::memory_order_relaxed);
+    const theme::Aside more("More");
+    pick("How often it follows you", "pace", paceNames, pace_);
+    theme::tooltip("Every step into a new block lights the chunks around you anew. Saving costs the least.");
+    flag("Fade in and out", fade_, "fade", "The light grows and goes in short steps when you change items.");
+    const int held = liveLight_.load(std::memory_order_relaxed);
     char text[32]{};
-    std::snprintf(text, sizeof(text), "%d / 15", lvl);
-    theme::stat("Held light level", text, lvl > 0 ? theme::accent2(1.f) : 0);
+    std::snprintf(text, sizeof(text), "%d / 15", held);
+    theme::live("Held light level", text, held > 0 ? theme::accent2(1.f) : 0);
+}
+
+void DynamicLighting::colorSettings() {
+    theme::heading("Color of all lights");
+    if (!settable(lightcolor::available())) return theme::hint("Not available on this Minecraft version.");
+    theme::hint("For all torches, lamps and lava in the world. Daylight stays as it is. Not in Vibrant Visuals.");
+    flag("Light in your own color", toned_, "toned");
+    if (toned_) {
+        tint(nullptr, "tone", tones, tone_, toneOwn_);
+        number("Strength", toneStrength_, "toneStrength", 10, 100, "%d %%");
+    }
+    number("Brightness", glow_, "glow", 50, 130, "%d %%");
 }
 
 static const i18n::Entry german[] = {
-    {"A torch in your hand lights up the world around you.", "Eine Fackel in deiner Hand erhellt die Welt um dich."},
-    {"A torch, lantern or another glowing item in your hand lights up the blocks around you the way it would "
-     "once placed, and the light walks with you. Only on your screen: Facet sets an invisible light block "
-     "at your head in your own copy of the world, the server and other players see nothing.",
-     "Eine Fackel, Laterne oder ein anderes leuchtendes Item in deiner Hand erhellt die Blöcke um dich wie "
-     "hingestellt, und das Licht läuft mit dir mit. Nur auf deinem Bildschirm: Facet setzt einen unsichtbaren "
-     "Lichtblock an deinen Kopf in deiner eigenen Kopie der Welt, der Server und andere Spieler sehen nichts."},
-    {"Every step with a light lights the chunks around you anew, which can cost a little performance. "
-     "Costs nothing while you hold no light.",
-     "Jeder Schritt mit einem Licht beleuchtet die Chunks um dich neu, das kann die Performance leicht "
-     "beeinflussen. Ohne Licht in der Hand kostet es nichts."},
-    {"Under water and inside blocks the light stays off.", "Unter Wasser und in Blöcken bleibt das Licht aus."},
-    {"Each item's own brightness", "Eigene Helligkeit jedes Items"},
-    {"A torch gives 14, a lantern 15, a soul torch 10 and a redstone torch 7, like the blocks once placed.",
-     "Eine Fackel gibt 14, eine Laterne 15, eine Seelenfackel 10 und eine Redstone-Fackel 7, wie die "
-     "hingestellten Blöcke."},
+    {"Fade in and out", "Ein- und ausblenden"},
+    {"Warm", "Warm"},
+    {"Soul fire", "Seelenfeuer"},
+    {"The torch in your hand gives light.", "Die Fackel in der Hand macht Licht."},
     {"Light level", "Lichtstufe"},
-    {"One light level for every light you hold. 15 is the brightest, like glowstone.",
-     "Eine Lichtstufe für jedes Licht, das du hältst. 15 ist am hellsten, wie Glowstone."},
-    {"Updates", "Aktualisierung"},
     {"Smooth", "Weich"},
     {"Balanced", "Ausgewogen"},
     {"Saving", "Sparsam"},
-    {"Each step into a new block lights the chunks around you anew. Smooth follows every step, Saving "
-     "waits longest between them and costs the least.",
-     "Jeder Schritt in einen neuen Block beleuchtet die Chunks um dich neu. Weich folgt jedem Schritt, Sparsam "
-     "wartet am längsten dazwischen und kostet am wenigsten."},
     {"Also from the offhand", "Auch aus der Offhand"},
-    {"A torch or lantern in your offhand gives light too.", "Auch eine Fackel oder Laterne in der Offhand leuchtet."},
-    {"Light sources", "Lichtquellen"},
-    {"Torches & lanterns", "Fackeln & Laternen"},
     {"Torch, copper torch, lantern, campfire and end rod.", "Fackel, Kupferfackel, Laterne, Lagerfeuer und Endstab."},
-    {"Glow blocks & lava", "Leuchtblöcke & Lava"},
     {"Glowstone, sea lantern, shroomlight, froglights, lava bucket, jack o'lantern, beacon, "
      "conduit and glow berries.",
      "Glowstone, Seelaterne, Pilzlicht, Froschlichter, Lavaeimer, Kürbislaterne, Leuchtfeuer, Aquisitor und "
      "Leuchtbeeren."},
-    {"Soul & dim items", "Seelen- & schwache Quellen"},
     {"Soul torch, soul lantern, soul campfire, crying obsidian, blaze rod, redstone torch, "
      "glow lichen, enchanting table, ender chest, sculk catalyst, amethyst cluster and magma.",
      "Seelenfackel, Seelenlaterne, Seelenlagerfeuer, weinender Obsidian, Lohenrute, Redstone-Fackel, "
      "Leuchtflechte, Zaubertisch, Endertruhe, Sculk-Katalysator, Amethysthaufen und Magma."},
     {"Held light level", "Aktuelle Lichtstufe"},
+    {"A torch, lantern or another glowing item in your hand lights up the blocks around you, and the light walks with you. "
+     "Only on your screen, others see nothing.",
+     "Eine Fackel, Laterne oder ein anderes leuchtendes Item in deiner Hand erhellt die Blöcke um dich, und das Licht läuft "
+     "mit. Nur auf deinem Bildschirm, andere sehen nichts."},
+    {"Can cost a little performance while you walk with a light. Costs nothing without one in your hand.",
+     "Kann beim Laufen mit einem Licht etwas Leistung kosten. Ohne Licht in der Hand kostet es nichts."},
+    {"Light in your hand", "Licht in der Hand"},
+    {"Each item as bright as when placed", "Jedes Item so hell wie hingestellt"},
+    {"A torch gives 14, a lantern 15, a soul torch 10 and a redstone torch 7.",
+     "Eine Fackel gibt 14, eine Laterne 15, eine Seelenfackel 10 und eine Redstone-Fackel 7."},
+    {"The same for every light you hold. 15 is as bright as glowstone.",
+     "Gilt für jedes Licht, das du hältst. 15 ist so hell wie Glowstone."},
+    {"The light grows and goes in short steps when you change items.",
+     "Das Licht wird in kurzen Schritten heller und dunkler, wenn du das Item wechselst."},
+    {"How often it follows you", "Wie oft es dir folgt"},
+    {"Every step into a new block lights the chunks around you anew. Saving costs the least.",
+     "Jeder Schritt in einen neuen Block beleuchtet die Chunks um dich neu. Sparsam kostet am wenigsten."},
+    {"Color of all lights", "Farbe aller Lichter"},
+    {"For all torches, lamps and lava in the world. Daylight stays as it is. Not in Vibrant Visuals.",
+     "Für alle Fackeln, Lampen und Lava in der Welt. Tageslicht bleibt, wie es ist. Nicht in Vibrant Visuals."},
+    {"Light in your own color", "Licht in eigener Farbe"},
+    {"Brightness", "Helligkeit"},
+    {"Which items", "Welche Items"},
+    {"Torches and lanterns", "Fackeln und Laternen"},
+    {"Glowing blocks and lava", "Leuchtblöcke und Lava"},
+    {"Soul lights and dim items", "Seelenlichter und schwache Quellen"},
 };
 static const i18n::Table table(german);

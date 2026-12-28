@@ -20,7 +20,7 @@ private:
     void tick(uintptr_t player);
 
     std::atomic<int> percent_{65}, crossbowPercent_{65};
-    std::atomic<bool> separate_{false};
+    std::atomic<bool> separate_{false}, trident_{false};
     std::atomic<bool> onlyWhileDrawing_{true};
     std::atomic<bool> holdingBow_{false};
 };

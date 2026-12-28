@@ -1,4 +1,5 @@
 #include "Ping.hpp"
+#include "core/Client.hpp"
 #include "core/Lang.hpp"
 #include "hook/Net.hpp"
 #include "ui/Readout.hpp"
@@ -13,7 +14,7 @@
 
 namespace {
 
-constexpr const char* colors[] = {"White", "Accent", "By ping", "Custom"};
+constexpr const char* colors[] = {"Normal", "Accent", "By ping", "Custom"};
 std::atomic<bool> hooked{true};
 
 std::string tenths(float v) { return v < 0.f ? "-" : std::format("{:.1f}", std::min(v, 99.9f)); }
@@ -22,16 +23,17 @@ std::string tenths(float v) { return v < 0.f ? "-" : std::format("{:.1f}", std::
 
 PingDisplay::PingDisplay()
     : Module("Ping",
-             "Shows your ping to the server: how long a message takes there and back, and if you like how much it "
-             "wobbles, how many packets get lost and a graph of the last two minutes. Facet reads it from the game's own "
-             "traffic with the server, so it sends nothing and holds nothing back. A world on your own PC has no ping.") {
-    present("Ping", "HUD", "ping", "Your round trip to the server, jitter and packet loss.");
-    hud::add({this, &place_, [this](float k) { return measure(k); }, [this](ImVec2 size) { return spot(size); },
-              [this](ImDrawList* d, ImVec2 at, float k, float alpha) { paint(d, at, k, alpha, measure(k)); }});
+             "Your ping to the server, timed from Minecraft's own connection checks, so Facet sends nothing. If you like with "
+             "jitter, packet loss and a graph.") {
+    present("Ping", "HUD", "ping", "Response time, jitter, packet loss.");
+    readout::enlist(readout::PingSlot, {this, &place_, &layout_, [this](const readout::Sheet& s) { return measure(s); },
+                                        [this](ImDrawList* d, const readout::Sheet& s, ImVec2 at, ImVec2 size, float alpha, bool) {
+                                            if (!client::inGame()) example();
+                                            paint(d, s, at, size, alpha);
+                                        }});
 }
 
 void PingDisplay::readSettings() {
-    style_ = std::clamp(setting("style", 0), 0, int(std::size(readout::styles)) - 1);
     color_ = std::clamp(setting("color", 2), 0, int(std::size(colors)) - 1);
     own_.load(settings(), "colorCustom");
     good_ = std::clamp(setting("good", 60), 10, 300);
@@ -42,8 +44,8 @@ void PingDisplay::readSettings() {
     graph_ = setting("graph", false);
     flash_ = setting("flash", true);
     flashMs_ = std::clamp(setting("flashMs", 600), 40, 1500);
-    place_.load(settings());
-    layout_.load(settings());
+    graphAt_ = std::clamp(setting("graphAt", -1), -1, int(std::size(readout::graphSpots)) - 1);
+    readout::load(settings(), place_, layout_);
 }
 
 // grey only once the game's socket calls were tried and could not be reached
@@ -57,7 +59,7 @@ void PingDisplay::onEnable() {
 
 void PingDisplay::onDisable() {
     net::stop();
-    readout::took(readout::PingSlot, 0.f);
+    readout::hide(readout::PingSlot);
 }
 
 ImU32 PingDisplay::colorOf(int ms) const {
@@ -67,27 +69,32 @@ ImU32 PingDisplay::colorOf(int ms) const {
     return ms <= good_ ? theme::good(1.f) : ms <= good_ * 2 ? theme::amber(1.f) : theme::bad(1.f);
 }
 
-ImVec2 PingDisplay::measure(float k) const {
+int PingDisplay::graphSpot(const readout::Sheet& s) const {
+    const int picked = graphAt_;
+    return picked >= 0 ? picked : s.boxed ? readout::Behind : readout::Under;
+}
+
+ImVec2 PingDisplay::measure(const readout::Sheet& s) const {
     auto& parts = readout::beginParts({{"", "0000"}, {"ms", "", false}});
     if (jitter_) parts.insert(parts.end(), {{"±", "", false, 0, true}, {"", "00.0"}, {"ms", "", false}});
     if (loss_) parts.insert(parts.end(), {{i18n::tr("loss"), "", false, 0, true}, {"", "00.0"}, {"%", "", false}});
-    ImVec2 size = readout::rowSize(k, layout_, label_ ? "Ping" : "", parts, place_.numberMul(), place_.textMul());
-    if (graph_) {
-        // two pixels a column at least
-        readout::Metrics m = readout::metrics(k, place_.numberMul(), place_.textMul());
-        size.x = std::max(size.x, std::round(float(ping::historySize) * 2.f * std::max(1.f, std::round(k)) + m.padX * 2.f + m.edge));
-        size.y += std::round(20.f * k);
-    }
+    ImVec2 size = readout::rowSize(s, label_ ? layout_.name("Ping") : "", parts);
+    if (graph_) size.x = std::max(size.x, std::round(float(ping::historySize) * 2.f * std::max(1.f, std::round(s.k))));
+    if (graph_ && graphSpot(s) == readout::Under) size.y += readout::graphHeight(s);
     return size;
 }
 
-ImVec2 PingDisplay::spot(ImVec2) const { return readout::corner(readout::PingSlot); }
+// the launcher talks to no server: a good connection with a small jump in it
+void PingDisplay::example() {
+    ms_ = 24;
+    jitterMs_ = 1.8f;
+    lossPct_ = 0.f;
+    for (size_t i = 0; i < std::size(history_); i++) history_[i] = i % 31 == 20 ? 41.f : 24.f + 2.f * std::sin(float(i) * 1.3f);
+}
 
-void PingDisplay::paint(ImDrawList* d, ImVec2 at, float k, float alpha, ImVec2 size) {
-    auto style = readout::Style(style_.load());
-    bool right = readout::onRight(at, size);
-    readout::back(d, at, {at.x + size.x, at.y + size.y}, k, alpha, style, right, flash_ ? lit_ : 0.f, place_.numberMul(),
-                  place_.textMul());
+void PingDisplay::paint(ImDrawList* d, const readout::Sheet& s, ImVec2 at, ImVec2 size, float alpha) const {
+    const look::Box box = readout::plate(d, s, readout::PingSlot, at, size, alpha, flash_ ? lit_ : 0.f);
+    if (graph_) curve(d, s, box, alpha);
     bool byPing = color_ == 2;
     auto& parts = readout::beginParts();
     parts.insert(parts.end(), {{ms_ >= 0 ? std::to_string(std::min(ms_, 9999)) : "-", "0000", true, colorOf(ms_)}, {"ms", "", false}});
@@ -103,41 +110,24 @@ void PingDisplay::paint(ImDrawList* d, ImVec2 at, float k, float alpha, ImVec2 s
         if (color_ == 3) c = theme::rgba(own_.rgb(), 1.f);
         parts.insert(parts.end(), {{i18n::tr("loss"), "", false, 0, true}, {tenths(lossPct_), "00.0", true, c}, {"%", "", false}});
     }
-    readout::row(d, at, size.x, k, alpha, style, right, layout_, label_ ? "Ping" : "", parts, place_.numberMul(),
-                 place_.textMul());
-    if (graph_) graph(d, at, size, k, alpha, right);
+    readout::row(d, s, at, size, alpha, label_ ? layout_.name("Ping") : "", parts);
 }
 
-// one column per connection check, a gap where no answer came
-void PingDisplay::graph(ImDrawList* d, ImVec2 at, ImVec2 size, float k, float alpha, bool right) {
-    readout::Metrics m = readout::metrics(k, place_.numberMul(), place_.textMul());
-    float h = std::round(20.f * k) - m.gap, line = std::max(1.f, std::round(k));
-    float x0 = at.x + m.padX + (right ? 0.f : m.edge), x1 = at.x + size.x - m.padX - (right ? m.edge : 0.f);
-    float bottom = at.y + size.y - m.gap;
-    d->AddRectFilled({x0, bottom - 1.f}, {x1, bottom}, theme::line(alpha));
+void PingDisplay::curve(ImDrawList* d, const readout::Sheet& s, const look::Box& box, float alpha) const {
     std::vector<float> known;
     for (float v : history_)
         if (v >= 0.f) known.push_back(v);
     if (known.empty()) return;
     std::nth_element(known.begin(), known.begin() + std::ptrdiff_t(known.size() / 2), known.end());
-    float median = known[known.size() / 2];
-    float top = std::max({20.f, median * 2.f, *std::max_element(known.begin(), known.end()) * 1.1f});
-    float col = (x1 - x0) / float(ping::historySize);
-    for (size_t i = 0; i < ping::historySize; i++) {
-        float v = history_[i];
-        if (v < 0.f) continue;
-        float a = std::round(x0 + float(i) * col), b = std::max(a + line, std::round(x0 + float(i + 1) * col));
-        float bar = std::max(line, std::round(std::min(1.f, v / top) * h));
-        bool spike = v > median * 1.5f && v - median > 15.f;
-        ImU32 ink = color_ == 2 ? colorOf(int(std::lround(v))) : color_ == 3 ? theme::rgba(own_.rgb(), alpha) : theme::accent(alpha);
-        if (color_ == 2) ink = (ink & ~IM_COL32_A_MASK) | (ImU32(255.f * alpha) << IM_COL32_A_SHIFT);
-        if (spike) {
-            d->AddRectFilled({a, bottom - bar}, {b, bottom}, theme::bad(alpha));
-            continue;
-        }
-        d->AddRectFilled({a, bottom - bar}, {b, bottom}, (ink & ~IM_COL32_A_MASK) | (ImU32(76.f * alpha) << IM_COL32_A_SHIFT));
-        d->AddRectFilled({a, bottom - bar}, {b, bottom - bar + line}, ink);
+    const float median = known[known.size() / 2];
+    const float top = std::max({20.f, median * 2.f, *std::max_element(known.begin(), known.end()) * 1.1f});
+    auto& bars = readout::beginBars();
+    for (float v : history_) {
+        const bool spike = v > median * 1.5f && v - median > 15.f;
+        const ImU32 ink = color_ == 2 ? colorOf(int(std::lround(v))) : color_ == 3 ? theme::rgba(own_.rgb(), 1.f) : theme::accent(1.f);
+        bars.push_back({v < 0.f ? -1.f : std::min(1.f, v / top), spike ? theme::bad(1.f) : ink, spike});
     }
+    readout::graph(d, s, box, alpha, graphSpot(s), bars);
 }
 
 // Without a server (a local world, the game's menus) there is nothing to show, so Ping asks for no frames then.
@@ -170,7 +160,7 @@ void PingDisplay::read() {
 
 void PingDisplay::onFrame(ImDrawList* draw) {
     if (!place_.visible()) {
-        readout::took(readout::PingSlot, 0.f);
+        readout::hide(readout::PingSlot);
         return;
     }
     if (lit_ > 0.f) lit_ = std::max(0.f, lit_ - ImGui::GetIO().DeltaTime * 1000.f / float(flashMs_));
@@ -180,147 +170,86 @@ void PingDisplay::onFrame(ImDrawList* draw) {
         read();
     }
     if (ms_ < 0 && !always_) {
-        readout::took(readout::PingSlot, 0.f);
+        readout::hide(readout::PingSlot);
         return;
     }
-    float k = place_.scale();
-    ImVec2 size = measure(k);
-    int from = draw->VtxBuffer.Size;
-    paint(draw, place_.at(size, spot(size)), k, 1.f, size);
-    hud::dim(draw, from, place_.opacity);
-    readout::took(readout::PingSlot, place_.moved() ? 0.f : size.y);
+    readout::show(readout::PingSlot, draw);
+}
+
+void PingDisplay::drawText() {
+    theme::heading("Text");
+    if (layout_.alignRow(settings(), place_)) saved();
+    ink("Number color", "color", colors, color_, own_);
+    if (color_ == 2) number("Green up to", good_, "good", 10, 300, "%d ms", "Yellow up to twice as much, red above.", &place_);
+    if (layout_.unitRow(settings(), {{"ms", true}})) saved();
+    flag("Name", label_, "label");
+    if (label_ && layout_.nameRows(settings(), place_.face(), "Ping")) saved();
 }
 
 void PingDisplay::drawSettings() {
-    auto toggle = [&](const char* label, std::atomic<bool>& v, const char* key) {
-        bool on = v;
-        if (!theme::toggleRow(label, on)) return;
-        v = !on;
-        settings()[key] = !on;
-        saved();
-    };
-    auto pick = [&](const char* id, std::span<const char* const> labels, std::atomic<int>& v, const char* key) {
-        int picked = v;
-        if (!theme::chips(id, labels, picked)) return;
-        v = picked;
-        settings()[key] = picked;
-        saved();
-    };
-    if (!net::stats().online && !always_) {
-        theme::hint("Singleplayer: hidden because there is no server ping. Turn on \"Also without a server\" or join a "
-                    "server to see it in the game.");
-    }
-    hud::settings(place_);
+    const ping::Stats s = net::stats();
     theme::heading("Show");
-    toggle("Ping label", label_, "label");
-    toggle("Jitter", jitter_, "jitter");
-    theme::hint("How much the round trip wobbles from one moment to the next. A steady ping with low jitter feels "
-                "better than a lower one that jumps.");
-    toggle("Packet loss", loss_, "loss");
-    theme::hint("The share of the server's packets that never arrived over the last ten seconds, read from their own "
-                "numbers. Where those are encrypted, the share of the last checks without an answer.");
-    toggle("Ping graph", graph_, "graph");
-    theme::hint("The last two minutes, one column per check. A jump sticks out in red, a gap is a check without an "
-                "answer.");
-    toggle("Also without a server", always_, "always");
-    theme::hint("Off, the display goes away in a world on your own PC and in the menus, where there is no ping.");
-
-    theme::heading("Measure");
-    theme::hint("Minecraft checks its connection to the server about every two and a half seconds, and the server answers "
-                "at once. Facet times that answer: your real way there and back, without waiting for the server's tick.");
-    ping::Stats s = net::stats();
-    if (s.online) {
-        theme::stat("Ping", s.rtt >= 0.f ? std::format("{:.1f} ms", s.rtt) : "-");
-        theme::stat("Jitter", s.jitter >= 0.f ? std::format("{:.1f} ms", s.jitter) : "-");
-        theme::stat("Packet loss", s.loss >= 0.f ? std::format("{:.1f} %", s.loss) : "-");
-    }
-
-    theme::heading("Look");
-    pick("style", readout::styles, style_, "style");
-    int picked = color_;
-    if (theme::ownChips("color", colors, picked, own_)) {
-        color_ = picked;
-        settings()["color"] = picked;
-        if (picked == int(std::size(colors)) - 1) own_.store(settings(), "colorCustom");
-        saved();
-    }
-    if (color_ == 2) {
-        int good = good_;
-        if (hud::slider(place_, "Green up to", &good, 10, 300, i18n::tr("%d ms"))) {
-            good_ = good;
-            settings()["good"] = good;
+    flag("Jitter", jitter_, "jitter", "How much the ping changes from check to check. A steady ping feels better than a lower one that jumps.");
+    flag("Packet loss", loss_, "loss", "How many of the server's packets never arrived in the last ten seconds.");
+    flag("Ping graph", graph_, "graph", "The last two minutes. A jump is red, a gap is a check without an answer.");
+    if (graph_) {
+        int spot = graphAt_ >= 0 ? graphAt_.load() : int(place_.face().rows ? readout::Behind : readout::Under);
+        theme::gap();
+        if (theme::chips("graphAt", readout::graphSpots, spot)) {
+            graphAt_ = spot;
+            settings()["graphAt"] = spot;
             saved();
         }
-        theme::hint("Green up to this ping, amber up to twice as much, red above. Jitter is green up to 5 ms and red "
-                    "from 15, packet loss green up to 0.5 % and red from 2 %.");
+        theme::gap();
     }
-    toggle("Flash on a jump", flash_, "flash");
-    int fade = flashMs_;
-    if (flash_ && hud::slider(place_, "Flash duration", &fade, 40, 1500, "%d ms")) {
-        flashMs_ = fade;
-        settings()["flashMs"] = fade;
-        saved();
-    }
-    theme::hint("The edge lights up when the ping jumps by 20 ms or half of it at once.");
+    flag("Flash on a jump", flash_, "flash", "When the ping jumps by 20 ms or by half of it.");
+    flag("Also without a server", always_, "always");
+    if (!s.online && !always_) theme::hint("Shows once you are on a server. A world on your own PC has no ping.");
+    if (!s.online) return;
+    theme::heading("Right now");
+    theme::stat("Ping", s.rtt >= 0.f ? std::format("{:.1f} ms", s.rtt) : "-");
+    theme::stat("Jitter", s.jitter >= 0.f ? std::format("{:.1f} ms", s.jitter) : "-");
+    theme::stat("Packet loss", s.loss >= 0.f ? std::format("{:.1f} %", s.loss) : "-");
+    theme::hint("Minecraft checks its connection about every two and a half seconds, and Facet times the answer.");
+}
 
-    theme::heading("Layout");
-    if (layout_.settings(settings(), label_, true)) saved();
+void PingDisplay::drawRare() {
+    if (flash_) number("Flash duration", flashMs_, "flashMs", 40, 1500, "%d ms", nullptr, &place_);
+    if (layout_.smallRow(settings())) saved();
 }
 
 static const i18n::Entry german[] = {
     {"Flash duration", "Leuchtdauer"},
-    {"Layout", "Anordnung"},
-    {"Your round trip to the server, jitter and packet loss.", "Deine Antwortzeit zum Server, Jitter und Paketverlust."},
-    {"Shows your ping to the server: how long a message takes there and back, and if you like how much it "
-     "wobbles, how many packets get lost and a graph of the last two minutes. Facet reads it from the game's own "
-     "traffic with the server, so it sends nothing and holds nothing back. A world on your own PC has no ping.",
-     "Zeigt deinen Ping zum Server: wie lange eine Nachricht hin und zurück braucht, und auf Wunsch, wie stark er "
-     "schwankt, wie viele Pakete verloren gehen und eine Kurve der letzten zwei Minuten. Facet liest ihn aus dem Verkehr, "
-     "den das Spiel sowieso mit dem Server hat, schickt also nichts und hält nichts zurück. Eine Welt auf deinem "
-     "eigenen PC hat keinen Ping."},
+    {"Response time, jitter, packet loss.", "Antwortzeit, Jitter, Paketverlust."},
     {"loss", "Verlust"},
     {"Show", "Anzeigen"},
-    {"Ping label", "Ping-Beschriftung"},
     {"Jitter", "Jitter"},
-    {"How much the round trip wobbles from one moment to the next. A steady ping with low jitter feels "
-     "better than a lower one that jumps.",
-     "Wie stark die Antwortzeit von einem Moment zum nächsten schwankt. Ein ruhiger Ping mit wenig Jitter fühlt sich "
-     "besser an als ein niedrigerer, der springt."},
     {"Packet loss", "Paketverlust"},
-    {"The share of the server's packets that never arrived over the last ten seconds, read from their own "
-     "numbers. Where those are encrypted, the share of the last checks without an answer.",
-     "Der Anteil der Pakete vom Server, die in den letzten zehn Sekunden nie ankamen, abgelesen an ihren eigenen "
-     "Nummern. Sind die verschlüsselt, der Anteil der letzten Prüfungen ohne Antwort."},
     {"Ping graph", "Ping-Kurve"},
-    {"The last two minutes, one column per check. A jump sticks out in red, a gap is a check without an "
-     "answer.",
-     "Die letzten zwei Minuten, eine Säule pro Prüfung. Ein Sprung sticht rot heraus, eine Lücke ist eine Prüfung "
-     "ohne Antwort."},
     {"Also without a server", "Auch ohne Server"},
-    {"Singleplayer: hidden because there is no server ping. Turn on \"Also without a server\" or join a "
-     "server to see it in the game.",
-     "Im Einzelspieler ausgeblendet (kein Server-Ping). Schalte „Auch ohne Server“ ein oder tritt einem Server bei."},
-    {"Off, the display goes away in a world on your own PC and in the menus, where there is no ping.",
-     "Aus, verschwindet die Anzeige in einer Welt auf deinem eigenen PC und in den Menüs, wo es keinen Ping gibt."},
-    {"Measure", "Messung"},
-    {"Minecraft checks its connection to the server about every two and a half seconds, and the server answers "
-     "at once. Facet times that answer: your real way there and back, without waiting for the server's tick.",
-     "Minecraft prüft seine Verbindung zum Server etwa alle zweieinhalb Sekunden, und der Server antwortet sofort. "
-     "Facet stoppt die Zeit bis zur Antwort: dein echter Weg hin und zurück, ohne auf den Tick des Servers zu warten."},
-    {"Look", "Aussehen"},
-    {"Bar", "Balken"},
-    {"Text only", "Nur Text"},
-    {"White", "Weiß"},
-    {"Accent", "Akzent"},
+    {"Number color", "Zahlenfarbe"},
+    {"Accent", "Akzentfarbe"},
     {"By ping", "Nach Ping"},
     {"Green up to", "Grün bis"},
     {"%d ms", "%d ms"},
-    {"Green up to this ping, amber up to twice as much, red above. Jitter is green up to 5 ms and red "
-     "from 15, packet loss green up to 0.5 % and red from 2 %.",
-     "Grün bis zu diesem Ping, gelb bis zum Doppelten, darüber rot. Jitter ist bis 5 ms grün und ab 15 rot, "
-     "Paketverlust bis 0,5 % grün und ab 2 % rot."},
     {"Flash on a jump", "Aufleuchten bei einem Sprung"},
-    {"The edge lights up when the ping jumps by 20 ms or half of it at once.",
-     "Die Kante leuchtet auf, wenn der Ping auf einmal um 20 ms oder die Hälfte springt."},
+    {"Your ping to the server, timed from Minecraft's own connection checks, so Facet sends nothing. If you like with jitter, "
+     "packet loss and a graph.",
+     "Dein Ping zum Server, gemessen an den Verbindungsprüfungen, die Minecraft selbst macht. Facet sendet dafür nichts. Auf "
+     "Wunsch mit Jitter, Paketverlust und einer Kurve."},
+    {"Shows once you are on a server. A world on your own PC has no ping.",
+     "Erscheint, sobald du auf einem Server bist. Eine Welt auf deinem eigenen PC hat keinen Ping."},
+    {"How much the ping changes from check to check. A steady ping feels better than a lower one that jumps.",
+     "Wie stark der Ping von Prüfung zu Prüfung schwankt. Ein ruhiger Ping fühlt sich besser an als ein niedrigerer, der "
+     "springt."},
+    {"How many of the server's packets never arrived in the last ten seconds.",
+     "Wie viele Pakete vom Server in den letzten zehn Sekunden nie ankamen."},
+    {"The last two minutes. A jump is red, a gap is a check without an answer.",
+     "Die letzten zwei Minuten. Ein Sprung ist rot, eine Lücke ist eine Prüfung ohne Antwort."},
+    {"When the ping jumps by 20 ms or by half of it.", "Wenn der Ping um 20 ms oder um die Hälfte springt."},
+    {"Right now", "Gerade jetzt"},
+    {"Minecraft checks its connection about every two and a half seconds, and Facet times the answer.",
+     "Minecraft prüft seine Verbindung etwa alle zweieinhalb Sekunden, und Facet stoppt die Zeit bis zur Antwort."},
+    {"Yellow up to twice as much, red above.", "Gelb bis zum Doppelten, darüber rot."},
 };
 static const i18n::Table table(german);

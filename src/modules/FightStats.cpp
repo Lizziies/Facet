@@ -1,6 +1,7 @@
 #include "FightStats.hpp"
 #include "ItemGlow.hpp"
 #include "ItemIcons.hpp"
+#include "Scene.hpp"
 #include "core/Client.hpp"
 #include "core/Config.hpp"
 #include "core/Lang.hpp"
@@ -16,7 +17,6 @@
 #include "ui/Ui.hpp"
 
 #include <algorithm>
-#include <cfloat>
 #include <cmath>
 #include <ctime>
 #include <string>
@@ -53,6 +53,8 @@ int kindOf(uintptr_t item) {
 }
 
 constexpr const char* places[] = {"Top", "Middle", "Bottom"};
+constexpr const char* columnCounts[] = {"2", "3", "4", "6"};
+constexpr int columnsOf[] = {2, 3, 4, 6};
 constexpr const char* headlines[] = {"Plain", "Verdict"};
 constexpr const char* bestsFrom[] = {"This session", "All time"};
 constexpr size_t kept = 20;
@@ -91,48 +93,172 @@ std::string ago(long long when) {
 
 const char* verdict(const FightStats::Recap& r) {
     if (r.dealt < 0) return "Fight over";
-    if (r.dealt > 0 && r.pops() == 0) return "Flawless";
+    if (r.dealt > 0 && r.pops() == 0) return "No totem lost";
     if (r.dealt > r.pops()) return "You won the pops";
     if (r.dealt < r.pops()) return "They won the pops";
     return r.dealt > 0 ? "Even pops" : "Fight over";
-}
-
-ImVec2 textSize(ImFont* f, float size, const std::string& t) { return f->CalcTextSizeA(size, FLT_MAX, 0.f, t.c_str()); }
-
-void textAt(ImDrawList* d, ImFont* f, float size, ImVec2 p, ImU32 c, const std::string& t) {
-    d->AddText(f, size, {std::round(p.x), std::round(p.y)}, c, t.c_str());
 }
 
 struct Cell {
     std::string value;
     const char* label;
     bool beat;
-    // counted up from 0 while the card comes in; -1 for values that are not counts
     int number = -1;
-    float w = 0.f;
 };
 
-// what the card holds and how large it is, worked out once for measuring and drawing
+struct Types {
+    look::Type title, time, value, label, count;
+};
+
 struct Card {
-    float k = 1.f, numMul = 1.f, textMul = 1.f, pad = 0.f, header = 0.f, cellH = 0.f, itemsH = 0.f, icon = 0.f;
-    float w = 0.f, h = 0.f;
+    float k = 1.f, pad = 0.f, header = 0.f, cellW = 0.f, cellH = 0.f, itemH = 0.f, icon = 0.f;
+    int columns = 3, itemRows = 0;
+    ImVec2 size{};
     std::string title, time;
     std::vector<Cell> cells;
     std::vector<std::pair<int, std::string>> items;
 };
 
+FightStats::Recap example() {
+    FightStats::Recap r;
+    r.seconds = 84.f;
+    r.hits = 23;
+    r.crystals = 31;
+    r.used = {2, 28, 3, 9, 12, 1, 2, 0, 16};
+    r.topCps = 14;
+    r.ping = client::inGame() && net::ping() >= 0 ? net::ping() : 24;
+    r.dealt = 3;
+    return r;
+}
+
+FightStats::Recap beaten() {
+    FightStats::Recap r = example();
+    r.hits--;
+    return r;
+}
+
+float tall(const look::Type& t) { return t.base - t.top; }
+
+Types typesOf(const hud::Place& place, float k) {
+    const look::Look& l = place.face();
+    const float num = k * place.numberMul(), text = k * place.textMul();
+    return {look::title(l, 15.f * text), look::figures(l, 14.f * num), look::figures(l, 20.f * num), look::words(l, 12.5f * l.grown * text), look::figures(l, 14.f * num)};
+}
+
+float itemWidth(const Card& c, const Types& t, size_t i) { return c.icon + std::round(5.f * c.k) + look::width(t.count, c.items[i].second); }
+
+template <class Each>
+int eachItem(const Card& c, const Types& t, float room, Each each) {
+    float x = 0.f;
+    int row = 0;
+    for (size_t i = 0; i < c.items.size(); i++) {
+        const float w = itemWidth(c, t, i);
+        if (x > 0.f && x + w > room) {
+            x = 0.f;
+            row++;
+        }
+        each(i, x, row);
+        x += w + std::round(13.f * c.k);
+    }
+    return c.items.empty() ? 0 : row + 1;
+}
+
+Card layout(const hud::Place& place, const FightStats::Recap& r, const FightStats::Recap* best, float k, const std::array<bool, 8>& show, int columns) {
+    const Types t = typesOf(place, k);
+    Card c;
+    c.k = k;
+    c.pad = std::round(16.f * k * float(place.face().room) / 100.f);
+    c.icon = std::round(20.f * k);
+    c.title = i18n::tr(show[7] ? verdict(r) : "Fight over");
+    c.time = clock(r.seconds);
+    c.header = std::round(std::max(tall(t.title), tall(t.time)) + 25.f * k);
+    auto add = [&](bool on, int value, const char* label, int bestValue) {
+        if (on) c.cells.push_back({std::to_string(value), label, best && value > bestValue, value});
+    };
+    const bool duel = show[6] && r.dealt >= 0;
+    add(show[0], r.hits, "Hits", best ? best->hits : 0);
+    add(show[1], r.crystals, "Crystals", best ? best->crystals : 0);
+    add(duel, r.dealt, "Enemy pops", best ? best->dealt : 0);
+    add(show[2], r.pops(), duel ? "Your pops" : "Pops", INT32_MAX);
+    add(show[3], r.topCps, "Top CPS", best ? best->topCps : 0);
+    if (show[4] && r.ping >= 0) c.cells.push_back({std::to_string(r.ping), "Ping (ms)", false});
+    if (show[5])
+        for (int i = 1; i < FightStats::KindCount; i++)
+            if (r.used[size_t(i)] > 0) c.items.push_back({i, std::to_string(r.used[size_t(i)])});
+
+    c.columns = std::max(1, std::min(columns, int(c.cells.size())));
+    c.cellW = std::round(62.f * k);
+    for (const Cell& cell : c.cells) c.cellW = std::max({c.cellW, look::width(t.value, cell.value), look::width(t.label, i18n::tr(cell.label))});
+    c.cellH = std::round(tall(t.value) + tall(t.label) + 9.f * k);
+    const float between = std::round(18.f * k), head = look::width(t.title, c.title) + std::round(24.f * k) + look::width(t.time, c.time);
+    const float room = std::round(std::max({c.cells.empty() ? 0.f : c.cellW * float(c.columns) + between * float(c.columns - 1), head, 208.f * k}));
+    if (c.columns > 1) c.cellW = (room - between * float(c.columns - 1)) / float(c.columns);
+    c.itemH = std::round(std::max(c.icon, tall(t.count)) + 7.f * k);
+    c.itemRows = eachItem(c, t, room, [](size_t, float, int) {});
+    const int rows = c.cells.empty() ? 0 : (int(c.cells.size()) + c.columns - 1) / c.columns;
+    float h = c.header + std::round(14.f * k);
+    if (rows) h += c.cellH * float(rows) + std::round(15.f * k) * float(rows - 1) + std::round(14.f * k);
+    if (c.itemRows) h += c.itemH * float(c.itemRows) + std::round(9.f * k);
+    c.size = {room + c.pad * 2.f, std::round(h)};
+    return c;
+}
+
+void header(ImDrawList* d, const look::Look& l, const Card& c, ImVec2 a, float alpha, float left) {
+    const float line = std::max(1.f, std::round(1.5f * c.k)), x0 = a.x + c.pad, x1 = a.x + c.size.x - c.pad, y = a.y + c.header;
+    if (l.frame == look::Block && l.boxAlpha > 0) {
+        const float in = std::max(1.f, std::round(float(l.frameWidth) * 0.35f * c.k));
+        d->AddRectFilled({a.x + in, a.y + in}, {a.x + c.size.x - in, y - line}, theme::headerShade(alpha));
+        d->AddRectFilled({a.x + in, a.y + in}, {a.x + c.size.x - in, a.y + in + line}, theme::accent(alpha));
+        d->AddRectFilled({a.x + in, y - line}, {a.x + in + std::round((c.size.x - in * 2.f) * left), y}, theme::accent(alpha));
+        return;
+    }
+    const float round = l.corner == look::Round ? line * 0.5f + 0.5f : 0.f;
+    d->AddRectFilled({x0, y - line}, {x1, y}, look::fade(look::ink(l, l.boxAlpha > 0), 0.14f * alpha), round);
+    if (left > 0.f) d->AddRectFilled({x0, y - line}, {x0 + std::max(line, std::round((x1 - x0) * left)), y}, theme::accent(alpha), round);
+}
+
+void paint(ImDrawList* d, const hud::Place& place, const Card& c, ImVec2 a, float alpha, float left, float grow) {
+    const look::Look& l = place.face();
+    const Types t = typesOf(place, c.k);
+    const float k = c.k;
+    const bool boxed = l.boxAlpha > 0;
+    look::Box box{a, a + c.size};
+    box.round = 1.5f;
+    look::box(d, l, box, k, alpha);
+    header(d, l, c, a, alpha, left);
+    const ImU32 ink = look::ink(l, boxed), soft = look::quiet(l, boxed), named = look::names(l, boxed);
+    const bool band = l.frame == look::Block && boxed;
+    const float mid = a.y + std::round((c.header + std::round((band ? 1.f : 3.f) * k)) * 0.5f), x0 = a.x + c.pad, x1 = a.x + c.size.x - c.pad;
+    look::put(d, l, t.title, {x0, mid}, band ? theme::text(1.f) : ink, c.title, k, alpha);
+    look::put(d, l, t.time, {x1 - look::width(t.time, c.time), mid}, band ? theme::text(1.f) : soft, c.time, k, alpha);
+
+    const float step = c.columns > 1 ? (x1 - x0 - c.cellW * float(c.columns)) / float(c.columns - 1) + c.cellW : 0.f;
+    float y = a.y + c.header + std::round(14.f * k);
+    for (size_t i = 0; i < c.cells.size(); i++) {
+        const Cell& cell = c.cells[i];
+        const int col = int(i) % c.columns;
+        if (i && !col) y += c.cellH + std::round(15.f * k);
+        const float x = std::round(x0 + step * float(col));
+        const std::string value = cell.number >= 0 && grow < 1.f ? std::to_string(int(std::round(float(cell.number) * grow))) : cell.value;
+        look::put(d, l, t.value, {x, y + tall(t.value) * 0.5f}, cell.beat && grow >= 1.f ? look::legible(l, boxed, theme::accent2(1.f)) : ink, value, k, alpha);
+        look::put(d, l, t.label, {x, y + c.cellH - tall(t.label) * 0.5f}, named, i18n::tr(cell.label), k, alpha);
+    }
+    if (!c.cells.empty()) y += c.cellH + std::round(14.f * k);
+    eachItem(c, t, x1 - x0, [&](size_t i, float x, int row) {
+        const float top = y + float(row) * c.itemH, middle = top + c.itemH * 0.5f;
+        icons::draw(d, kinds[c.items[i].first].icon, {std::round(x0 + x), std::round(middle - c.icon * 0.5f)}, c.icon, alpha);
+        look::put(d, l, t.count, {x0 + x + c.icon + std::round(5.f * k), middle}, ink, c.items[i].second, k, alpha);
+    });
+}
+
 }
 
 FightStats::FightStats()
     : Module("Fight Stats",
-             "After every fight a card shows how it went: how long it ran, your hits on players and on crystals, the "
-             "totems you and the other players popped, your top CPS, your ping and the crystals, anchors, pearls and "
-             "apples it took. Facet reads it all from your own inventory, your hits and the pops the server reports for "
-             "the players you fought, so it sends nothing. A fight starts with a hit, a pop or a placed crystal or anchor and ends after a "
-             "few quiet seconds, when you die or when you leave the world. Your bests and the last 20 fights stay "
-             "after the game closes.") ,
+             "After every fight a card shows how it went: time, hits, crystals, popped totems, CPS, ping and the items it "
+             "took. Your bests and the last 20 fights are kept.") ,
       tally_(kindOf) {
-    present("Fight Stats", "Crystal", "fight", "A short summary card after every fight.");
+    present("Fight Stats", "Crystal", "fight", "A short summary after every fight.");
     game::onAttack([this](const game::Ref& e) {
         if (!enabled() || client::unloading()) return;
         bool crystal = game::isCrystal(e);
@@ -141,18 +267,34 @@ FightStats::FightStats()
     world::onTick([this](uintptr_t player) { tick(player); }, "Fight Stats tick");
     owner = this;
     events::onPlayer(event);
+    hud::add({this, &place_,
+              [this](float k) {
+                  const Recap r = example();
+                  return layout(place_, r, nullptr, k, shows(), columnsOf[columns_]).size;
+              },
+              [this](ImVec2 size) { return spot(size); },
+              [this](ImDrawList* d, ImVec2 at, float k, float alpha) {
+                  const Recap r = example(), best = beaten();
+                  paint(d, place_, layout(place_, r, &best, k, shows(), columnsOf[columns_]), at, alpha, 0.7f, 1.f);
+              }});
+}
+
+std::array<bool, 8> FightStats::shows() const { return {showHits_, showCrystals_, showPops_, showCps_, showPing_, showItems_, showDealt_, headline_ == 1}; }
+
+ImVec2 FightStats::spot(ImVec2 size) const {
+    const float sc = ui::scale();
+    const ImVec2 view = ImGui::GetIO().DisplaySize;
+    const float y = where_ == 0 ? 26.f * sc : where_ == 1 ? view.y * 0.5f - size.y - 48.f * sc : view.y - size.y - 110.f * sc;
+    return {std::floor((view.x - size.x) * 0.5f), std::floor(y)};
 }
 
 void FightStats::readSettings() {
     stay_ = std::clamp(setting("stay", 10), 3, 30);
     quiet_ = std::clamp(setting("quiet", 8), 3, 30);
     shortest_ = std::clamp(setting("shortest", 5), 0, 60);
-    size_ = std::clamp(setting("size", 100), 60, 200);
-    numScale_ = std::clamp(setting("numScale", 100), 60, 160);
-    textScale_ = std::clamp(setting("textScale", 100), 60, 160);
     where_ = std::clamp(setting("place", 0), 0, int(std::size(places)) - 1);
-    hideDelayMs_ = std::clamp(setting("hideDelayMs", 0), 0, 1000);
-    showInMenus_ = setting("showInMenus", false);
+    columns_ = std::clamp(setting("columns", 1), 0, int(std::size(columnsOf)) - 1);
+    place_.load(settings());
     showHits_ = setting("hits", true);
     showCrystals_ = setting("crystals", true);
     showPops_ = setting("pops", true);
@@ -262,11 +404,7 @@ bool FightStats::available() const {
 bool FightStats::draws() const {
     if (hasPending_ || (fighting_ && GetTickCount64() - lastTick_ > lostMs)) return true;
     if (!showing_) return false;
-#ifdef FACET_SHOTS
-    return true;
-#else
-    return showInMenus_.load(std::memory_order_relaxed) || ui::menuOpen() || !input::menuScreen(unsigned(hideDelayMs_.load(std::memory_order_relaxed)));
-#endif
+    return place_.visible();
 }
 
 void FightStats::onEnable() {
@@ -281,8 +419,6 @@ void FightStats::onDisable() {
     fighting_ = hasPending_ = false;
     showing_ = false;
 }
-
-float FightStats::scale() const { return ui::scale() * float(size_.load()) / 100.f; }
 
 void FightStats::begin(ULONGLONG now) {
     fight_ = {};
@@ -387,120 +523,6 @@ void FightStats::tick(uintptr_t player) {
     if (now - fight_.last > ULONGLONG(quiet_) * 1000) finish();
 }
 
-namespace {
-
-// show: hits, crystals, your pops, top CPS, ping, items, enemy pops, the verdict as the title
-Card layout(const FightStats::Recap& r, const FightStats::Recap* best, float k, const std::array<bool, 8>& show,
-            float numMul, float textMul) {
-    Card c;
-    c.k = k;
-    c.numMul = numMul;
-    c.textMul = textMul;
-    c.pad = std::round(12.f * k);
-    c.icon = std::round(18.f * k);
-    c.title = i18n::tr(show[7] ? verdict(r) : "Fight over");
-    c.time = clock(r.seconds);
-    float titleSz = 14.f * k * textMul, timeSz = 12.5f * k * numMul;
-    float valueSz = 20.f * k * numMul, labelSz = 11.f * k * textMul, itemSz = 12.5f * k * numMul;
-    float titleH = textSize(theme::bold(), titleSz, c.title).y;
-    float timeH = textSize(theme::mono(), timeSz, c.time).y;
-    c.header = std::max(std::round(30.f * k), std::ceil(std::max(titleH, timeH) + 12.f * k));
-    float valueH = textSize(theme::mono(), valueSz, "0").y;
-    float labelH = 0.f;
-    float itemH = textSize(theme::mono(), itemSz, "0").y;
-    auto add = [&](bool on, int value, const char* label, int bestValue) {
-        if (on) {
-            float lh = textSize(theme::regular(), labelSz, i18n::tr(label)).y;
-            labelH = std::max(labelH, lh);
-            c.cells.push_back({std::to_string(value), label, best && value > bestValue, value});
-        }
-    };
-    bool duel = show[6] && r.dealt >= 0;
-    add(show[0], r.hits, "Hits", best ? best->hits : 0);
-    add(show[1], r.crystals, "Crystals", best ? best->crystals : 0);
-    add(duel, r.dealt, "Enemy pops", best ? best->dealt : 0);
-    add(show[2], r.pops(), duel ? "Your pops" : "Pops", INT32_MAX);
-    add(show[3], r.topCps, "Top CPS", best ? best->topCps : 0);
-    if (show[4] && r.ping >= 0) {
-        float lh = textSize(theme::regular(), labelSz, i18n::tr("Ping (ms)")).y;
-        labelH = std::max(labelH, lh);
-        c.cells.push_back({std::to_string(r.ping), "Ping (ms)", false});
-    }
-    if (show[5])
-        for (int i = 1; i < FightStats::KindCount; i++)
-            if (r.used[size_t(i)] > 0) c.items.push_back({i, std::to_string(r.used[size_t(i)])});
-    c.cellH = std::max(std::round(46.f * k), std::ceil(valueH + labelH + 14.f * k));
-    c.itemsH = std::max(std::round(30.f * k), std::ceil(std::max(c.icon, itemH) + 10.f * k));
-
-    float cells = 0.f;
-    for (auto& cell : c.cells) {
-        float vw = textSize(theme::mono(), valueSz, cell.value).x, lw = textSize(theme::regular(), labelSz, i18n::tr(cell.label)).x;
-        cell.w = std::ceil(std::max({58.f * k, vw + 16.f * k, lw + 16.f * k}));
-        cells += cell.w;
-    }
-    float items = c.pad * 2.f;
-    for (size_t i = 0; i < c.items.size(); i++)
-        items += c.icon + 4.f * k + textSize(theme::mono(), itemSz, c.items[i].second).x + (i ? 12.f * k : 0.f);
-    float head = c.pad * 2.f + textSize(theme::bold(), titleSz, c.title).x + 24.f * k +
-                 textSize(theme::mono(), timeSz, c.time).x;
-    c.w = std::round(std::max({240.f * k, head, cells, c.items.empty() ? 0.f : items}));
-    // the cells share out what is left of the width
-    if (!c.cells.empty() && cells < c.w) {
-        float extra = (c.w - cells) / float(c.cells.size());
-        for (auto& cell : c.cells) cell.w += extra;
-    }
-    c.h = c.header + (c.cells.empty() ? 0.f : c.cellH) + (c.items.empty() ? 0.f : c.itemsH + 1.f);
-    if (c.cells.empty() && c.items.empty()) c.h += std::round(8.f * k);
-    return c;
-}
-
-// grow runs from 0 to 1 while the numbers count up
-void paint(ImDrawList* d, const Card& c, ImVec2 a, float alpha, float left, float grow) {
-    float k = c.k;
-    float titleSz = 14.f * k * c.textMul, timeSz = 12.5f * k * c.numMul;
-    float valueSz = 20.f * k * c.numMul, labelSz = 11.f * k * c.textMul, itemSz = 12.5f * k * c.numMul;
-    ImVec2 b{a.x + c.w, a.y + c.h};
-    ImGui::PushStyleVar(ImGuiStyleVar_Alpha, alpha);
-    theme::card(d, a, b, c.header, left);
-    float mid = a.y + std::floor(c.header * 0.5f);
-    ImVec2 ts = textSize(theme::bold(), titleSz, c.title), cs = textSize(theme::mono(), timeSz, c.time);
-    textAt(d, theme::bold(), titleSz, {a.x + c.pad, mid - ts.y * 0.5f - 1.f * k}, theme::text(1.f), c.title);
-    textAt(d, theme::mono(), timeSz, {b.x - c.pad - cs.x, mid - cs.y * 0.5f - 1.f * k}, theme::muted(1.f), c.time);
-
-    float y = a.y + c.header, x = a.x;
-    for (size_t i = 0; i < c.cells.size(); i++) {
-        const Cell& cell = c.cells[i];
-        if (i) d->AddRectFilled({std::round(x), y + 8.f * k}, {std::round(x) + 1.f, y + c.cellH - 8.f * k}, theme::line(1.f));
-        std::string label = i18n::tr(cell.label);
-        std::string value = cell.number >= 0 && grow < 1.f ? std::to_string(int(std::round(float(cell.number) * grow))) : cell.value;
-        ImVec2 vs = textSize(theme::mono(), valueSz, value), ls = textSize(theme::regular(), labelSz, label);
-        float cx = x + cell.w * 0.5f;
-        // a beaten best lights up once its number has arrived
-        bool lit = cell.beat && grow >= 1.f;
-        textAt(d, theme::mono(), valueSz, {cx - vs.x * 0.5f, y + 6.f * k}, lit ? theme::accent2(1.f) : theme::text(1.f), value);
-        textAt(d, theme::regular(), labelSz, {cx - ls.x * 0.5f, y + c.cellH - ls.y - 6.f * k}, theme::muted(1.f), label);
-        x += cell.w;
-    }
-    if (!c.cells.empty()) y += c.cellH;
-
-    if (!c.items.empty()) {
-        d->AddRectFilled({a.x, y}, {b.x, y + 1.f}, theme::line(1.f));
-        y += 1.f;
-        x = a.x + c.pad;
-        float iy = std::round(y + (c.itemsH - c.icon) * 0.5f);
-        for (auto& [kind, count] : c.items) {
-            icons::draw(d, kinds[kind].icon, {x, iy}, c.icon, alpha);
-            x += c.icon + 4.f * k;
-            ImVec2 ns = textSize(theme::mono(), itemSz, count);
-            textAt(d, theme::mono(), itemSz, {x, iy + (c.icon - ns.y) * 0.5f}, theme::text(1.f), count);
-            x += ns.x + 12.f * k;
-        }
-    }
-    ImGui::PopStyleVar();
-}
-
-}
-
 void FightStats::showCard(const Recap& r) {
     card_ = r;
     best_ = {};
@@ -543,10 +565,7 @@ void FightStats::onFrame(ImDrawList* draw) {
         }
         if (got) store(fresh);
     }
-    if (!showing_) return;
-#ifndef FACET_SHOTS
-    if (!showInMenus_.load(std::memory_order_relaxed) && !ui::menuOpen() && input::menuScreen(unsigned(hideDelayMs_.load(std::memory_order_relaxed)))) return;
-#endif
+    if (!showing_ || !place_.visible() || hud::editing()) return;
     double t = ImGui::GetTime() - shownAt_;
     float stay = float(stay_.load()), fade = 0.3f;
     if (t > stay + fade) {
@@ -556,32 +575,42 @@ void FightStats::onFrame(ImDrawList* draw) {
     float in = std::clamp(float(t) / 0.16f, 0.f, 1.f);
     float alpha = in * std::clamp((stay + fade - float(t)) / fade, 0.f, 1.f);
     float left = 1.f - std::clamp(float(t) / stay, 0.f, 1.f);
-    float k = scale(), sc = ui::scale();
-    std::array<bool, 8> show{showHits_, showCrystals_, showPops_, showCps_, showPing_, showItems_, showDealt_, headline_ == 1};
-    Card c = layout(card_, &best_, k, show, float(numScale_.load(std::memory_order_relaxed)) / 100.f,
-                    float(textScale_.load(std::memory_order_relaxed)) / 100.f);
+    const float k = place_.scale();
+    const Card c = layout(place_, card_, &best_, k, shows(), columnsOf[columns_]);
     float grow = 1.f;
     if (countUp_ && client::schemeChoice().motion) {
         float u = std::clamp((float(t) - 0.12f) / 0.7f, 0.f, 1.f);
         grow = 1.f - (1.f - u) * (1.f - u) * (1.f - u);
     }
-    ImVec2 display = ImGui::GetIO().DisplaySize;
-    float y = where_ == 0 ? 26.f * sc : where_ == 1 ? display.y * 0.5f - c.h - 48.f * sc : display.y - c.h - 110.f * sc;
-    if (client::schemeChoice().motion) y -= (1.f - in) * 10.f * k;
+    ImVec2 at = place_.at(c.size, spot(c.size));
+    if (client::schemeChoice().motion) at.y -= std::round((1.f - in) * 10.f * k);
     // a card asked for from the menu shows above it
     ImDrawList* d = ui::menuOpen() ? ImGui::GetForegroundDrawList() : draw;
-    paint(d, c, {std::round((display.x - c.w) * 0.5f), std::round(y)}, alpha, left, grow);
+    const int from = d->VtxBuffer.Size;
+    paint(d, place_, c, at, alpha, left, grow);
+    hud::dim(d, from, place_.opacity);
+}
+
+// the launcher's picture: the card as the settings make it, coming up again and again
+void FightStats::preview() {
+    if (!scene::placed()) return;
+    const scene::Canvas c = scene::canvas(0.f);
+    scene::land(c.d, c.a, c.b, hud::side(this), 1.4f);
+    const float t = scene::loop(7.f), wide = c.b.x - c.a.x, tall = c.b.y - c.a.y;
+    const Recap r = example(), best = beaten();
+    float k = c.unit * (scene::live() ? 1.f : 1.6f) * float(place_.size) / 100.f;
+    Card card = layout(place_, r, &best, k, shows(), columnsOf[columns_]);
+    const float fit = std::min({1.f, wide * 0.86f / card.size.x, tall * 0.86f / card.size.y});
+    if (fit < 1.f) card = layout(place_, r, &best, k * fit, shows(), columnsOf[columns_]);
+    const bool moves = client::schemeChoice().motion;
+    const float in = moves ? scene::rise(t, 0.15f, 0.35f) : 1.f, out = moves ? 1.f - scene::rise(t, 6.6f, 6.9f) : 1.f, up = std::clamp((t - 0.3f) / 0.7f, 0.f, 1.f);
+    const float grow = countUp_ && moves ? 1.f - (1.f - up) * (1.f - up) * (1.f - up) : 1.f;
+    paint(c.d, place_, card, {std::round((c.a.x + c.b.x - card.size.x) * 0.5f), std::round((c.a.y + c.b.y - card.size.y) * 0.5f - (1.f - in) * 12.f * c.unit)}, in * out,
+          1.f - std::clamp(t / 6.6f, 0.f, 1.f), grow);
 }
 
 void FightStats::sample() {
-    Recap r;
-    r.seconds = 84.f;
-    r.hits = 23;
-    r.crystals = 31;
-    r.used = {2, 28, 3, 9, 12, 1, 2, 0, 16};
-    r.topCps = 14;
-    r.ping = net::ping();
-    r.dealt = 3;
+    const Recap r = example();
     std::scoped_lock g(lock_);
     showCard(r);
 }
@@ -635,100 +664,48 @@ void FightStats::history() {
     }
 }
 
-void FightStats::drawSettings() {
-    auto toggle = [&](const char* label, std::atomic<bool>& v, const char* key) {
-        bool on = v;
-        if (!theme::toggleRow(label, on)) return;
-        v = !on;
-        settings()[key] = !on;
-        saved();
-    };
-    auto slider = [&](const char* label, std::atomic<int>& v, int min, int max, const char* format, const char* key) {
-        int value = v;
-        if (!theme::slider(label, &value, min, max, i18n::tr(format))) return;
-        v = value;
-        settings()[key] = value;
-        saved();
-    };
-    // the frame only draws enabled modules; a card asked for from the page shows while the module is off too
+void FightStats::drawTop() {
+    preview();
     if (!enabled()) onFrame(ImGui::GetForegroundDrawList());
-    theme::heading("Card");
     if (theme::button("Show a sample card")) sample();
-    slider("Size", size_, 60, 200, "%d %%", "size");
-    slider("Number size", numScale_, 60, 160, "%d %%", "numScale");
-    slider("Letter size", textScale_, 60, 160, "%d %%", "textScale");
-    slider("Stays for", stay_, 3, 30, "%d s", "stay");
-    int where = where_;
-    if (theme::chips("place", places, where)) {
-        where_ = where;
-        settings()["place"] = where;
-        saved();
-    }
-    toggle("Show in Minecraft menus", showInMenus_, "showInMenus");
-    theme::tooltip("Shows this overlay on the title screen, pause menu, settings and inventory. Off by default.");
-    if (!showInMenus_.load(std::memory_order_relaxed)) {
-        slider("Hide delay", hideDelayMs_, 0, 1000, "%d ms", "hideDelayMs");
-        theme::tooltip("How long a Minecraft screen such as pause or the inventory shows before this overlay goes. At 0 ms it goes the moment you press Esc.");
-    }
-    theme::heading("Show");
-    toggle("Hits on players", showHits_, "hits");
-    toggle("Crystal hits", showCrystals_, "crystals");
-    toggle("Totems popped", showPops_, "pops");
-    toggle("Top CPS", showCps_, "cps");
-    toggle("Ping", showPing_, "ping");
-    theme::hint("The ping shows while the Ping display is on.");
-    toggle("Items used", showItems_, "items");
-    bool dealt = showDealt_;
-    toggle("Other players' pops", showDealt_, "dealt");
-    if (showDealt_ && !dealt && enabled()) events::start();
-    if (!events::found()) theme::hint("Not available on this version: Facet can't read other players' pops here.");
-    else theme::hint("The totems popped by players you hit, or hit with a crystal, in this fight, as the server reports them.");
-    toggle("Count the numbers up", countUp_, "countUp");
-    int headline = headline_;
-    ImVec2 headlineRow = ImGui::GetCursorScreenPos();
-    theme::rowLabel("Title", 18.f * ui::scale());
-    ImGui::SetCursorScreenPos({headlineRow.x, headlineRow.y + 26.f * ui::scale()});
-    if (theme::chips("headline", headlines, headline)) {
-        headline_ = headline;
-        settings()["headline"] = headline;
-        saved();
-    }
-    theme::hint("Verdict names who won the pops: You won the pops, They won the pops, Even pops or Flawless.");
-    int bests = bests_;
-    ImVec2 bestsRow = ImGui::GetCursorScreenPos();
-    theme::rowLabel("Bests to beat", 18.f * ui::scale());
-    ImGui::SetCursorScreenPos({bestsRow.x, bestsRow.y + 26.f * ui::scale()});
-    if (theme::chips("bests", bestsFrom, bests)) {
-        bests_ = bests;
-        settings()["bests"] = bests;
-        saved();
-    }
-    theme::hint(bests_ == 1 ? "Hits, crystal hits, enemy pops and top CPS that beat all your earlier fights light up in your accent."
-                            : "Hits, crystal hits, enemy pops and top CPS that beat this session's earlier fights light up in your accent.");
-    theme::heading("Fight");
-    slider("Ends after", quiet_, 3, 30, "%d s quiet", "quiet");
-    slider("Shortest fight", shortest_, 0, 60, "%d s", "shortest");
-    theme::hint("Shorter fights, and fights with fewer than three hits and pops, get no card.");
+    theme::gap();
+}
+
+void FightStats::drawText() {
+    if (!place_.moved()) pick("Where", "place", places, where_);
+    pick("Values in a row", "columns", columnCounts, columns_);
+}
+
+void FightStats::drawSettings() {
+    theme::heading("Values");
+    flag("Hits on players", showHits_, "hits");
+    flag("Crystal hits", showCrystals_, "crystals");
+    flag("Totems popped", showPops_, "pops");
+    const bool found = settable(events::found());
+    if (flag("Other players' pops", showDealt_, "dealt", found ? "Of players you hit in this fight, also with a crystal." : "Not available on this Minecraft version.", found) &&
+        showDealt_ && enabled())
+        events::start();
+    flag("Top CPS", showCps_, "cps");
+    flag("Ping", showPing_, "ping", "The ping shows while the Ping display is on.");
+    flag("Items used", showItems_, "items");
     history();
 }
 
+void FightStats::drawRare() {
+    number("Stays for", stay_, "stay", 3, 30, "%d s");
+    number("Ends after", quiet_, "quiet", 3, 30, "%d s quiet");
+    number("Shortest fight", shortest_, "shortest", 0, 60, "%d s", "Shorter fights, and fights with fewer than three hits and pops, get no card.");
+    pick("Title", "headline", headlines, headline_);
+    theme::tooltip("Verdict says who won the pops.");
+    pick("Bests to beat", "bests", bestsFrom, bests_);
+    theme::tooltip("Values that beat all fights before light up in your accent color.");
+    flag("Count the numbers up", countUp_, "countUp");
+}
+
 static const i18n::Entry german[] = {
-    {"A short summary card after every fight.", "Eine kurze Übersicht nach jedem Kampf."},
-    {"After every fight a card shows how it went: how long it ran, your hits on players and on crystals, the "
-     "totems you and the other players popped, your top CPS, your ping and the crystals, anchors, pearls and "
-     "apples it took. Facet reads it all from your own inventory, your hits and the pops the server reports for "
-     "the players you fought, so it sends nothing. A fight starts with a hit, a pop or a placed crystal or anchor "
-     "and ends after a few quiet seconds, when you die or when you leave the world. Your bests and the last 20 "
-     "fights stay after the game closes.",
-     "Nach jedem Kampf zeigt eine Karte, wie er lief: wie lange er dauerte, deine Treffer auf Spieler und auf "
-     "Crystals, die Totems, die du und die anderen Spieler gepoppt haben, deine Top-CPS, deinen Ping und die "
-     "Crystals, Anchors, Perlen und Äpfel, die er gekostet hat. Facet liest alles aus deinem eigenen Inventar, "
-     "deinen Treffern und den Pops, die der Server für die Spieler meldet, mit denen du gekämpft hast, schickt also "
-     "nichts. Ein Kampf beginnt mit einem Treffer, einem Pop oder einem gesetzten Crystal oder Anchor und endet nach "
-     "ein paar ruhigen Sekunden, wenn du stirbst oder die Welt verlässt. Deine Bestwerte und die letzten 20 Kämpfe "
-     "bleiben, auch wenn das Spiel schließt."},
+    {"A short summary after every fight.", "Kurze Übersicht nach jedem Kampf."},
     {"Fight over", "Kampf vorbei"},
-    {"Flawless", "Makellos"},
+    {"No totem lost", "Kein Totem verloren"},
     {"You won the pops", "Pops gewonnen"},
     {"They won the pops", "Pops verloren"},
     {"Even pops", "Pops gleich"},
@@ -741,41 +718,24 @@ static const i18n::Entry german[] = {
     {"Ping (ms)", "Ping (ms)"},
     {"Card", "Karte"},
     {"Show a sample card", "Beispielkarte zeigen"},
-    {"Size", "Größe"},
-    {"Number size", "Zahlengröße"},
-    {"Letter size", "Buchstabengröße"},
+    {"Values in a row", "Werte nebeneinander"},
     {"Stays for", "Bleibt"},
     {"%d s", "%d s"},
     {"Top", "Oben"},
     {"Middle", "Mitte"},
     {"Bottom", "Unten"},
-    {"Show", "Anzeigen"},
     {"Hits on players", "Treffer auf Spieler"},
     {"Crystal hits", "Treffer auf Crystals"},
     {"Totems popped", "Gepoppte Totems"},
     {"Ping", "Ping"},
-    {"The ping shows while the Ping display is on.", "Der Ping erscheint, solange die Ping-Anzeige an ist."},
     {"Items used", "Verbrauchte Items"},
     {"Other players' pops", "Pops der Gegner"},
-    {"Not available on this version: Facet can't read other players' pops here.",
-     "Auf dieser Version nicht verfügbar: Facet kann die Pops anderer Spieler hier nicht lesen."},
-    {"The totems popped by players you hit, or hit with a crystal, in this fight, as the server reports them.",
-     "Die Totems, die Spieler in diesem Kampf gepoppt haben, die du getroffen hast, auch mit einem Crystal, so wie "
-     "der Server sie meldet."},
     {"Count the numbers up", "Zahlen hochzählen"},
     {"Title", "Titel"},
     {"Plain", "Schlicht"},
     {"Verdict", "Ergebnis"},
-    {"Verdict names who won the pops: You won the pops, They won the pops, Even pops or Flawless.",
-     "Ergebnis sagt, wer die Pops gewonnen hat: Pops gewonnen, Pops verloren, Pops gleich oder Makellos."},
     {"Bests to beat", "Bestwerte zum Schlagen"},
     {"All time", "Insgesamt"},
-    {"Hits, crystal hits, enemy pops and top CPS that beat all your earlier fights light up in your accent.",
-     "Treffer, Crystal-Treffer, Gegner-Pops und Top-CPS, die alle deine früheren Kämpfe schlagen, leuchten in "
-     "deiner Akzentfarbe."},
-    {"Hits, crystal hits, enemy pops and top CPS that beat this session's earlier fights light up in your accent.",
-     "Treffer, Crystal-Treffer, Gegner-Pops und Top-CPS, die die früheren Kämpfe dieser Sitzung schlagen, leuchten "
-     "in deiner Akzentfarbe."},
     {"Fight", "Kampf"},
     {"Ends after", "Endet nach"},
     {"%d s quiet", "%d s Ruhe"},
@@ -804,5 +764,16 @@ static const i18n::Entry german[] = {
     {"Best top CPS", "Beste Top-CPS"},
     {"Most enemy pops", "Meiste Gegner-Pops"},
     {"Reset all time", "Gesamtwerte zurücksetzen"},
+    {"After every fight a card shows how it went: time, hits, crystals, popped totems, CPS, ping and the items it took. Your "
+     "bests and the last 20 fights are kept.",
+     "Nach jedem Kampf zeigt eine Karte, wie er lief: Dauer, Treffer, Crystals, gepoppte Totems, CPS, Ping und verbrauchte "
+     "Items. Deine Bestwerte und die letzten 20 Kämpfe bleiben."},
+    {"Values", "Werte"},
+    {"Verdict says who won the pops.", "Ergebnis sagt, wer die Pops gewonnen hat."},
+    {"The ping shows while the Ping display is on.", "Der Ping erscheint, solange die Ping-Anzeige an ist."},
+    {"Of players you hit in this fight, also with a crystal.",
+     "Von Spielern, die du in diesem Kampf getroffen hast, auch mit einem Crystal."},
+    {"Values that beat all fights before light up in your accent color.",
+     "Werte, die alle Kämpfe davor schlagen, leuchten in deiner Akzentfarbe."},
 };
 static const i18n::Table table(german);

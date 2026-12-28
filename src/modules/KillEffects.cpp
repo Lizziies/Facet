@@ -1,34 +1,39 @@
 #include "KillEffects.hpp"
+#include "ItemIcons.hpp"
+#include "Scene.hpp"
+#include "core/Clock.hpp"
 #include "core/Client.hpp"
 #include "core/Lang.hpp"
 #include "core/Log.hpp"
+#include "game/Equipment.hpp"
 #include "game/Events.hpp"
+#include "game/Memory.hpp"
+#include "game/World.hpp"
+#include "sig/Sigs.hpp"
 #include "ui/Theme.hpp"
 #include "ui/Ui.hpp"
 
 #include <algorithm>
-#include <cfloat>
 #include <cmath>
+#include <format>
 #include <iterator>
-#include <string>
 
 namespace {
 
 KillEffects* owner = nullptr;
 std::atomic<bool> killedOnce{false};
 
-constexpr const char* markers[] = {"Cross", "Sparks", "Both", "None"};
-// 0 is the menu's accent; 1 and 2 were the first two colours, so their settings keep their meaning
+constexpr const char* markers[] = {"Cross", "Sparks", "Both", "No marker"};
+constexpr const char* saying[] = {"Number", "Words", "Your own"};
+constexpr const char* itemsShown[] = {"What you used", "Sword", "End Crystal", "No icon"};
 constexpr theme::Swatch colors[] = {
     {"Accent", 0},      {"White", 0xFFFFFF},  {"Red", 0xFF5555},  {"Pink", 0xFF7EB6},
     {"Gold", 0xFFD27A}, {"Purple", 0xB79CFF}, {"Mint", 0x7FE8C3}, {"Sky", 0x7CC8FF},
 };
-// the same player's death told twice is one kill
-constexpr ULONGLONG repeatMs = 3000;
-// the marker, the flash and the burst are over long before the line goes
-constexpr float markerFor = 0.6f, flashFor = 0.45f, hitFor = 0.18f, burstFor = 1.1f;
+constexpr int lastColor = int(std::size(colors)), mostMarks = 10;
+constexpr ULONGLONG repeatMs = 3000, fetchMs = 1000;
+constexpr float flashFor = 0.45f, hitFor = 0.18f, burstFor = 1.1f;
 constexpr float pi = 3.14159265f;
-// the page's preview loops two hits and a kill
 constexpr float previewHits[] = {0.f, 0.3f};
 constexpr float previewKill = 0.6f;
 
@@ -36,15 +41,7 @@ void event(const game::Ref& who, int id) {
     if (owner && (id == events::Death || id == events::InstantDeath)) owner->died(who);
 }
 
-std::string line(int streak) {
-    switch (streak) {
-    case 1: return i18n::tr("KILL");
-    case 2: return i18n::tr("DOUBLE KILL");
-    case 3: return i18n::tr("TRIPLE KILL");
-    case 4: return i18n::tr("QUADRA KILL");
-    default: return i18n::fmt("{} KILLS", streak);
-    }
-}
+bool counts(const game::Ref& e, bool mobs) { return game::isPlayer(e) || (mobs && game::isMob(e)); }
 
 ImU32 withAlpha(ImU32 c, float a) {
     unsigned alpha = unsigned(std::clamp(a, 0.f, 1.f) * float((c >> IM_COL32_A_SHIFT) & 0xFF) + 0.5f);
@@ -63,7 +60,6 @@ ImU32 shade(float alpha) { return IM_COL32(0, 0, 0, int(150.f * std::clamp(alpha
 
 float easeOut(float q) { return 1.f - (1.f - q) * (1.f - q) * (1.f - q); }
 
-// the same numbers for the same kill on every frame, 0 to 1
 float rnd(uint32_t seed, int i, int salt) {
     uint32_t x = seed ^ (uint32_t(i) * 0x9E3779B9u) ^ (uint32_t(salt) * 0x85EBCA6Bu);
     x ^= x >> 16;
@@ -74,66 +70,98 @@ float rnd(uint32_t seed, int i, int salt) {
     return float(x >> 8) / float(1u << 24);
 }
 
-// the kill sound goes two semitones up per kill of a streak, an octave at most
 float climb(int streak) { return std::exp2(float(std::clamp(streak - 1, 0, 6)) / 6.f); }
+
+ImU32 swatch(int picked, const theme::Own& own, float alpha) {
+    alpha = std::clamp(alpha, 0.f, 1.f);
+    if (picked >= lastColor) return theme::rgba(own.rgb(), alpha);
+    return picked ? theme::rgba(colors[size_t(picked)].rgb, alpha) : theme::accent(alpha);
+}
 
 }
 
 KillEffects::KillEffects()
     : Module("Kill Effects",
-             "Shows and plays something when a player you fought dies: a marker on your crosshair, a flash along the "
-             "screen's edges, crystal shards, rings or hearts, a line with your streak and a sound of your choice. It "
-             "counts as your kill when you hit that player within the last seconds or they stood near a crystal you "
-             "hit. Facet only reads the death the server tells the game about; nothing is sent.") {
-    present("Kill Effects", "Combat", "kill", "A marker, a burst, your streak and a sound for every kill.");
+             "Marks a kill on your crosshair, counts your streak and plays a sound. A kill counts as yours when you hit "
+             "the target, or a crystal next to it, shortly before it died.") {
+    present("Kill Effects", "Combat", "kill", "Marker, streak and sound per kill.");
     owner = this;
     events::onPlayer(event);
+    events::onMob(event);
     game::onAttack([this](const game::Ref& e) { struck(e); });
-    hud::add({this, &place_, [this](float k) { return measure(k); }, [this](ImVec2 size) { return spot(size); },
-              [this](ImDrawList* d, ImVec2 at, float k, float alpha) { paint(d, at, k, alpha, 2, 7, 0.6f); }});
+    world::onTick([this](uintptr_t player) { tick(player); }, "Kill Effects tick");
+    static const Note example{"minecraft:netherite_sword", 2, 7, 0.6f};
+    hud::add({this, &place_, [this](float k) { return measure(example, k); }, [this](ImVec2 size) { return spot(size); },
+              [this](ImDrawList* d, ImVec2 at, float k, float alpha) {
+                  Note n = example;
+                  n.item = iconFor(n.item);
+                  paint(d, at, n, k, alpha);
+              }});
 }
 
 KillEffects::~KillEffects() { owner = nullptr; }
 
 bool KillEffects::available() const {
 #ifdef FACET_SHOTS
-    // screenshot builds show the page outside the game
     return true;
 #endif
     return events::found() && game::attackHooked();
 }
 
+float KillEffects::stays() const {
+    const float shown = float(length_) / 1000.f;
+    return stay_ ? std::max(shown, float(streakGap_)) : shown;
+}
+
 bool KillEffects::draws() const {
+    const ULONGLONG now = fine::ms(), fetch = fetchFrom_.load(std::memory_order_relaxed);
+    if (fetch && now - fetch < fetchMs) return true;
     if (!place_.visible()) return false;
-    ULONGLONG now = GetTickCount64(), last = lastShow_.load(std::memory_order_relaxed), hit = lastHit_.load(std::memory_order_relaxed);
-    return (last && now - last < ULONGLONG(length_.load()) + 100) || (hit && now - hit < ULONGLONG(hitFor * 1000.f) + 50) ||
-           startedAt_ >= 0.0;
+    const ULONGLONG last = lastShow_.load(std::memory_order_relaxed), hit = lastHit_.load(std::memory_order_relaxed);
+    return (last && now - last < ULONGLONG(stays() * 1000.f) + 100) || (hit && now - hit < ULONGLONG(hitFor * 1000.f) + 50) || startedAt_ >= 0.0;
 }
 
 void KillEffects::onEnable() {
-    events::start();
+    if (mobs_) events::startMobs();
+    else events::start();
     if (playSound_) sound_.prepare();
     if (hitAudio_) hitSound_.prepare();
 }
 
 void KillEffects::readSettings() {
+    mobs_ = setting("mobs", true);
     window_ = std::clamp(setting("window", 10), 3, 30);
-    streakGap_ = std::clamp(setting("streakGap", 15), 5, 30);
+    streakGap_ = std::clamp(setting("streakGap", 15), 5, 60);
+    color_ = std::clamp(setting("color", 0), 0, lastColor);
+    own_.load(settings(), "colorCustom");
+    text_ = setting("text", true);
+    says_ = std::clamp(setting("says", 1), 0, int(std::size(saying)) - 1);
+    words_ = setting("words", std::string{});
+    icon_ = std::clamp(setting("icon", 0), 0, int(std::size(itemsShown)) - 1);
+    marks_ = setting("marks", false);
+    timer_ = setting("timer", false);
+    counter_ = setting("counter", false);
+    stay_ = setting("stay", false);
+    length_ = std::clamp(setting("length", 1800), 1000, 4000);
+    noteColor_ = std::clamp(setting("noteColor", color_ ? color_.load() : 1), 0, lastColor);
+    noteOwn_ = own_;
+    noteOwn_.load(settings(), "noteColorCustom");
     marker_ = std::clamp(setting("marker", 0), 0, int(std::size(markers)) - 1);
     markerSize_ = std::clamp(setting("markerSize", 100), 50, 200);
-    color_ = std::clamp(setting("color", 0), 0, int(std::size(colors)));
-    own_.load(settings(), "colorCustom");
-    flash_ = std::clamp(setting("flash", 35), 0, 100);
-    shards_ = setting("shards", true);
+    arms_ = std::clamp(setting("arms", 4), 1, 10);
+    reach_ = std::clamp(setting("reach", 5), 1, 14);
+    markerMs_ = std::clamp(setting("markerMs", 600), 200, 1500);
+    everyHit_ = setting("everyHit", false);
+    hitColor_ = std::clamp(setting("hitColor", 0), 0, lastColor);
+    hitOwn_ = {};
+    hitOwn_.load(settings(), "hitColorCustom");
+    flash_ = std::clamp(setting("flash", 0), 0, 100);
+    shards_ = setting("shards", false);
     rings_ = setting("rings", false);
     hearts_ = setting("hearts", false);
     burstSize_ = std::clamp(setting("burstSize", 100), 50, 200);
-    text_ = setting("text", true);
-    counter_ = setting("counter", true);
-    length_ = std::clamp(setting("length", 1800), 1000, 4000);
     playSound_ = setting("soundOn", true);
     rise_ = setting("rise", true);
-    everyHit_ = setting("everyHit", false);
     hitAudio_ = setting("hitSoundOn", false);
     sound_.read(settings());
     hitSound_.read(settings());
@@ -141,27 +169,45 @@ void KillEffects::readSettings() {
     if (enabled()) onEnable();
 }
 
-// game thread
+void KillEffects::tick(uintptr_t player) {
+    if (!enabled() || !text_ || icon_ != 0) return;
+    const uintptr_t stack = world::carriedItem(player);
+    const uintptr_t item = stack ? mem::pointer(mem::pointer(stack + uintptr_t(sigs::offset("stack.item", 8)))) : 0;
+    if (item == heldItem_) return;
+    heldItem_ = item;
+    held_ = item ? equip::itemId(item) : std::string{};
+}
+
 void KillEffects::struck(const game::Ref& e) {
-    if (!enabled() || (!everyHit_ && !hitAudio_) || !game::isPlayer(e)) return;
-    if (everyHit_) lastHit_ = GetTickCount64();
+    if (!enabled()) return;
+    const bool living = counts(e, mobs_);
+    if (text_ && icon_ == 0 && (living || game::isCrystal(e))) {
+        const std::string used = living ? held_ : "minecraft:end_crystal";
+        std::scoped_lock g(itemLock_);
+        if (!used.empty() && used != fetch_) {
+            fetch_ = used;
+            fetchFrom_ = fine::ms();
+        }
+    }
+    if (!living) return;
+    if (everyHit_) lastHit_ = fine::ms();
     if (hitAudio_) hitSound_.play();
 }
 
 void KillEffects::died(const game::Ref& who) {
-    if (!enabled() || !game::isPlayer(who)) return;
-    if (!events::fought(who, unsigned(window_) * 1000u)) return;
-    ULONGLONG now = GetTickCount64();
+    if (!enabled() || !counts(who, mobs_)) return;
+    const events::How how = events::foughtHow(who, unsigned(window_) * 1000u);
+    if (how == events::How::None) return;
+    ULONGLONG now = fine::ms();
     if (who == victim_ && now - victimAt_ < repeatMs) return;
     victim_ = who;
     victimAt_ = now;
-    killed(true);
+    killed(true, how == events::How::Crystal ? "minecraft:end_crystal" : held_);
     if (!killedOnce.exchange(true)) logger::info("kill effects: first kill");
 }
 
-// a try keeps a streak of its own, so trying it out never turns the next real kill into a double kill
-void KillEffects::killed(bool real) {
-    ULONGLONG now = GetTickCount64();
+void KillEffects::killed(bool real, std::string item) {
+    ULONGLONG now = fine::ms();
     std::atomic<ULONGLONG>& last = real ? lastKill_ : lastTry_;
     std::atomic<int>& run = real ? streak_ : tryStreak_;
     ULONGLONG before = last.exchange(now);
@@ -169,59 +215,94 @@ void KillEffects::killed(bool real) {
     run = streak;
     showTotal_ = real ? kills_.fetch_add(1) + 1 : kills_.load() + 1;
     showStreak_ = streak;
+    {
+        std::scoped_lock g(itemLock_);
+        showItem_ = std::move(item);
+    }
     lastShow_ = now;
     shows_.fetch_add(1, std::memory_order_release);
     if (playSound_) sound_.play(rise_ ? climb(streak) : 1.f);
 }
 
-ImU32 KillEffects::ink(float alpha) const {
-    alpha = std::clamp(alpha, 0.f, 1.f);
-    int c = color_;
-    if (c >= int(std::size(colors))) return theme::rgba(own_.rgb(), alpha);
-    return c ? theme::rgba(colors[size_t(c)].rgb, alpha) : theme::accent(alpha);
+std::string KillEffects::iconFor(const std::string& used) const {
+    switch (icon_) {
+    case 0: return used;
+    case 1: return "minecraft:netherite_sword";
+    case 2: return "minecraft:end_crystal";
+    default: return {};
+    }
 }
 
-ImVec2 KillEffects::measure(float k) const {
-    float fs = std::round(30.f * k * place_.textMul()), small = std::round(13.f * k * place_.numberMul());
-    ImVec2 widest = theme::bold()->CalcTextSizeA(fs, FLT_MAX, 0.f, i18n::tr("QUADRA KILL"));
-    float h = fs + std::round(8.f * k) + std::max(1.f, std::round(2.f * k));
-    if (counter_) h += std::round(6.f * k) + small;
-    return {std::ceil(widest.x + 24.f * k), std::ceil(h)};
+std::string KillEffects::text(int streak) const {
+    if (says_ == 1) return streak == 1 ? i18n::tr("Kill") : i18n::fmt("{} kills", streak);
+    if (says_ == 2 && !words_.empty()) return streak == 1 ? words_ : std::format("{} {}", words_, streak);
+    return std::to_string(streak);
 }
 
-// centred under the crosshair, a little below the middle of the screen
+ImU32 KillEffects::ink(float alpha) const { return swatch(color_, own_, alpha); }
+
+ImU32 KillEffects::hitInk(float alpha) const { return hitColor_ ? swatch(hitColor_, hitOwn_, alpha) : ink(alpha); }
+
+ImU32 KillEffects::noteInk(bool boxed) const { return noteColor_ == 1 ? look::ink(place_.face(), boxed) : look::legible(place_.face(), boxed, swatch(noteColor_, noteOwn_, 1.f)); }
+
+KillEffects::Sizes KillEffects::sizes(float k) const {
+    const look::Look& l = place_.face();
+    const float room = l.boxAlpha > 0 ? float(l.room) / 100.f : 0.f;
+    Sizes z{says_ == 0 ? look::figures(l, 19.f * k * place_.numberMul()) : look::title(l, 17.f * k * place_.textMul()), look::words(l, 12.5f * k * l.grown * place_.textMul())};
+    z.padX = std::round(12.f * k * room);
+    z.padY = std::round(7.f * k * room);
+    z.icon = std::round(22.f * k);
+    z.gap = std::round(8.f * k);
+    z.mark = std::round(8.f * k);
+    z.high = std::max(z.main.base - z.main.top, icon_ == 3 ? 0.f : z.icon);
+    return z;
+}
+
+ImVec2 KillEffects::measure(const Note& n, float k) const {
+    const Sizes z = sizes(k);
+    float w = look::width(z.main, text(n.streak));
+    if (icons::byId(iconFor(n.item))) w += z.icon + z.gap;
+    if (marks_) w += z.gap + float(std::min(n.streak, mostMarks)) * (z.mark + std::round(3.f * k)) - std::round(3.f * k);
+    if (counter_) w += z.gap * 1.5f + look::width(z.side, i18n::fmt("{} this session", n.total));
+    const float under = timer_ ? std::round(7.f * k) : 0.f;
+    return {std::ceil(w + z.padX * 2.f), std::ceil(z.high + z.padY * 2.f + under)};
+}
+
 ImVec2 KillEffects::spot(ImVec2 size) const {
     ImVec2 screen = ImGui::GetIO().DisplaySize;
     return {std::floor((screen.x - size.x) * 0.5f), std::floor(screen.y * 0.58f)};
 }
 
-// the streak line with a hard shadow like the game's text, the time left as a line under it and the session's kills
-void KillEffects::paint(ImDrawList* d, ImVec2 at, float k, float alpha, int streak, unsigned total, float left) {
-    ImVec2 size = measure(k);
-    float fs = std::round(30.f * k * place_.textMul()), small = std::round(13.f * k * place_.numberMul()),
-          px = std::max(1.f, std::round(2.f * k));
-    ImU32 color = ink(alpha), dark = shade(alpha);
-    std::string text = line(streak);
-    ImVec2 ts = theme::bold()->CalcTextSizeA(fs, FLT_MAX, 0.f, text.c_str());
-    float mid = at.x + size.x * 0.5f;
-    ImVec2 p{std::floor(mid - ts.x * 0.5f), at.y};
-    d->AddText(theme::bold(), fs, {p.x + px, p.y + px}, dark, text.c_str());
-    d->AddText(theme::bold(), fs, p, color, text.c_str());
-    float y = std::floor(at.y + fs + 6.f * k);
-    float half = std::floor(ts.x * 0.5f);
-    d->AddRectFilled({mid - half + px, y + px}, {mid + half + px, y + 2.f * px}, dark);
-    d->AddRectFilled({mid - half, y}, {mid + half, y + px}, withAlpha(color, 0.3f));
-    float run = std::floor(ts.x * std::clamp(left, 0.f, 1.f));
-    d->AddRectFilled({mid - half, y}, {mid - half + run, y + px}, color);
-    if (!counter_) return;
-    std::string count = i18n::fmt("{} this session", total);
-    ImVec2 cs = theme::mono()->CalcTextSizeA(small, FLT_MAX, 0.f, count.c_str());
-    ImVec2 c{std::floor(mid - cs.x * 0.5f), std::floor(y + px + 6.f * k)};
-    d->AddText(theme::mono(), small, {c.x + px * 0.5f, c.y + px * 0.5f}, dark, count.c_str());
-    d->AddText(theme::mono(), small, c, theme::rgba(0xFFFFFF, 0.85f * alpha), count.c_str());
+void KillEffects::paint(ImDrawList* d, ImVec2 at, const Note& n, float k, float alpha) const {
+    const look::Look& l = place_.face();
+    const Sizes z = sizes(k);
+    const ImVec2 size = measure(n, k);
+    const bool boxed = l.boxAlpha > 0;
+    if (boxed) look::box(d, l, {at, at + size}, k, alpha);
+    const float mid = std::round(at.y + z.padY + z.high * 0.5f);
+    float x = std::round(at.x + z.padX);
+    if (const std::string item = iconFor(n.item); icons::byId(item)) {
+        icons::drawById(d, item, {x, std::round(mid - z.icon * 0.5f)}, z.icon, alpha);
+        x += z.icon + z.gap;
+    }
+    const std::string line = text(n.streak);
+    look::put(d, l, z.main, {x, mid}, noteInk(boxed), line, k, alpha);
+    x += look::width(z.main, line);
+    if (marks_) {
+        x += z.gap;
+        for (int i = 0; i < std::min(n.streak, mostMarks); i++) {
+            const ImVec2 a{x, std::round(mid - z.mark * 0.5f)};
+            look::shape(d, l, a, a + ImVec2{z.mark, z.mark}, theme::accent(alpha), k, 0.4f);
+            x += z.mark + std::round(3.f * k);
+        }
+        x -= std::round(3.f * k);
+    }
+    if (counter_) look::put(d, l, z.side, {x + z.gap * 1.5f, mid}, look::names(l, boxed), i18n::fmt("{} this session", n.total), k, alpha);
+    if (!timer_) return;
+    const float high = std::max(2.f, std::round(3.f * k)), low = at.y + size.y - std::max(z.padY * 0.7f, high) - high;
+    look::meter(d, l, {at.x + z.padX, std::round(low)}, {at.x + size.x - z.padX, std::round(low) + high}, n.left, theme::accent(1.f), alpha);
 }
 
-// with the animations off on the Look page only the flash, the cross and the line show
 void KillEffects::scene(ImDrawList* d, ImVec2 a, ImVec2 b, ImVec2 c, float markerK, float burstK, float t, uint32_t seed) {
     bool motion = client::schemeChoice().motion;
     flash(d, a, b, t);
@@ -229,54 +310,44 @@ void KillEffects::scene(ImDrawList* d, ImVec2 a, ImVec2 b, ImVec2 c, float marke
     marker(d, c, markerK, t, seed, motion);
 }
 
-// four arms of square pixels that open out and fade, or pixels that fly off the crosshair
-void KillEffects::marker(ImDrawList* d, ImVec2 c, float k, float t, uint32_t seed, bool motion) {
-    int style = marker_;
-    if (style == 3 || t < 0.f || t >= markerFor) return;
-    float fade = 1.f - std::clamp((t - markerFor * 0.4f) / (markerFor * 0.6f), 0.f, 1.f);
-    ImU32 color = ink(fade), dark = IM_COL32(0, 0, 0, int(140.f * fade));
-    float px = std::max(1.f, std::round(2.f * k));
+void KillEffects::cross(ImDrawList* d, ImVec2 c, float px, int gap, int arms, ImU32 color, ImU32 dark) const {
     c = {std::floor(c.x), std::floor(c.y)};
-    if (style == 0 || style == 2) {
-        float open = motion ? 1.f - std::pow(1.f - std::clamp(t / 0.18f, 0.f, 1.f), 3.f) : 1.f;
-        int gap = 3 + int(std::round(2.f * open));
-        for (int i = 0; i < 4; i++)
-            for (int sx = -1; sx <= 1; sx += 2)
-                for (int sy = -1; sy <= 1; sy += 2) {
-                    ImVec2 p{c.x + sx * (gap + i) * px - (sx < 0 ? px : 0.f), c.y + sy * (gap + i) * px - (sy < 0 ? px : 0.f)};
-                    d->AddRectFilled({p.x + px * 0.5f, p.y + px * 0.5f}, {p.x + px * 1.5f, p.y + px * 1.5f}, dark);
-                    d->AddRectFilled(p, {p.x + px, p.y + px}, color);
-                }
-    }
-    if (!motion || (style != 1 && style != 2)) return;
-    constexpr int count = 14;
-    for (int i = 0; i < count; i++) {
-        float roll = rnd(seed, i, 7), life = 0.4f + 0.2f * roll;
-        if (t > life) continue;
-        float angle = 2.f * pi * (float(i) + roll * 0.6f) / float(count), speed = 110.f + 90.f * roll;
-        // they slow down as they go, so the burst opens fast and settles
-        float go = speed * k * (1.f - std::pow(1.f - t / life, 2.f)) * life * 0.5f;
-        ImVec2 q{std::floor(c.x + std::cos(angle) * go), std::floor(c.y + std::sin(angle) * go)};
-        d->AddRectFilled(q, {q.x + px, q.y + px}, ink(1.f - t / life));
-    }
-}
-
-// a small cross of four pixels a side for every hit on a player, gone within a fifth of a second
-void KillEffects::hitMarker(ImDrawList* d, ImVec2 c, float k, float t) {
-    if (t < 0.f || t >= hitFor) return;
-    float a = 1.f - t / hitFor, px = std::max(1.f, std::round(2.f * k));
-    ImU32 color = ink(a), dark = IM_COL32(0, 0, 0, int(140.f * a));
-    c = {std::floor(c.x), std::floor(c.y)};
-    for (int i = 0; i < 2; i++)
+    for (int i = 0; i < arms; i++)
         for (int sx = -1; sx <= 1; sx += 2)
             for (int sy = -1; sy <= 1; sy += 2) {
-                ImVec2 p{c.x + sx * (3 + i) * px - (sx < 0 ? px : 0.f), c.y + sy * (3 + i) * px - (sy < 0 ? px : 0.f)};
+                const ImVec2 p{c.x + sx * (gap + i) * px - (sx < 0 ? px : 0.f), c.y + sy * (gap + i) * px - (sy < 0 ? px : 0.f)};
                 d->AddRectFilled({p.x + px * 0.5f, p.y + px * 0.5f}, {p.x + px * 1.5f, p.y + px * 1.5f}, dark);
                 d->AddRectFilled(p, {p.x + px, p.y + px}, color);
             }
 }
 
-// a soft band of the colour along every edge, gone within half a second
+void KillEffects::marker(ImDrawList* d, ImVec2 c, float k, float t, uint32_t seed, bool motion) {
+    const int style = marker_;
+    const float lasts = float(markerMs_) / 1000.f;
+    if (style == 3 || t < 0.f || t >= lasts) return;
+    const float fade = 1.f - std::clamp((t - lasts * 0.4f) / (lasts * 0.6f), 0.f, 1.f), px = std::max(1.f, std::round(2.f * k));
+    if (style == 0 || style == 2) {
+        const float open = motion ? easeOut(std::clamp(t / 0.18f, 0.f, 1.f)) : 1.f;
+        cross(d, c, px, std::max(1, reach_ - 2 + int(std::round(2.f * open))), arms_, ink(fade), IM_COL32(0, 0, 0, int(140.f * fade)));
+    }
+    if (!motion || (style != 1 && style != 2)) return;
+    constexpr int count = 14;
+    for (int i = 0; i < count; i++) {
+        const float roll = rnd(seed, i, 7), life = lasts * (0.67f + 0.33f * roll);
+        if (t > life) continue;
+        const float angle = 2.f * pi * (float(i) + roll * 0.6f) / float(count), speed = 110.f + 90.f * roll;
+        const float go = speed * k * (1.f - std::pow(1.f - t / life, 2.f)) * life * 0.5f;
+        const ImVec2 q{std::floor(c.x + std::cos(angle) * go), std::floor(c.y + std::sin(angle) * go)};
+        d->AddRectFilled(q, {q.x + px, q.y + px}, ink(1.f - t / life));
+    }
+}
+
+void KillEffects::hitMarker(ImDrawList* d, ImVec2 c, float k, float t) {
+    if (t < 0.f || t >= hitFor) return;
+    const float a = 1.f - t / hitFor;
+    cross(d, c, std::max(1.f, std::round(2.f * k)), std::max(1, reach_ - 2), std::max(1, arms_ / 2), hitInk(a), IM_COL32(0, 0, 0, int(140.f * a)));
+}
+
 void KillEffects::flash(ImDrawList* d, ImVec2 a, ImVec2 b, float t) {
     if (flash_ <= 0 || t < 0.f || t >= flashFor) return;
     float alpha = flash_ / 100.f * std::pow(1.f - t / flashFor, 2.f);
@@ -288,8 +359,6 @@ void KillEffects::flash(ImDrawList* d, ImVec2 a, ImVec2 b, float t) {
     d->AddRectFilledMultiColor({b.x - w, a.y}, b, off, on, on, off);
 }
 
-// faceted crystal shards that fly out and fall, diamond rings that open out and pixel hearts that float up; at most
-// about 1,500 vertices for a little over a second
 void KillEffects::burst(ImDrawList* d, ImVec2 c, float k, float t, uint32_t seed) {
     if (t < 0.f || t >= burstFor) return;
     if (rings_)
@@ -301,22 +370,18 @@ void KillEffects::burst(ImDrawList* d, ImVec2 c, float k, float t, uint32_t seed
             d->AddPolyline(pts, 4, ink((1.f - q) * (i ? 0.55f : 0.9f)), ImDrawFlags_Closed, th);
         }
     if (shards_) {
-        constexpr int count = 16;
+        constexpr int count = 18;
+        const float unit = std::max(1.f, std::round(2.f * k));
         for (int i = 0; i < count; i++) {
-            float u = rnd(seed, i, 1), v = rnd(seed, i, 2), w = rnd(seed, i, 3);
-            float life = 0.9f * burstFor * (0.55f + 0.45f * w);
+            const float u = rnd(seed, i, 1), v = rnd(seed, i, 2), w = rnd(seed, i, 3), life = burstFor * (0.45f + 0.45f * w);
             if (t >= life) continue;
-            float q = t / life, angle = 2.f * pi * (float(i) + 0.6f * u) / float(count);
-            float speed = (150.f + 170.f * v) * k;
-            float go = 10.f * k + speed * life * 0.5f * (1.f - (1.f - q) * (1.f - q));
-            ImVec2 at{c.x + std::cos(angle) * go, c.y + std::sin(angle) * go + 60.f * k * q * q};
-            float turn = angle + (w - 0.5f) * 6.f * q;
-            ImVec2 ax{std::cos(turn), std::sin(turn)}, side{-ax.y, ax.x};
-            float len = (6.f + 6.f * u) * k * (1.f - 0.35f * q), wide = len * 0.42f;
-            float alpha = q < 0.7f ? 1.f : (1.f - q) / 0.3f;
-            ImVec2 tip{at.x + ax.x * len, at.y + ax.y * len}, tail{at.x - ax.x * len, at.y - ax.y * len};
-            d->AddTriangleFilled(tip, {at.x + side.x * wide, at.y + side.y * wide}, tail, ink(alpha));
-            d->AddTriangleFilled(tip, tail, {at.x - side.x * wide, at.y - side.y * wide}, lighter(ink(alpha), 0.5f));
+            const float q = t / life, angle = 2.f * pi * (float(i) + 0.6f * u) / float(count);
+            const float go = (10.f + (150.f + 170.f * v) * life * 0.5f * (1.f - (1.f - q) * (1.f - q))) * k;
+            const ImVec2 p{std::floor(c.x + std::cos(angle) * go), std::floor(c.y + std::sin(angle) * go + 110.f * k * q * q)};
+            const float alpha = q < 0.7f ? 1.f : (1.f - q) / 0.3f, wide = unit * (u > 0.5f ? 3.f : 2.f), tall = unit * (v > 0.5f ? 3.f : 2.f);
+            d->AddRectFilled({p.x + unit * 0.5f, p.y + unit * 0.5f}, {p.x + wide + unit * 0.5f, p.y + tall + unit * 0.5f}, shade(alpha));
+            d->AddRectFilled(p, {p.x + wide, p.y + tall}, ink(alpha));
+            d->AddRectFilled(p, {p.x + unit, p.y + unit}, lighter(ink(alpha), 0.55f));
         }
     }
     if (hearts_) {
@@ -330,7 +395,6 @@ void KillEffects::burst(ImDrawList* d, ImVec2 c, float k, float t, uint32_t seed
             float alpha = std::min(q / 0.1f, q < 0.6f ? 1.f : (1.f - q) / 0.4f);
             ImVec2 at{std::floor(c.x + (u - 0.5f) * 90.f * k + std::sin(q * 6.f + u * 6.f) * 6.f * k - 3.5f * px),
                       std::floor(c.y - 16.f * k - 90.f * k * q)};
-            // one rect per run of pixels in a row, the shadow one pixel down and right, then three lit pixels
             for (int pass = 0; pass < 2; pass++) {
                 float shift = pass ? 0.f : px;
                 ImU32 color = pass ? ink(alpha) : shade(alpha);
@@ -356,27 +420,38 @@ void KillEffects::burst(ImDrawList* d, ImVec2 c, float k, float t, uint32_t seed
 }
 
 void KillEffects::onFrame(ImDrawList* draw) {
+    if (const ULONGLONG from = fetchFrom_.load(std::memory_order_relaxed)) {
+        std::string id;
+        {
+            std::scoped_lock g(itemLock_);
+            id = fetch_;
+        }
+        if (icons::byId(id) || fine::ms() - from >= fetchMs) fetchFrom_ = 0;
+    }
     if (draw != ImGui::GetForegroundDrawList() && pageFrame_ >= ImGui::GetFrameCount() - 1) return;
     const bool hidden = draw != ImGui::GetForegroundDrawList() && !place_.visible();
     unsigned shows = shows_.load(std::memory_order_acquire);
     double now = ImGui::GetTime();
     ImVec2 display = ImGui::GetIO().DisplaySize, middle{std::floor(display.x * 0.5f), std::floor(display.y * 0.5f)};
     float mk = ui::scale() * float(markerSize_) / 100.f;
-    // the kill's own marker covers the hit that made it
-    if (ULONGLONG hit = lastHit_.load(std::memory_order_relaxed); hit && !hidden && startedAt_ < 0.0 && shows == seen_)
-        hitMarker(draw, middle, mk, float(GetTickCount64() - hit) / 1000.f);
+    const bool marking = startedAt_ >= 0.0 && now - startedAt_ < double(markerMs_) / 1000.0;
+    if (ULONGLONG hit = lastHit_.load(std::memory_order_relaxed); hit && !hidden && !marking && shows == seen_)
+        hitMarker(draw, middle, mk, float(fine::ms() - hit) / 1000.f);
     if (shows != seen_) {
+        const bool again = startedAt_ >= 0.0 && now - startedAt_ < stays();
         seen_ = shows;
         startedAt_ = now;
-        shownStreak_ = std::max(1, showStreak_.load());
-        shownTotal_ = showTotal_.load();
+        risen_ = again;
+        shown_.streak = std::max(1, showStreak_.load());
+        shown_.total = showTotal_.load();
+        std::scoped_lock g(itemLock_);
+        shown_.item = showItem_;
         seed_ = seed_ * 1664525u + 1013904223u;
     }
     if (startedAt_ < 0.0) return;
-    // ImGui's clock stands still while nothing is drawn, so a kill behind one of the game's screens would play late
-    const double ago = double(GetTickCount64() - lastShow_.load(std::memory_order_relaxed)) / 1000.0;
+    const double ago = double(fine::ms() - lastShow_.load(std::memory_order_relaxed)) / 1000.0;
     if (ago - (now - startedAt_) > 0.1) startedAt_ = now - ago;
-    float t = float(now - startedAt_), shown = float(length_) / 1000.f;
+    const float t = float(now - startedAt_), shown = stays();
     if (t >= shown) {
         startedAt_ = -1.0;
         return;
@@ -384,251 +459,223 @@ void KillEffects::onFrame(ImDrawList* draw) {
     if (hidden) return;
     scene(draw, {0.f, 0.f}, display, middle, mk, ui::scale() * float(burstSize_) / 100.f, t, seed_);
     if (!text_ || hud::editing()) return;
-    bool motion = client::schemeChoice().motion;
-    float k = place_.scale();
-    // with the animations on it drops in a little larger and settles, then fades in its last 0.4 s
-    float in = motion ? 1.f - std::pow(1.f - std::clamp(t / 0.14f, 0.f, 1.f), 3.f) : 1.f;
-    float out = std::clamp((shown - t) / 0.4f, 0.f, 1.f);
-    float grow = motion ? 1.f + 0.18f * (1.f - in) : 1.f;
-    ImVec2 size = measure(k * grow);
-    ImVec2 base = measure(k);
-    ImVec2 at = place_.at(base, spot(base));
-    at = {std::floor(at.x - (size.x - base.x) * 0.5f), std::floor(at.y - (size.y - base.y) * 0.5f)};
-    int from = draw->VtxBuffer.Size;
-    paint(draw, at, k * grow, std::min(in, out), shownStreak_, shownTotal_, 1.f - t / shown);
+    shown_.left = 1.f - t / float(streakGap_);
+    const float k = place_.scale(), in = client::schemeChoice().motion && !risen_ ? easeOut(std::clamp(t / 0.14f, 0.f, 1.f)) : 1.f;
+    const ImVec2 size = measure(shown_, k);
+    ImVec2 at = place_.at(size, spot(size));
+    at.y += std::round((1.f - in) * 6.f * k);
+    const int from = draw->VtxBuffer.Size;
+    paint(draw, at, shown_, k, std::min(in, std::clamp((shown - t) / 0.3f, 0.f, 1.f)));
     hud::dim(draw, from, place_.opacity);
 }
 
-// the menu covers the middle of the screen, so the page plays two hits and a kill over and over in a box of its own,
-// the streak going from one to three
 void KillEffects::preview() {
-    float sc = ui::scale(), width = std::floor(ImGui::GetContentRegionAvail().x), height = std::round(190.f * sc);
-    ImVec2 a = ImGui::GetCursorScreenPos();
-    a = {std::floor(a.x), std::floor(a.y)};
-    ImVec2 b{a.x + width, a.y + height};
-    ImGui::Dummy({width, height});
-    double now = ImGui::GetTime();
-    double loop = std::max(2.4, double(previewKill) + double(length_) / 1000.0 + 0.5);
+    const auto [d, a, b, unit, seen, held, clicked] = ::scene::canvas(0.42f);
+    const float shown = float(length_) / 1000.f;
+    const double now = ImGui::GetTime(), loop = std::max(2.4, double(previewKill + shown) + 0.5);
     double t = previewFrom_ < 0.0 ? loop : now - previewFrom_;
-    if (t >= loop) {
+    if (t >= loop || t < 0.0) {
         previewFrom_ = now;
         previewStreak_ = previewStreak_ % 3 + 1;
         t = 0.0;
     }
-    ImDrawList* d = ImGui::GetWindowDrawList();
-    ImU32 sky = IM_COL32(44, 52, 74, 255), ground = IM_COL32(18, 20, 27, 255);
-    d->AddRectFilled(a, b, ground);
-    d->AddRectFilledMultiColor(a, {b.x, a.y + height * 0.55f}, sky, sky, ground, ground);
+    if (!seen) return;
+    const bool live = ::scene::live();
+    const Note sword{"minecraft:netherite_sword", previewStreak_, kills_.load() + unsigned(previewStreak_), 1.f};
+    const float tall = 60.f + (text_ ? measure(sword, float(place_.size) / 100.f).y : 0.f), height = b.y - a.y;
+    const float sc = unit * (live ? std::min(1.f, height / (tall * unit)) : 0.85f);
+    ::scene::land(d, a, b);
     d->PushClipRect(a, b, true);
-    ImVec2 c{std::floor((a.x + b.x) * 0.5f), std::floor(a.y + height * 0.4f)};
-    float px = std::max(1.f, std::round(sc));
-    d->AddRectFilled({c.x - 5.f * px, c.y - px * 0.5f}, {c.x + 5.f * px, c.y + px * 0.5f}, IM_COL32(255, 255, 255, 200));
-    d->AddRectFilled({c.x - px * 0.5f, c.y - 5.f * px}, {c.x + px * 0.5f, c.y + 5.f * px}, IM_COL32(255, 255, 255, 200));
-    float mk = sc * 0.9f * float(markerSize_) / 100.f, sinceKill = float(t) - previewKill;
-    if (sinceKill < 0.f && everyHit_) {
-        float lastHit = previewHits[0];
-        for (float h : previewHits)
-            if (float(t) >= h) lastHit = h;
-        hitMarker(d, c, mk, float(t) - lastHit);
-    }
+    const ImVec2 c{std::floor((a.x + b.x) * 0.5f), std::floor(a.y + (!live ? height * 0.45f : text_ ? (height - tall * sc) * 0.5f + 22.f * sc : height * 0.5f))};
+    const float mk = sc * 0.9f * float(markerSize_) / 100.f, sinceKill = float(t) - previewKill;
+    if (sinceKill < 0.f && everyHit_) hitMarker(d, c, mk, float(t) - (float(t) < previewHits[1] ? previewHits[0] : previewHits[1]));
     scene(d, a, b, c, mk, sc * 0.8f * float(burstSize_) / 100.f, sinceKill, 0x51ED270Bu * uint32_t(previewStreak_));
-    float shown = float(length_) / 1000.f;
     if (text_ && sinceKill >= 0.f && sinceKill < shown) {
-        bool motion = client::schemeChoice().motion;
-        float in = motion ? 1.f - std::pow(1.f - std::clamp(sinceKill / 0.14f, 0.f, 1.f), 3.f) : 1.f;
-        float out = std::clamp((shown - sinceKill) / 0.4f, 0.f, 1.f);
-        float k = sc * 0.7f * float(place_.size) / 100.f;
-        ImVec2 box = measure(k);
-        int from = d->VtxBuffer.Size;
-        paint(d, {std::floor(c.x - box.x * 0.5f), std::floor(c.y + 30.f * sc)}, k, std::min(in, out), previewStreak_,
-              kills_.load() + unsigned(previewStreak_), 1.f - sinceKill / shown);
+        Note n{sword.item, previewStreak_, sword.total, 1.f - sinceKill / float(streakGap_)};
+        const float in = client::schemeChoice().motion ? easeOut(std::clamp(sinceKill / 0.14f, 0.f, 1.f)) : 1.f, k = sc * float(place_.size) / 100.f;
+        const ImVec2 box = measure(n, k);
+        const int from = d->VtxBuffer.Size;
+        paint(d, {std::floor(c.x - box.x * 0.5f), std::floor(c.y + 30.f * sc + (1.f - in) * 6.f * k)}, n, k, std::min(in, std::clamp((shown - sinceKill) / 0.3f, 0.f, 1.f)));
         hud::dim(d, from, place_.opacity);
     }
     d->PopClipRect();
-    d->AddRect(a, b, theme::line(1.f));
+}
+
+void KillEffects::drawTop() {
+    if (theme::buttonRow(i18n::fmt("Kills this session: {}", kills_.load()).c_str(), "Try it")) sample();
+    theme::tooltip("Shows a kill with your settings and plays its sound. Press again for a streak. Tries are not counted.");
+    pageFrame_ = ImGui::GetFrameCount();
+    onFrame(ImGui::GetForegroundDrawList());
+    if (!::scene::placed()) return;
+    preview();
+    theme::gap();
 }
 
 void KillEffects::drawSettings() {
-    auto toggle = [&](const char* label, std::atomic<bool>& v, const char* key) {
-        bool on = v;
-        if (!theme::toggleRow(label, on)) return false;
-        v = !on;
-        settings()[key] = !on;
-        saved();
-        return true;
-    };
-    auto number = [&](const char* label, std::atomic<int>& v, const char* key, int min, int max, const char* format) {
-        int value = v;
-        if (!theme::slider(label, &value, min, max, format)) return;
-        v = value;
-        settings()[key] = value;
-        saved();
-    };
-    float width = ImGui::GetContentRegionAvail().x;
-    ImVec2 row = ImGui::GetCursorScreenPos();
-    ImVec2 box = theme::buttonSize(i18n::tr("Try it"));
-    theme::rowLabel(i18n::fmt("Kills this session: {}", kills_.load()).c_str(), box.y);
-    ImGui::SetCursorScreenPos({row.x + width - box.x - 1.f, row.y});
-    if (theme::button("Try it")) sample();
-    // in front of the menu's darkened backdrop, and for a module that is off, which gets no frames of its own
-    pageFrame_ = ImGui::GetFrameCount();
-    onFrame(ImGui::GetForegroundDrawList());
-    preview();
-    theme::hint("The box plays two hits and a kill with your settings. Try it shows a kill on the whole screen and "
-                "plays its sound; twice in a row makes a double kill. Tries are not counted.");
-
-    theme::heading("Counts as your kill");
-    number("Hit within", window_, "window", 3, 30, i18n::tr("%d s"));
-    theme::hint("A player you hit within these seconds before they die, or who stood near a crystal you hit in the "
-                "last 5 seconds. Servers that never let a player really die (straight back to spawn or into "
-                "spectator) tell the game no death, so nothing shows there.");
-    number("Streak within", streakGap_, "streakGap", 5, 30, i18n::tr("%d s"));
-
-    theme::heading("Marker");
-    int marker = marker_;
-    if (theme::chips("marker", markers, marker)) {
-        marker_ = marker;
-        settings()["marker"] = marker;
-        saved();
-    }
-    if (marker_ != 3) number("Marker size", markerSize_, "markerSize", 50, 200, "%d %%");
-    toggle("A small marker on every hit", everyHit_, "everyHit");
-    int strength = flash_;
-    if (theme::slider("Edge flash", &strength, 0, 100, i18n::tr(strength ? "%d %%" : "Off"))) {
-        flash_ = strength;
-        settings()["flash"] = strength;
-        saved();
-    }
-
-    theme::heading("Colour");
-    // the accent's swatch shows this frame's accent
-    theme::Swatch shown[std::size(colors)];
-    std::copy(std::begin(colors), std::end(colors), shown);
-    ImU32 accent = theme::accent(1.f);
-    shown[0].rgb = ((accent >> IM_COL32_R_SHIFT) & 0xFF) << 16 | ((accent >> IM_COL32_G_SHIFT) & 0xFF) << 8 |
-                   ((accent >> IM_COL32_B_SHIFT) & 0xFF);
-    int color = color_;
-    if (theme::ownSwatches("color", shown, color, own_)) {
-        color_ = color;
-        settings()["color"] = color;
-        if (color == int(std::size(colors))) own_.store(settings(), "colorCustom");
-        saved();
-    }
-    theme::hint(color_ ? "Marker, flash, burst and line take this colour."
-                       : "Marker, flash, burst and line take the menu's accent colour.");
-
-    theme::heading("Burst");
-    toggle("Crystal shards", shards_, "shards");
-    toggle("Rings", rings_, "rings");
-    toggle("Hearts", hearts_, "hearts");
-    if (shards_ || rings_ || hearts_) number("Burst size", burstSize_, "burstSize", 50, 200, "%d %%");
-    if (!client::schemeChoice().motion)
-        theme::hint("Animations are off on the Look page, so the burst and the sparks rest; the flash, the cross and the "
-                    "line still show.");
-
-    theme::heading("Line");
-    toggle("Streak line", text_, "text");
+    theme::heading("Kill notice");
+    flag("Show a notice", text_, "text");
     if (text_) {
-        toggle("Kills this session under it", counter_, "counter");
-        float seconds = float(length_) / 1000.f;
-        if (theme::sliderf("Shown for", &seconds, 1.f, 4.f, 0.1f, 1.8f, i18n::tr("%.1f s"))) {
-            length_ = int(std::lround(seconds * 10.f)) * 100;
-            settings()["length"] = length_.load();
-            saved();
+        pick("It says", "says", saying, says_);
+        if (says_ == 2) {
+            static char typed[25];
+            std::snprintf(typed, sizeof(typed), "%s", words_.c_str());
+            if (theme::field("words", typed, sizeof(typed), "GG", ImGui::GetContentRegionAvail().x).changed) {
+                words_ = typed;
+                settings()["words"] = words_;
+                saved();
+            }
+            theme::gap(8.f);
         }
-        hud::settings(place_);
+        pick("Icon", "icon", itemsShown, icon_);
+        auto inks = std::to_array(colors);
+        inks[1] = look::plain(place_.face(), place_.face().boxAlpha > 0);
+        tint("Text color", "noteColor", inks, noteColor_, noteOwn_);
     }
+
+    theme::heading("Marker on the crosshair");
+    pick(nullptr, "marker", markers, marker_);
+    if (marker_ != 3) {
+        number("Marker size", markerSize_, "markerSize", 50, 200, "%d %%");
+        if (marker_ != 1) {
+            number("Length of the arms", arms_, "arms", 1, 10, "%d px");
+            number("Distance to the middle", reach_, "reach", 1, 14, "%d px");
+        }
+    }
+    tint("Color of marker and effects", "color", colors, color_, own_);
 
     theme::heading("Kill sound");
-    toggle("Play a sound", playSound_, "soundOn");
+    flag("Play a sound", playSound_, "soundOn");
     if (playSound_) {
-        toggle("Higher with each kill in a streak", rise_, "rise");
-        // nothing on screen changes with the sound's sliders, so the menu stays solid while one moves
+        flag("Higher with each kill in a streak", rise_, "rise");
         theme::holdSolid();
         if (sound_.draw(settings())) saved();
     }
 
-    theme::heading("Hit sound");
-    if (toggle("A sound on every hit on a player", hitAudio_, "hitSoundOn") && hitAudio_) hitSound_.prepare();
+    theme::heading("Every hit");
+    flag("A small marker on every hit", everyHit_, "everyHit");
+    if (everyHit_) {
+        theme::Swatch shades[std::size(colors)];
+        std::copy(std::begin(colors), std::end(colors), shades);
+        const unsigned kill = color_ >= lastColor ? own_.rgb() : colors[size_t(color_.load())].rgb;
+        shades[0] = {"Like the kill marker", kill};
+        tint("Color on a hit", "hitColor", shades, hitColor_, hitOwn_);
+    }
+    if (flag("A sound on every hit", hitAudio_, "hitSoundOn") && hitAudio_) hitSound_.prepare();
     if (hitAudio_) {
         theme::holdSolid();
         if (hitSound_.draw(settings())) saved();
     }
+
+    theme::heading("What counts");
+    if (flag("Animals and mobs too", mobs_, "mobs", "Off, only hits on players and their deaths count.") && mobs_ && enabled()) events::startMobs();
+    theme::hint("Some servers never report a death to the game, for example when players respawn at once. Nothing shows there.");
+
+    theme::heading("More effects");
+    number("Edge flash", flash_, "flash", 0, 100, flash_ ? "%d %%" : "Off", "The edges of the screen light up in your color for a moment.");
+    flag("Crystal shards", shards_, "shards");
+    flag("Rings", rings_, "rings");
+    flag("Hearts", hearts_, "hearts");
+    if (shards_ || rings_ || hearts_) number("Burst size", burstSize_, "burstSize", 50, 200, "%d %%");
+    if (!client::schemeChoice().motion) theme::hint("Animations are off on the Look page, so shards, rings, hearts and sparks rest.");
+}
+
+void KillEffects::drawRare() {
+    number("Hit within", window_, "window", 3, 30, "%d s", "How long before the death you hit the target, or a crystal next to it.");
+    number("Streak within", streakGap_, "streakGap", 5, 60, "%d s", "The next kill within this time continues the streak.");
+    if (marker_ != 3) number("Marker stays for", markerMs_, "markerMs", 200, 1500, "%d ms");
+    if (!text_) return;
+    flag("Stay until the streak ends", stay_, "stay");
+    float seconds = float(length_) / 1000.f;
+    if (!stay_ && theme::sliderf("Shown for", &seconds, 1.f, 4.f, 0.1f, 1.8f, i18n::tr("%.1f s"))) {
+        length_ = int(std::lround(seconds * 10.f)) * 100;
+        settings()["length"] = length_.load();
+        saved();
+    }
+    flag("One mark per kill", marks_, "marks", "A small mark for every kill of the streak, ten at most.");
+    flag("Kills this session", counter_, "counter");
+    flag("Time left for the streak", timer_, "timer", "A bar that runs out while the next kill still counts for the streak.");
 }
 
 static const i18n::Entry german[] = {
-    {"A marker, a burst, your streak and a sound for every kill.",
-     "Ein Marker, ein Effekt, deine Serie und ein Ton für jeden Kill."},
-    {"Shows and plays something when a player you fought dies: a marker on your crosshair, a flash along the "
-     "screen's edges, crystal shards, rings or hearts, a line with your streak and a sound of your choice. It "
-     "counts as your kill when you hit that player within the last seconds or they stood near a crystal you "
-     "hit. Facet only reads the death the server tells the game about; nothing is sent.",
-     "Zeigt und spielt etwas, wenn ein Spieler stirbt, mit dem du gekämpft hast: einen Marker am Fadenkreuz, ein "
-     "Aufblitzen an den Bildschirmrändern, Kristallsplitter, Ringe oder Herzen, eine Zeile mit deiner Serie und einen "
-     "Ton deiner Wahl. Es zählt als dein Kill, wenn du den Spieler in den letzten Sekunden getroffen hast oder er nah "
-     "an einem Kristall stand, den du geschlagen hast. Facet liest nur den Tod, den der Server dem Spiel meldet; "
-     "gesendet wird nichts."},
-    {"KILL", "KILL"},
-    {"DOUBLE KILL", "DOPPEL-KILL"},
-    {"TRIPLE KILL", "DREIFACH-KILL"},
-    {"QUADRA KILL", "VIERFACH-KILL"},
-    {"{} KILLS", "{} KILLS"},
+    {"Marker, streak and sound per kill.", "Marker, Serie und Ton pro Kill."},
+    {"Marks a kill on your crosshair, counts your streak and plays a sound. A kill counts as yours when you hit "
+     "the target, or a crystal next to it, shortly before it died.",
+     "Markiert einen Kill am Fadenkreuz, zählt deine Serie und spielt einen Ton. Ein Kill zählt als deiner, wenn du das Ziel "
+     "oder einen Kristall daneben kurz vorher getroffen hast."},
+    {"Kill", "Kill"},
+    {"{} kills", "{} Kills"},
     {"{} this session", "{} in dieser Sitzung"},
     {"Kills this session: {}", "Kills in dieser Sitzung: {}"},
     {"Try it", "Ausprobieren"},
-    {"The box plays two hits and a kill with your settings. Try it shows a kill on the whole screen and "
-     "plays its sound; twice in a row makes a double kill. Tries are not counted.",
-     "Die Vorschau spielt zwei Treffer und einen Kill mit deinen Einstellungen. Ausprobieren zeigt einen Kill auf dem "
-     "ganzen Bildschirm und spielt seinen Ton; zweimal hintereinander gibt einen Doppel-Kill. Versuche zählen nicht."},
-    {"Counts as your kill", "Zählt als dein Kill"},
-    {"Hit within", "Treffer innerhalb"},
-    {"%d s", "%d s"},
+    {"Shows a kill with your settings and plays its sound. Press again for a streak. Tries are not counted.",
+     "Zeigt einen Kill mit deinen Einstellungen und spielt seinen Ton. Noch einmal drücken gibt eine Serie. Versuche zählen nicht."},
+    {"Kill notice", "Kill-Anzeige"},
+    {"Show a notice", "Kill-Anzeige zeigen"},
+    {"It says", "Text"},
+    {"Number", "Zahl"},
+    {"Words", "Wörter"},
+    {"Your own", "Eigener"},
+    {"Icon", "Symbol"},
+    {"What you used", "Deine Waffe"},
+    {"Sword", "Schwert"},
+    {"End Crystal", "End-Crystal"},
+    {"No icon", "Keins"},
+    {"Text color", "Textfarbe"},
+    {"One mark per kill", "Ein Zeichen pro Kill"},
+    {"A small mark for every kill of the streak, ten at most.", "Ein kleines Zeichen für jeden Kill der Serie, höchstens zehn."},
+    {"Kills this session", "Kills dieser Sitzung"},
+    {"Time left for the streak", "Restzeit der Serie"},
+    {"A bar that runs out while the next kill still counts for the streak.",
+     "Ein Balken, der abläuft, solange der nächste Kill noch zur Serie zählt."},
+    {"Stay until the streak ends", "Stehen lassen, bis die Serie endet"},
+    {"Shown for", "Sichtbar für"},
     {"%.1f s", "%.1f s"},
-    {"A player you hit within these seconds before they die, or who stood near a crystal you hit in the "
-     "last 5 seconds. Servers that never let a player really die (straight back to spawn or into "
-     "spectator) tell the game no death, so nothing shows there.",
-     "Ein Spieler, den du in diesen Sekunden vor seinem Tod getroffen hast, oder der nah an einem Kristall stand, den "
-     "du in den letzten 5 Sekunden geschlagen hast. Server, auf denen niemand wirklich stirbt (direkt zurück zum "
-     "Spawn oder in den Zuschauermodus), melden dem Spiel keinen Tod, dort zeigt sich also nichts."},
-    {"Streak within", "Serie innerhalb"},
-    {"Marker", "Marker"},
+    {"%d s", "%d s"},
+    {"Marker on the crosshair", "Marker am Fadenkreuz"},
     {"Cross", "Kreuz"},
     {"Sparks", "Funken"},
     {"Both", "Beides"},
-    {"None", "Keiner"},
+    {"No marker", "Keiner"},
     {"Marker size", "Marker-Größe"},
-    {"A small marker on every hit", "Ein kleiner Marker bei jedem Treffer"},
-    {"Edge flash", "Rand-Blitz"},
-    {"Off", "Aus"},
-    {"Colour", "Farbe"},
-    {"Accent", "Akzent"},
+    {"Length of the arms", "Länge der Arme"},
+    {"Distance to the middle", "Abstand zur Mitte"},
+    {"Marker stays for", "Marker bleibt"},
+    {"Color of marker and effects", "Farbe von Marker und Effekten"},
+    {"Accent", "Akzentfarbe"},
     {"White", "Weiß"},
     {"Red", "Rot"},
     {"Pink", "Rosa"},
     {"Gold", "Gold"},
     {"Purple", "Lila"},
-    {"Mint", "Mint"},
-    {"Sky", "Himmelblau"},
-    {"Marker, flash, burst and line take this colour.", "Marker, Blitz, Effekt und Zeile nehmen diese Farbe."},
-    {"Marker, flash, burst and line take the menu's accent colour.",
-     "Marker, Blitz, Effekt und Zeile nehmen die Akzentfarbe des Menüs."},
-    {"Burst", "Effekt"},
+    {"Mint", "Minze"},
+    {"Sky", "Himmel"},
+    {"Every hit", "Bei jedem Treffer"},
+    {"A small marker on every hit", "Ein kleiner Marker bei jedem Treffer"},
+    {"Like the kill marker", "Wie der Kill-Marker"},
+    {"Color on a hit", "Farbe beim Treffer"},
+    {"A sound on every hit", "Ein Ton bei jedem Treffer"},
+    {"Animals and mobs too", "Auch Tiere und Mobs"},
+    {"Off, only hits on players and their deaths count.", "Aus zählen nur Treffer auf Spieler und ihr Tod."},
+    {"Kill sound", "Kill-Ton"},
+    {"Play a sound", "Einen Ton spielen"},
+    {"Higher with each kill in a streak", "Höher mit jedem Kill einer Serie"},
+    {"More effects", "Weitere Effekte"},
+    {"Edge flash", "Rand-Blitz"},
+    {"Off", "Aus"},
+    {"The edges of the screen light up in your color for a moment.", "Die Bildschirmränder leuchten kurz in deiner Farbe auf."},
     {"Crystal shards", "Kristallsplitter"},
     {"Rings", "Ringe"},
     {"Hearts", "Herzen"},
     {"Burst size", "Effekt-Größe"},
-    {"Animations are off on the Look page, so the burst and the sparks rest; the flash, the cross and the "
-     "line still show.",
-     "Die Animationen sind auf der Seite Aussehen aus, deshalb ruhen Effekt und Funken; Blitz, Kreuz und Zeile zeigen sich "
-     "weiterhin."},
-    {"Line", "Zeile"},
-    {"Streak line", "Serien-Zeile"},
-    {"Kills this session under it", "Kills dieser Sitzung darunter"},
-    {"Shown for", "Sichtbar für"},
-    {"Kill sound", "Kill-Ton"},
-    {"Play a sound", "Einen Ton spielen"},
-    {"Higher with each kill in a streak", "Höher mit jedem Kill einer Serie"},
-    {"Hit sound", "Treffer-Ton"},
-    {"A sound on every hit on a player", "Ein Ton bei jedem Treffer auf einen Spieler"},
+    {"Animations are off on the Look page, so shards, rings, hearts and sparks rest.",
+     "Die Animationen sind auf der Seite Aussehen aus, deshalb ruhen Splitter, Ringe, Herzen und Funken."},
+    {"What counts", "Was zählt"},
+    {"Hit within", "Treffer innerhalb"},
+    {"How long before the death you hit the target, or a crystal next to it.",
+     "Wie lange vor dem Tod du das Ziel oder einen Kristall daneben getroffen hast."},
+    {"Streak within", "Serie innerhalb"},
+    {"The next kill within this time continues the streak.", "Der nächste Kill in dieser Zeit setzt die Serie fort."},
+    {"Some servers never report a death to the game, for example when players respawn at once. Nothing shows there.",
+     "Manche Server melden dem Spiel keinen Tod, zum Beispiel wenn man sofort neu spawnt. Dort zeigt sich nichts."},
 };
 static const i18n::Table table(german);

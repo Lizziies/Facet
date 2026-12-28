@@ -597,11 +597,9 @@ uintptr_t registerNotification(uintptr_t bag, uintptr_t source, uintptr_t target
 
 UiBoost::UiBoost()
     : Module("UI Boost",
-             "Server menus, scoreboards and HUDs from a resource pack can make the game build many UI elements in a "
-             "row, which shows up as dropped frames. Server Lag Fix lets Minecraft set those elements up with fewer "
-             "copies, spreads bursts of chat lines over a few frames and skips popup texts that only repeat the one "
-             "already on screen. What you see stays the same.") {
-    present("Server Lag Fix", "Utility", "boost", "Fewer frame drops from heavy server UIs.");
+             "Server menus and scoreboards from a resource pack can drop frames. This lets Minecraft build them with less "
+             "work. What you see stays the same.") {
+    present("Server Lag Fix", "Utility", "boost", "Fewer stutters from server menus.");
     self = this;
     const auto base = reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr));
     auto* nt = reinterpret_cast<IMAGE_NT_HEADERS64*>(base + reinterpret_cast<IMAGE_DOS_HEADER*>(base)->e_lfanew);
@@ -645,24 +643,8 @@ void UiBoost::readSettings() {
 bool UiBoost::available() const { return installed; }
 
 void UiBoost::drawSettings() {
-    bool hide = hidePopups.load();
-    if (theme::toggleRow("Hide server popup texts", hide, requestsHooked)) {
-        hidePopups = !hide;
-        settings()["hidePopups"] = !hide;
-        saved();
-    }
-    theme::hint("Some servers send a popup text above the hotbar many times a second, and their resource pack "
-                "rebuilds a whole element for each one. Hiding them removes those frame drops, but you no longer see "
-                "what the server writes there.");
-    bool pace = paceChat.load();
-    if (theme::toggleRow("Spread chat bursts", pace, chatHooked)) {
-        paceChat = !pace;
-        settings()["paceChat"] = !pace;
-        saved();
-    }
-    theme::hint("When a server sends several chat lines at once, Minecraft builds them all in one frame, which can "
-                "freeze the game for a moment with a heavy resource pack. This builds them one frame after the other "
-                "instead, a few milliseconds apart.");
+    flag("Spread chat bursts", paceChat, "paceChat", "Several chat lines at once are built one frame after the other, a few milliseconds apart.", settable(chatHooked));
+    flag("Hide server popup texts", hidePopups, "hidePopups", "The text some servers show above the hotbar. Fewer frame drops, but you no longer see it.", settable(requestsHooked));
     theme::hint("Turn Server Lag Fix off if a server menu ever looks wrong.");
 }
 
@@ -671,30 +653,18 @@ unsigned uiboost::takeBuilt() { return builtThisSecond.exchange(0); }
 unsigned uiboost::takeChat() { return chatThisSecond.exchange(0); }
 
 static const i18n::Entry german[] = {
-    {"Fewer frame drops from heavy server UIs.", "Weniger FPS-Einbrüche durch aufwendige Server-UIs."},
-    {"Server menus, scoreboards and HUDs from a resource pack can make the game build many UI elements in a row, "
-     "which shows up as dropped frames. Server Lag Fix lets Minecraft set those elements up with fewer copies, spreads "
-     "bursts of chat lines over a few frames and skips popup texts that only repeat the one already on screen. "
-     "What you see stays the same.",
-     "Menüs, Scoreboards und HUDs aus dem Ressourcenpaket eines Servers können das Spiel viele UI-Elemente "
-     "hintereinander bauen lassen, das merkst du als FPS-Einbrüche. Server Lag Fix lässt Minecraft diese Elemente mit "
-     "weniger Kopien aufbauen, verteilt mehrere Chatzeilen auf ein paar Frames und überspringt Popup-Texte, die "
-     "nur den schon sichtbaren wiederholen. Was du siehst, bleibt gleich."},
+    {"Fewer stutters from server menus.", "Weniger Ruckler bei Server-Menüs."},
     {"Spread chat bursts", "Chat-Schübe verteilen"},
-    {"When a server sends several chat lines at once, Minecraft builds them all in one frame, which can freeze the "
-     "game for a moment with a heavy resource pack. This builds them one frame after the other instead, a few "
-     "milliseconds apart.",
-     "Schickt ein Server mehrere Chatzeilen auf einmal, baut Minecraft alle im selben Frame, und mit einem "
-     "aufwendigen Ressourcenpaket hängt das Spiel dann kurz. Das hier baut sie stattdessen Frame für Frame, nur "
-     "ein paar Millisekunden versetzt."},
     {"Hide server popup texts", "Popup-Texte vom Server ausblenden"},
-    {"Some servers send a popup text above the hotbar many times a second, and their resource pack rebuilds a whole "
-     "element for each one. Hiding them removes those frame drops, but you no longer see what the server writes "
-     "there.",
-     "Manche Server schicken mehrmals pro Sekunde einen Popup-Text über die Hotbar, und ihr Ressourcenpaket baut "
-     "dafür jedes Mal ein ganzes Element neu. Ausblenden nimmt diese FPS-Einbrüche weg, dafür siehst du nicht mehr, "
-     "was der Server dort schreibt."},
     {"Turn Server Lag Fix off if a server menu ever looks wrong.",
      "Schalte Server Lag Fix aus, falls ein Server-Menü einmal falsch aussieht."},
+    {"Server menus and scoreboards from a resource pack can drop frames. This lets Minecraft build them with less work. What "
+     "you see stays the same.",
+     "Servermenüs und Anzeigetafeln aus einem Resource Pack können Bilder kosten. Damit baut Minecraft sie mit weniger Arbeit "
+     "auf. Was du siehst, bleibt gleich."},
+    {"Several chat lines at once are built one frame after the other, a few milliseconds apart.",
+     "Mehrere Chat-Zeilen auf einmal werden Bild für Bild aufgebaut, mit wenigen Millisekunden Abstand."},
+    {"The text some servers show above the hotbar. Fewer frame drops, but you no longer see it.",
+     "Der Text, den manche Server über der Hotbar zeigen. Weniger Ruckler, aber du siehst ihn nicht mehr."},
 };
 static const i18n::Table table(german);

@@ -3,6 +3,7 @@
 #include "Module.hpp"
 #include "game/Game.hpp"
 #include "game/Inventory.hpp"
+#include "ui/Hud.hpp"
 
 #include <windows.h>
 
@@ -51,7 +52,12 @@ public:
     void onEnable() override;
     void onDisable() override;
     void onFrame(ImDrawList* draw) override;
+    void drawTop() override;
+    void drawText() override;
     void drawSettings() override;
+    void drawRare() override;
+    void preview() override;
+    float picture() const override { return 176.f; }
     void readSettings() override;
     // shows a card with made-up numbers, so the settings can be seen
     void sample();
@@ -73,7 +79,8 @@ private:
     void tick(uintptr_t player);
     void begin(ULONGLONG now);
     void finish();
-    float scale() const;
+    std::array<bool, 8> shows() const;
+    ImVec2 spot(ImVec2 size) const;
     void showCard(const Recap& r);
     void history();
     void load();
@@ -100,11 +107,8 @@ private:
     std::atomic<int> stay_{10};
     std::atomic<int> quiet_{8};
     std::atomic<int> shortest_{5};
-    std::atomic<int> size_{100};
-    std::atomic<int> numScale_{100}, textScale_{100};
-    std::atomic<int> where_{0};
-    std::atomic<int> hideDelayMs_{0};
-    std::atomic<bool> showInMenus_{false};
+    std::atomic<int> where_{0}, columns_{1};
+    hud::Place place_{60, 200};
     std::atomic<bool> showHits_{true}, showCrystals_{true}, showPops_{true}, showCps_{true}, showPing_{true}, showItems_{true};
     std::atomic<bool> showDealt_{true}, countUp_{true};
     // 0: "Fight over", 1: who won the pops

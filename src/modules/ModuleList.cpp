@@ -1,192 +1,366 @@
 #include "ModuleList.hpp"
+#include "core/Client.hpp"
 #include "core/Lang.hpp"
-#include "ui/Hud.hpp"
+#include "core/PerThread.hpp"
 #include "ui/Logo.hpp"
 #include "ui/Theme.hpp"
-#include "ui/Ui.hpp"
 
 #include <algorithm>
-#include <cfloat>
+#include <bit>
 #include <cmath>
+#include <format>
 
 namespace {
 
-constexpr const char* orders[] = {"Longest first", "A to Z"};
+constexpr const char* orders[] = {"Longest first", "A to Z", "By category"};
+constexpr const char* cases[] = {"Normal", "small", "LARGE"};
+constexpr const char* marks[] = {"No mark", "Dot", "Line"};
+constexpr const char* colors[] = {"Normal", "Accent", "Fade", "By category", "Custom"};
+constexpr int colorAt[] = {0, 1, 2, 4, 3};
+enum Color { White, Accent, Fade, Custom, Category };
+enum Mark { NoMark, Dot, Line };
+constexpr size_t sampleRows = 6, mostRows = 40;
 
-struct Metrics {
-    float rowH, text, padX, bar, markH, markGap;
+struct Group {
+    const char* name;
+    unsigned rgb;
 };
+constexpr Group groups[] = {{"Crystal", 0xE9A6FF}, {"Combat", 0xFF9A9A}, {"Totem", 0xFFD98A}, {"HUD", 0x9CCBFF}, {"Visual", 0x9BE8C4}, {"Utility", 0xD3D0DA}};
 
-Metrics metrics(float k, float mul) {
-    float text = 14.f * k * mul;
-    float rowH = std::max(std::round(19.f * k), std::ceil(text * 1.35f));
-    return {rowH, text, std::round(8.f * k), std::max(1.f, std::round(2.f * k)), std::round(11.f * k), std::round(7.f * k)};
+size_t groupOf(const Module* m) {
+    const auto at = std::ranges::find(groups, m->category(), &Group::name);
+    return at == std::end(groups) ? std::size(groups) - 1 : size_t(at - groups);
 }
 
 float approach(float from, float to, float step) { return from < to ? std::min(to, from + step) : std::max(to, from - step); }
 
-ImU32 blend(ImU32 a, ImU32 b, float t) {
-    ImVec4 x = ImGui::ColorConvertU32ToFloat4(a), y = ImGui::ColorConvertU32ToFloat4(b);
-    return ImGui::ColorConvertFloat4ToU32({x.x + (y.x - x.x) * t, x.y + (y.y - x.y) * t, x.z + (y.z - x.z) * t, x.w + (y.w - x.w) * t});
+ImU32 fadeAt(float t) {
+    float h, s, v;
+    const ImVec4 from = ImGui::ColorConvertU32ToFloat4(theme::accent2(1.f));
+    ImGui::ColorConvertRGBtoHSV(from.x, from.y, from.z, h, s, v);
+    ImVec4 to{0.f, 0.f, 0.f, 1.f};
+    ImGui::ColorConvertHSVtoRGB(std::fmod(h - 0.36f * t + 1.f, 1.f), std::max(s, 0.35f), v, to.x, to.y, to.z);
+    return ImGui::ColorConvertFloat4ToU32(to);
 }
+
+std::string lettered(std::string text, int how) {
+    if (how) std::ranges::transform(text, text.begin(), [how](unsigned char c) { return char(how == 1 ? std::tolower(c) : std::toupper(c)); });
+    return text;
+}
+
+int keyOf(const Module* m) { return m->bind() ? m->bind() : m->holdKey(); }
 
 }
 
 ModuleList::ModuleList()
-    : Module("Module List",
-             "Shows which Facet modules are on, as a list in a corner of the screen with the Facet wordmark on top. A "
-             "module slides in when you turn it on and out when you turn it off. Drag the list anywhere; on the right "
-             "half of the screen it lines up to the right.") {
-    present("Module List", "HUD", "list", "Which Facet modules are on, at a glance.");
-    hud::add({this, &place_, [this](float k) { return measure(k, rows(k)); }, [this](ImVec2 size) { return spot(size); },
-              [this](ImDrawList* d, ImVec2 at, float k, float alpha) { paint(d, at, k, alpha, false, rows(k)); }});
+    : Module("Module List", "Lists the modules that are on. It takes as many lines as fit above the next display and says how many are left.") {
+    present("Module List", "HUD", "list", "What is on, at a glance.");
+    place_.grows = true;
+    hud::add({this, &place_, [this](float k) { return measure(k); }, [this](ImVec2 size) { return spot(size); },
+              [this](ImDrawList* d, ImVec2 at, float k, float alpha) { paint(d, at, k, alpha, false); }, hud::Kind::Growing});
 }
 
 void ModuleList::readSettings() {
-    mark_ = setting("wordmark", true);
+    wordmark_ = setting("wordmark", true);
     helpers_ = setting("helpers", false);
+    displays_ = setting("displays", true);
+    keys_ = setting("keys", false);
     order_ = std::clamp(setting("order", 0), 0, int(std::size(orders)) - 1);
+    letters_ = std::clamp(setting("letters", 0), 0, int(std::size(cases)) - 1);
+    color_ = std::clamp(setting("color", -1), -1, int(Category));
+    own_.load(settings(), "colorCustom");
+    mark_ = std::clamp(setting("mark", -1), -1, int(Line));
+    join_ = std::clamp(setting("join", -1), -1, 1);
+    most_ = std::clamp(setting("most", 0), 0, int(mostRows));
+    hidden_ = setting("hidden", std::vector<std::string>{});
+    changed_++;
     place_.load(settings());
 }
 
-// the helpers that start on (Server Lag Fix, Settings Guard) would sit in every list, so they stay out unless asked
-bool ModuleList::listed(const Module* m) const { return m != this && (helpers_ || !m->startsEnabled()); }
+int ModuleList::color(bool boxed) const { return color_ >= 0 ? color_.load() : boxed ? int(White) : int(Accent); }
 
-// every module that can show up, in the chosen order; the box keeps room for all of them, so the list grows from its
-// top edge instead of moving around
-std::vector<ModuleList::Row> ModuleList::rows(float k) const {
-    Metrics m = metrics(k, place_.textMul());
-    std::vector<Row> out;
-    for (auto* mod : modules::all()) {
-        if (!listed(mod) || !mod->available()) continue;
-        float w = theme::regular()->CalcTextSizeA(m.text, FLT_MAX, 0.f, mod->title().c_str()).x;
-        out.push_back({mod, std::round(w + m.padX * 2.f + m.bar)});
+int ModuleList::markOf(bool joined) const { return mark_ >= 0 ? mark_.load() : joined && place_.face().style != look::Card ? int(Dot) : int(NoMark); }
+
+ModuleList::Sizes ModuleList::sizes(float k) const {
+    const look::Look& l = place_.face();
+    const float room = float(l.room) / 100.f;
+    Sizes z{look::title(l, 14.5f * k * l.grown * place_.textMul()), look::words(l, 11.5f * k * l.grown * place_.textMul())};
+    const float letters = z.type.base - z.type.top;
+    z.boxed = l.rows && l.boxAlpha > 0;
+    z.joined = z.boxed && (join_ < 0 ? l.joined : join_ == 1);
+    z.rowH = std::round(letters + (z.joined ? 14.f : z.boxed ? float(l.line) * room : 12.f) * k);
+    z.gap = z.joined ? 0.f : z.boxed ? std::round(float(l.gap) * (l.style > look::Soft ? 1.f : 0.7f) * k) : std::round(k);
+    z.padX = z.boxed ? std::round((l.style > look::Soft ? float(l.side) : 13.f) * k * room) : 0.f;
+    z.padY = z.joined ? std::round(7.f * k * room) : 0.f;
+    z.mark = markOf(z.joined) == NoMark ? 0.f : std::round(z.boxed && !z.joined ? 11.f * k : 13.f * k);
+    z.markH = std::round(11.f * k);
+    z.markGap = std::round(9.f * k);
+    return z;
+}
+
+bool ModuleList::listed(const Module* m) const {
+    if (m == this || !m->loaded() || !m->listed() || (!helpers_ && m->startsEnabled()) || (!displays_ && hud::has(m))) return false;
+    return std::ranges::find(hidden_, m->name()) == hidden_.end();
+}
+
+const std::vector<ModuleList::Row>& ModuleList::rows(const Sizes& z) const {
+    const auto& all = modules::all();
+    uint64_t now = changed_;
+    auto mix = [&now](uint64_t v) { now = (now ^ v) * 1099511628211ull; };
+    for (uint64_t v : {uint64_t(z.type.font->FontId), uint64_t(z.side.font->FontId), uint64_t(std::bit_cast<uint32_t>(z.type.size)), uint64_t(std::bit_cast<uint32_t>(z.padX)),
+                       uint64_t(std::bit_cast<uint32_t>(z.mark)), uint64_t(i18n::current()), uint64_t(all.size())})
+        mix(v);
+    for (const Module* m : all) mix(uint64_t(keys_ ? keyOf(m) : 0) << 2 | uint64_t(m->loaded()) << 1 | uint64_t(m->works()));
+    if (std::exchange(rowsFor_, now) == now) return rows_;
+    rows_.clear();
+    for (size_t i = 0; i < all.size(); i++) {
+        const Module* m = all[i];
+        if (!listed(m) || !m->works()) continue;
+        Row r{m, i, lettered(m->title(), letters_), keys_ && keyOf(m) ? theme::keyName(keyOf(m)) : std::string{}};
+        r.textW = look::width(z.type, r.text);
+        const float key = r.key.empty() ? 0.f : look::width(z.side, r.key) + std::round(z.type.size * 0.5f);
+        r.width = std::round(r.textW + key + z.padX * 2.f + z.mark);
+        r.hue = theme::rgba(groups[groupOf(m)].rgb, 1.f);
+        rows_.push_back(std::move(r));
     }
-    if (order_ == 0) std::stable_sort(out.begin(), out.end(), [](const Row& a, const Row& b) { return a.width > b.width; });
-    else std::stable_sort(out.begin(), out.end(), [](const Row& a, const Row& b) { return a.module->title() < b.module->title(); });
-    return out;
+    std::ranges::stable_sort(rows_, [this](const Row& a, const Row& b) {
+        if (order_ == 2 && groupOf(a.module) != groupOf(b.module)) return groupOf(a.module) < groupOf(b.module);
+        return order_ == 1 ? a.module->title() < b.module->title() : a.width > b.width;
+    });
+    return rows_;
 }
 
-// The box has room for what is on (or six rows of the preview), so a client with 46 modules reserves no full column.
-int ModuleList::rowsShown(const std::vector<Row>& list) {
-    const auto on = std::ranges::count_if(list, [](const Row& r) { return r.module->active(); });
-    return std::clamp(int(on > 0 ? on : std::min<size_t>(list.size(), 6)), 1, 14);
+std::string ModuleList::more(size_t left) const { return i18n::fmt("+{} more", left); }
+
+size_t ModuleList::most(const Sizes& z, float k) const {
+    const size_t asked = most_ ? size_t(most_) : mostRows + size_t(20);
+    if (hud::alone()) return std::min(asked, sampleRows);
+    const float share = k / std::max(0.01f, place_.scale());
+    const float free = hud::roomFor(place_, spot({}), 90.f * place_.scale()) * share - (wordmark_ ? z.markH + z.markGap : 0.f) - z.padY * 2.f;
+    return std::clamp(size_t(std::max(0.f, (free + z.gap) / (z.rowH + z.gap))), size_t(1), asked);
 }
 
-ImVec2 ModuleList::measure(float k, const std::vector<Row>& list) const {
-    Metrics m = metrics(k, place_.textMul());
-    float w = mark_ ? std::round(logo::width(m.markH)) : 0.f;
-    for (auto& r : list) w = std::max(w, r.width);
-    float header = mark_ ? m.markH + m.markGap : 0.f;
-    return {w, std::round(header + m.rowH * float(rowsShown(list)))};
-}
-
-ImVec2 ModuleList::spot(ImVec2 size) const {
-    float margin = std::round(12.f * ui::scale());
-    return {std::floor(ImGui::GetIO().DisplaySize.x - size.x - margin), margin};
-}
-
-void ModuleList::paint(ImDrawList* d, ImVec2 at, float k, float alpha, bool live, const std::vector<Row>& list) {
-    Metrics m = metrics(k, place_.textMul());
-    ImVec2 box = measure(k, list);
-    auto& io = ImGui::GetIO();
-    bool right = at.x + box.x * 0.5f > io.DisplaySize.x * 0.5f;
-    bool up = at.y + box.y * 0.5f > io.DisplaySize.y * 0.5f;
-    float edge = right ? at.x + box.x : at.x;
-
-    float y = up ? at.y + box.y : at.y;
-    if (mark_) {
-        float w = logo::width(m.markH);
-        float x = std::round(right ? edge - w : edge);
-        float my = up ? y - m.markH : y;
-        logo::draw(d, {x, std::round(my)}, m.markH, alpha, true);
-        y += up ? -(m.markH + m.markGap) : m.markH + m.markGap;
-    }
-
-    auto& all = modules::all();
-    const int room = rowsShown(list);
-    const bool anyOn = std::ranges::any_of(list, [](const Row& r) { return r.module->active(); });
-    int lit = 0;
+ImVec2 ModuleList::measure(const Sizes& z, float k) const {
+    const auto& list = rows(z);
+    const bool any = std::ranges::any_of(list, [](const Row& r) { return r.module->active(); });
+    const size_t room = most(z, k);
+    size_t n = 0;
+    float w = wordmark_ ? std::round(logo::width(z.markH)) : 0.f;
     for (auto& r : list) {
-        if (!live && lit >= room) break;
-        if (!live && anyOn && !r.module->active()) continue;
-        size_t index = size_t(std::find(all.begin(), all.end(), r.module) - all.begin());
-        float t = live ? (index < shown_.size() ? shown_[index] : 0.f) : 1.f;
-        if (t <= 0.f) continue;
-        float e = t * t * (3.f - 2.f * t), a = alpha * e;
-        float slide = std::round((1.f - e) * r.width * 0.6f);
-        float x0 = right ? edge - r.width + slide : edge - slide, x1 = x0 + r.width;
-        float top = std::round(up ? y - m.rowH : y);
-        ImU32 accent = blend(theme::accent(a), theme::accent2(a), std::min(1.f, float(lit) / 6.f));
-        d->AddRectFilled({x0, top}, {x1, top + m.rowH}, theme::panel(0.72f * a));
-        if (right) d->AddRectFilled({x1 - m.bar, top}, {x1, top + m.rowH}, accent);
-        else d->AddRectFilled({x0, top}, {x0 + m.bar, top + m.rowH}, accent);
-        ImVec2 tt = theme::regular()->CalcTextSizeA(m.text, FLT_MAX, 0.f, r.module->title().c_str());
-        float tx = right ? x1 - m.bar - m.padX - tt.x : x0 + m.bar + m.padX;
-        d->AddText(theme::regular(), m.text, {std::round(tx), std::round(top + (m.rowH - tt.y) * 0.5f)}, theme::text(a), r.module->title().c_str());
-        y += (up ? -m.rowH : m.rowH) * e;
+        if (any ? !r.module->active() : n >= sampleRows) continue;
+        if (++n <= room) w = std::max(w, r.width);
+    }
+    const float lines = float(std::clamp(n, size_t(1), room));
+    return {w, std::round((wordmark_ ? z.markH + z.markGap : 0.f) + z.padY * 2.f + z.rowH * lines + z.gap * (lines - 1.f))};
+}
+
+ImVec2 ModuleList::spot(ImVec2 size) const { return {std::floor(ImGui::GetIO().DisplaySize.x - size.x - look::margin()), look::margin()}; }
+
+void ModuleList::paint(ImDrawList* d, ImVec2 at, float k, float alpha, bool live) const {
+    const look::Look& l = place_.face();
+    const Sizes z = sizes(k);
+    const auto& list = rows(z);
+    const ImVec2 all = measure(z, k);
+    const bool placed = place_.moved() && !hud::alone();
+    const bool right = placed ? place_.x >= 0.5f : at.x + all.x * 0.5f > hud::middle().x, up = placed && place_.y >= 0.5f;
+    const float edge = right ? at.x + all.x : at.x;
+    float y = up ? at.y + all.y : at.y;
+    if (wordmark_) {
+        const float w = logo::width(z.markH);
+        logo::draw(d, {std::round(right ? edge - w : edge), std::round(up ? y - z.markH : y)}, z.markH, alpha, true);
+        y += up ? -(z.markH + z.markGap) : z.markH + z.markGap;
+    }
+
+    struct Shown {
+        const Row* row;
+        float ease;
+    };
+    auto& shown = perThread<std::vector<Shown>, struct ShownRows>();
+    shown.clear();
+    const bool any = std::ranges::any_of(list, [](const Row& r) { return r.module->active(); });
+    const size_t room = most(z, k);
+    for (const Row& r : list) {
+        if (!live && (any ? !r.module->active() : shown.size() >= sampleRows)) continue;
+        const float t = live ? (r.index < shown_.size() ? shown_[r.index] : 0.f) : 1.f;
+        if (t > 0.f) shown.push_back({&r, t * t * (3.f - 2.f * t)});
+    }
+    if (shown.empty()) return;
+    Row rest{};
+    if (shown.size() > room) {
+        rest.text = more(shown.size() - room + 1);
+        rest.textW = look::width(z.type, rest.text);
+        rest.width = std::round(rest.textW + z.padX * 2.f + z.mark);
+        shown.resize(room);
+        shown.back() = {&rest, 1.f};
+    }
+
+    if (z.joined) {
+        float w = 0.f, h = z.padY * 2.f;
+        for (auto& s : shown) {
+            w = std::max(w, s.row->width * s.ease);
+            h += z.rowH * s.ease;
+        }
+        w = std::round(w);
+        h = std::round(h);
+        look::Box box{{right ? edge - w : edge, up ? y - h : y}, {right ? edge : edge + w, up ? y : y + h}};
+        box.right = right;
+        box.strip = true;
+        look::box(d, l, box, k, alpha * shown.front().ease);
+        y += up ? -z.padY : z.padY;
+    }
+    const int picked = color(z.boxed), mark = markOf(z.joined);
+    int lit = 0;
+    for (auto& s : shown) {
+        const Row& r = *s.row;
+        const float a = alpha * s.ease, slide = std::round((1.f - s.ease) * r.width * 0.5f);
+        const float x0 = right ? edge - r.width + slide : edge - slide, x1 = x0 + r.width, top = std::round(up ? y - z.rowH : y);
+        if (z.boxed && !z.joined) {
+            look::Box box{{x0, top}, {x1, top + z.rowH}};
+            box.right = right;
+            box.strip = true;
+            box.round = l.style > look::Soft ? 1.f : 0.85f;
+            look::box(d, l, box, k, a);
+        }
+        const float middle = top + z.rowH * 0.5f;
+        const ImU32 hue = r.module ? r.hue : look::quiet(l, z.boxed);
+        if (mark == Dot) {
+            const float dot = std::max(1.5f, 2.4f * k);
+            d->AddCircleFilled({right ? x1 - z.padX - dot : x0 + z.padX + dot, middle}, dot, look::fade(picked == Category ? hue : theme::accent(1.f), a));
+        } else if (mark == Line) {
+            const float wide = std::max(2.f, std::round(2.5f * k)), x = right ? x1 - (z.boxed ? z.padX * 0.55f : 0.f) - wide : x0 + (z.boxed ? z.padX * 0.55f : 0.f);
+            const float inside = z.boxed && !z.joined ? std::round(z.rowH * 0.22f) : 0.f;
+            d->AddRectFilled({std::round(x), top + inside}, {std::round(x) + wide, top + z.rowH - inside + (z.boxed ? 0.f : z.gap)}, look::fade(picked == Category ? hue : theme::accent(1.f), a));
+        }
+        const ImU32 ink = !r.module         ? look::quiet(l, z.boxed)
+                          : picked == White ? look::ink(l, z.boxed)
+                                              : look::legible(l, z.boxed, picked == Accent     ? theme::accent2(1.f)
+                                                                          : picked == Custom   ? theme::rgba(own_.rgb(), 1.f)
+                                                                          : picked == Category ? hue
+                                                                                               : fadeAt(std::min(1.f, float(lit) / 9.f)));
+        const float text = right ? x1 - z.padX - z.mark - r.textW : x0 + z.padX + z.mark;
+        look::put(d, l, z.type, {text, middle}, ink, r.text, k, a);
+        if (!r.key.empty()) look::put(d, l, z.side, {right ? x0 + z.padX : x1 - z.padX - look::width(z.side, r.key), middle}, look::quiet(l, z.boxed), r.key, k, a * 0.85f);
+        y += (up ? -1.f : 1.f) * (z.rowH + z.gap) * s.ease;
         lit++;
     }
 }
 
+uint64_t ModuleList::print(const Sizes& z, ImVec2 at, ImVec2 size, float k) const {
+    Print p;
+    p.add(rowsFor_, look::changes(), theme::accent(1.f), theme::accent2(1.f), ImGui::GetIO().Fonts->TexData->UniqueID, ImGui::GetIO().DisplaySize.x);
+    p.add(at.x, at.y, size.x, size.y, k, place_.x.load(), place_.y.load(), place_.opacity.load(), most(z, k));
+    p.add(color_.load(), own_.rgb(), mark_.load(), join_.load(), int(wordmark_.load()), z.rowH, z.gap, z.padY, z.side.size);
+    for (float t : shown_) p.add(t);
+    return p.value();
+}
+
 void ModuleList::onFrame(ImDrawList* draw) {
     if (!place_.visible()) return;
-    auto& all = modules::all();
+    const auto& all = modules::all();
     shown_.resize(all.size(), 0.f);
-    float step = ImGui::GetIO().DeltaTime / 0.16f;
+    const float step = client::schemeChoice().motion ? ImGui::GetIO().DeltaTime / 0.16f : 1.f;
+    bool moving = false;
     for (size_t i = 0; i < all.size(); i++) {
-        bool on = all[i]->active() && listed(all[i]);
-        shown_[i] = approach(shown_[i], on ? 1.f : 0.f, step);
+        shown_[i] = approach(shown_[i], all[i]->active() ? 1.f : 0.f, step);
+        moving |= shown_[i] > 0.f && shown_[i] < 1.f;
     }
-    float k = place_.scale();
-    // the rows measure every title, so they are worked out once a frame
-    const auto list = rows(k);
-    ImVec2 size = measure(k, list);
-    int from = draw->VtxBuffer.Size;
-    paint(draw, place_.at(size, spot(size)), k, 1.f, true, list);
+    const float k = place_.scale();
+    const Sizes z = sizes(k);
+    const ImVec2 size = measure(z, k), at = place_.at(size, spot(size));
+    const uint64_t key = moving ? 0 : print(z, at, size, k);
+    if (key && kept_.draw(draw, key)) return;
+    const int from = draw->VtxBuffer.Size;
+    if (key) kept_.begin(draw);
+    paint(draw, at, k, 1.f, true);
     hud::dim(draw, from, place_.opacity);
+    if (key) kept_.keep(draw, key);
+}
+
+void ModuleList::drawText() {
+    const look::Look& face = place_.face();
+    const bool boxed = face.rows && face.boxAlpha > 0;
+    number("At most", most_, "most", 0, int(mostRows), most_ ? "%d lines" : "What fits", "What does not fit is counted in the last line.", &place_);
+    theme::heading("Text");
+    theme::name("Color");
+    int chosen = int(std::ranges::find(colorAt, color(boxed)) - colorAt);
+    if (theme::ownChips("color", colors, chosen, own_)) {
+        color_ = colorAt[chosen];
+        settings()["color"] = color_.load();
+        if (color_ == Custom) own_.store(settings(), "colorCustom");
+        saved();
+    }
+    theme::gap();
+    if (pick("Upper or lower case", "letters", cases, letters_)) changed_++;
+    if (pick("Order", "order", orders, order_)) changed_++;
+    if (flag("Show the key", keys_, "keys", "The key that switches the module, or that you hold to use it.")) changed_++;
 }
 
 void ModuleList::drawSettings() {
-    hud::settings(place_);
-    theme::heading("Order");
-    int order = order_;
-    if (theme::chips("order", orders, order)) {
-        order_ = order;
-        settings()["order"] = order;
+    theme::heading("What is listed");
+    if (flag("Displays", displays_, "displays", "FPS, Ping, Keystrokes and the others you see on the screen anyway.")) changed_++;
+    if (flag("Server Lag Fix and Settings Guard", helpers_, "helpers", "Both are on from the start and work in the background.")) changed_++;
+    for (const Module* m : modules::all()) {
+        if (m == this || !m->active() || (!helpers_ && m->startsEnabled()) || (!displays_ && hud::has(m))) continue;
+        const auto at = std::ranges::find(hidden_, m->name());
+        const bool in = at == hidden_.end();
+        if (!theme::toggleRow(m->title().c_str(), in)) continue;
+        if (in) hidden_.push_back(m->name());
+        else hidden_.erase(at);
+        settings()["hidden"] = hidden_;
+        changed_++;
+        saved();
+        break;
+    }
+}
+
+void ModuleList::drawRare() {
+    const look::Look& face = place_.face();
+    const bool boxed = face.rows && face.boxAlpha > 0, joined = join_ < 0 ? face.joined : join_ == 1;
+    flag("Facet wordmark on top", wordmark_, "wordmark");
+    theme::name("Mark beside the name");
+    int mark = markOf(boxed && joined);
+    if (theme::chips("mark", marks, mark)) {
+        mark_ = mark;
+        settings()["mark"] = mark;
         saved();
     }
-    theme::heading("Look");
-    bool mark = mark_;
-    if (theme::toggleRow("Facet wordmark on top", mark)) {
-        mark_ = !mark;
-        settings()["wordmark"] = !mark;
-        saved();
-    }
-    bool helpers = helpers_;
-    if (theme::toggleRow("Also list Server Lag Fix and Settings Guard", helpers)) {
-        helpers_ = !helpers;
-        settings()["helpers"] = !helpers;
-        saved();
-    }
-    theme::hint("Both are on from the start and work in the background, so the list leaves them out unless you want them.");
+    theme::gap();
+    if (!boxed || !theme::toggleRow("One box around the whole list", joined)) return;
+    join_ = joined ? 0 : 1;
+    settings()["join"] = join_.load();
+    saved();
 }
 
 static const i18n::Entry german[] = {
-    {"Which Facet modules are on, at a glance.", "Welche Facet-Module an sind, auf einen Blick."},
-    {"Shows which Facet modules are on, as a list in a corner of the screen with the Facet wordmark on top. A "
-     "module slides in when you turn it on and out when you turn it off. Drag the list anywhere; on the right "
-     "half of the screen it lines up to the right.",
-     "Zeigt als Liste in einer Bildschirmecke, welche Facet-Module an sind, mit dem Facet-Schriftzug oben. Ein Modul "
-     "gleitet hinein, wenn du es anschaltest, und wieder hinaus, wenn du es ausschaltest. Du kannst die Liste überall "
-     "hinziehen; auf der rechten Bildschirmhälfte richtet sie sich nach rechts aus."},
+    {"What is on, at a glance.", "Was an ist, auf einen Blick."},
+    {"Lists the modules that are on. It takes as many lines as fit above the next display and says how many are left.",
+     "Zeigt, welche Module an sind. Die Liste nimmt so viele Zeilen, wie bis zur nächsten Anzeige passen, und sagt, wie viele noch fehlen."},
     {"Order", "Reihenfolge"},
-    {"Look", "Aussehen"},
     {"Longest first", "Längste zuerst"},
     {"A to Z", "A bis Z"},
+    {"By category", "Nach Kategorie"},
+    {"Upper or lower case", "Schreibweise"},
+    {"Normal", "Normal"},
+    {"small", "klein"},
+    {"LARGE", "GROSS"},
+    {"Show the key", "Taste zeigen"},
+    {"The key that switches the module, or that you hold to use it.", "Die Taste, die das Modul umschaltet oder die du dafür hältst."},
+    {"At most", "Höchstens"},
+    {"%d lines", "%d Zeilen"},
+    {"What fits", "Was passt"},
+    {"What does not fit is counted in the last line.", "Was nicht passt, wird in der letzten Zeile gezählt."},
+    {"+{} more", "+{} weitere"},
+    {"Fade", "Verlauf"},
+    {"Mark beside the name", "Zeichen neben dem Namen"},
+    {"No mark", "Keins"},
+    {"Dot", "Punkt"},
+    {"Line", "Strich"},
+    {"One box around the whole list", "Eine Box um die ganze Liste"},
     {"Facet wordmark on top", "Facet-Schriftzug oben"},
-    {"Also list Server Lag Fix and Settings Guard", "Auch Server Lag Fix und Settings Guard zeigen"},
-    {"Both are on from the start and work in the background, so the list leaves them out unless you want them.",
-     "Beide sind von Anfang an an und arbeiten im Hintergrund, deshalb lässt die Liste sie weg, außer du willst sie sehen."},
+    {"What is listed", "Was in der Liste steht"},
+    {"Displays", "Anzeigen"},
+    {"FPS, Ping, Keystrokes and the others you see on the screen anyway.", "FPS, Ping, Keystrokes und die anderen, die du ohnehin auf dem Bildschirm siehst."},
+    {"Server Lag Fix and Settings Guard", "Server Lag Fix und Settings Guard"},
+    {"Both are on from the start and work in the background.", "Beide sind von Anfang an an und arbeiten im Hintergrund."},
 };
 static const i18n::Table table(german);

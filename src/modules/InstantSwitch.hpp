@@ -14,8 +14,10 @@ public:
 
     bool mainHand() const { return main_; }
     bool offhand() const { return off_; }
+    float dip() const { return float(dip_) / 100.f; }
 
 private:
     std::atomic<bool> main_{true};
     std::atomic<bool> off_{true};
+    std::atomic<int> dip_{0};
 };

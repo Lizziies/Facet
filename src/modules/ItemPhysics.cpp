@@ -1,20 +1,35 @@
 #include "ItemPhysics.hpp"
+#include "Scene.hpp"
 #include "core/Lang.hpp"
+#include "core/ServerChoice.hpp"
 #include "game/RenderHooks.hpp"
 #include "ui/Theme.hpp"
 
 #include <algorithm>
 
+using serverchoice::Answer;
+using serverchoice::Topic;
+
 ItemPhysics::ItemPhysics()
     : Module("Item Physics",
-             "Lays dropped items flat on the ground instead of hovering and spinning in mid-air. Uses a fixed-size "
-             "pose table with zero ongoing allocations.") {
-    present("Item Physics", "Visual", "physics", "Dropped items rest flat on the ground instead of floating.");
+             "Dropped items lie on the ground instead of hovering and spinning.") {
+    present("Item Physics", "Visual", "physics", "Items lie flat on the ground.");
 }
 
 bool ItemPhysics::available() const { return renderhooks::itemPhysicsAvailable(); }
+bool ItemPhysics::yields() const { return serverchoice::answer(Topic::items) == Answer::off; }
+
+std::string ItemPhysics::yieldNote() const { return i18n::tr("You picked off for this server, so Item Physics rests here."); }
+
+void ItemPhysics::work() {
+    if (const int now = int(serverchoice::answer(Topic::items)); now != answer_) {
+        answer_ = now;
+        sync();
+    }
+}
 
 void ItemPhysics::sync() {
+    renderhooks::layEverywhere(serverchoice::answer(Topic::items) == Answer::on);
     renderhooks::setItemPhysics(active(), float(spin_.load()) / 100.f, float(tiltDeg_.load()), lift_.load(),
                                 float(scale_.load()) / 100.f, randomYaw_.load());
 }
@@ -31,71 +46,46 @@ void ItemPhysics::readSettings() {
 void ItemPhysics::onEnable() { sync(); }
 void ItemPhysics::onDisable() { renderhooks::setItemPhysics(false, 1.f); }
 
-void ItemPhysics::save() {
-    auto& s = settings();
-    s["spin"] = spin_.load();
-    s["tiltDeg"] = tiltDeg_.load();
-    s["lift"] = lift_.load();
-    s["scale"] = scale_.load();
-    s["randomYaw"] = randomYaw_.load();
-    saved();
-    sync();
+void ItemPhysics::preview() {
+    // the item drops, tumbles and comes to rest
+    const float t = scene::loop(3.6f), down = std::clamp((t - 0.2f) / 0.7f, 0.f, 1.f);
+    scene::Shot s;
+    s.time = t;
+    s.hand = scene::Hand::none;
+    s.drop = true;
+    s.pitch = 0.42f;
+    s.fall = 1.1f * (1.f - down * down);
+    scene::Look vanilla, mine;
+    vanilla.fov = mine.fov = 48.f;
+    mine.lying = true;
+    mine.lyingTilt = float(tiltDeg_);
+    mine.lyingY = lift_;
+    mine.dropSize = float(scale_) / 100.f;
+    mine.dropSpin = float(spin_) / 100.f;
+    mine.dropYaw = randomYaw_ ? 35.f : 0.f;
+    scene::pair(s, vanilla, s, mine);
 }
 
 void ItemPhysics::drawSettings() {
-    int sp = spin_, tilt = tiltDeg_, sc = scale_;
-    float lift = lift_;
-    bool changed = false;
+    preview();
+    number("Size", scale_, "scale", 60, 150, "%d %%");
+    number("Angle on the ground", tiltDeg_, "tiltDeg", 0, 90, "%d°", "90° lies flat, less leans up.");
+    real("Height above the ground", lift_, "lift", -0.15f, 0.25f, 0.01f, 0.f, "%+.2f");
 
-    if (theme::slider("Tumble speed", &sp, 0, 200, "%d %%", true)) changed = true;
-    theme::tooltip("How fast items spin while flying through the air before landing (0 % disables air tumble).");
-
-    if (theme::slider("Rest angle", &tilt, 0, 90, "%d °", true)) changed = true;
-    theme::tooltip("Final angle on the ground: 90 ° lies completely flat, smaller values tilt slightly upward.");
-
-    if (theme::sliderf("Ground height", &lift, -0.15f, 0.25f, 0.01f, 0.f, "%+.2f")) changed = true;
-    theme::tooltip("Adjusts how low resting items sit on blocks or slabs.");
-
-    if (theme::slider("Item size", &sc, 60, 150, "%d %%", true)) changed = true;
-    theme::tooltip("Scales dropped items on the ground without changing your held item.");
-
-    if (changed) {
-        spin_ = sp;
-        tiltDeg_ = tilt;
-        lift_ = lift;
-        scale_ = sc;
-        save();
-    }
-
-    bool ry = randomYaw_;
-    if (theme::toggleRow("Random resting direction", ry)) {
-        randomYaw_ = !ry;
-        save();
-    }
-    theme::tooltip("Gives each dropped item a natural random facing angle instead of aligning them all the same way.");
-
+    const theme::Aside more("More");
+    number("Spin while falling", spin_, "spin", 0, 200, spin_ ? "%d %%" : "Off");
+    flag("Every item turned its own way", randomYaw_, "randomYaw");
 }
 
 static const i18n::Entry german[] = {
-    {"Dropped items rest flat on the ground instead of floating.", "Fallengelassene Items liegen flach auf dem Boden."},
-    {"Lays dropped items flat on the ground instead of hovering and spinning in mid-air. Uses a fixed-size "
-     "pose table with zero ongoing allocations.",
-     "Legt fallengelassene Items flach auf den Boden statt in der Luft zu schweben. Nutzt eine feste Tabelle "
-     "ohne laufenden Speicherverbrauch."},
-    {"Tumble speed", "Drehgeschwindigkeit in der Luft"},
-    {"How fast items spin while flying through the air before landing (0 % disables air tumble).",
-     "Wie schnell sich Items im Flug vor der Landung drehen (0 % schaltet die Luft-Drehung aus)."},
-    {"Rest angle", "Auflagewinkel"},
-    {"Final angle on the ground: 90 ° lies completely flat, smaller values tilt slightly upward.",
-     "Endwinkel am Boden: 90 ° liegt komplett flach, kleinere Werte kippen das Item leicht an."},
-    {"Ground height", "Bodenhöhe"},
-    {"Adjusts how low resting items sit on blocks or slabs.",
-     "Stellt ein, wie tief liegende Items auf Blöcken oder Stufen aufliegen."},
-    {"Item size", "Item-Größe"},
-    {"Scales dropped items on the ground without changing your held item.",
-     "Skaliert fallengelassene Items am Boden, ohne dein Item in der Hand zu verändern."},
-    {"Random resting direction", "Zufällige Liegerichtung"},
-    {"Gives each dropped item a natural random facing angle instead of aligning them all the same way.",
-     "Gibt jedem Item am Boden einen eigenen Winkel, statt alle exakt gleich auszurichten."},
+    {"Items lie flat on the ground.", "Items liegen flach am Boden."},
+    {"Dropped items lie on the ground instead of hovering and spinning.",
+     "Fallengelassene Items liegen auf dem Boden, statt zu schweben und sich zu drehen."},
+    {"You picked off for this server, so Item Physics rests here.", "Du hast für diesen Server Aus gewählt, deshalb ruht Item Physics hier."},
+    {"Spin while falling", "Drehung im Fallen"},
+    {"Angle on the ground", "Winkel am Boden"},
+    {"90° lies flat, less leans up.", "90° liegt flach, weniger lehnt sich hoch."},
+    {"Height above the ground", "Höhe über dem Boden"},
+    {"Every item turned its own way", "Jedes Item anders gedreht"},
 };
 static const i18n::Table table(german);

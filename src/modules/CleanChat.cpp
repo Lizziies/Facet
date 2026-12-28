@@ -1,4 +1,6 @@
 #include "CleanChat.hpp"
+#include "ChatWords.hpp"
+#include "SoundChoice.hpp"
 #include "core/Clipboard.hpp"
 #include "core/Lang.hpp"
 #include "game/Chat.hpp"
@@ -43,8 +45,6 @@ std::string stripFormat(std::string_view text) {
 
 namespace {
 
-constexpr const char* tsFormats[] = {"HH:MM", "HH:MM:SS"};
-
 struct Span {
     std::string text;
     unsigned rgb;
@@ -58,7 +58,10 @@ struct Entry {
     std::vector<Span> spans;
     ULONGLONG at = 0;
     int count = 1;
+    bool marked = false, hidden = false;
 };
+
+constexpr unsigned plainText = 0xEDEAEE;
 
 unsigned mcColor(char code) {
     switch (std::tolower(static_cast<unsigned char>(code))) {
@@ -78,13 +81,13 @@ unsigned mcColor(char code) {
     case 'd': return 0xF783AC;
     case 'e': return 0xFFE066;
     case 'f':
-    default: return 0xEDEAEE;
+    default: return plainText;
     }
 }
 
 std::vector<Span> parseSpans(std::string_view raw) {
     std::vector<Span> out;
-    unsigned cur = 0xEDEAEE;
+    unsigned cur = plainText;
     std::string buf;
     auto flush = [&] {
         if (!buf.empty()) {
@@ -96,7 +99,7 @@ std::vector<Span> parseSpans(std::string_view raw) {
         if (uint8_t(raw[i]) == 0xC2 && i + 2 < raw.size() && uint8_t(raw[i + 1]) == 0xA7) {
             char code = raw[i + 2];
             flush();
-            if (code == 'r' || code == 'R') cur = 0xEDEAEE;
+            if (code == 'r' || code == 'R') cur = plainText;
             else if (std::isxdigit(static_cast<unsigned char>(code))) cur = mcColor(code);
             i += 2;
             continue;
@@ -106,38 +109,6 @@ std::vector<Span> parseSpans(std::string_view raw) {
     }
     flush();
     return out;
-}
-
-struct Line {
-    std::vector<Span> pieces;
-    size_t entry;
-    bool first;
-};
-
-// One message broken into lines of at most `width`; every line keeps the colours its words had.
-void wrap(const std::vector<Span>& spans, size_t entry, ImFont* font, float size, float width, std::vector<Line>& out) {
-    std::string text;
-    for (const auto& s : spans) text += s.text;
-    const char* begin = text.data();
-    const char* end = begin + text.size();
-    size_t from = out.size();
-    for (const char* at = begin; at < end;) {
-        while (at < end && (*at == ' ' || *at == '\n')) at++;
-        if (at == end) break;
-        const char* stop = std::max(font->CalcWordWrapPosition(size, at, end, width), at + 1);
-        while (stop < end && (uint8_t(*stop) & 0xC0) == 0x80) stop++;
-        stop = std::min(stop, std::find(at, end, '\n'));
-        Line line{{}, entry, out.size() == from};
-        const char* piece = begin;
-        for (const auto& s : spans) {
-            const char* a = std::max(piece, at);
-            const char* b = std::min(piece + s.text.size(), stop);
-            if (a < b) line.pieces.push_back({std::string(a, b), s.rgb});
-            piece += s.text.size();
-        }
-        out.push_back(std::move(line));
-        at = stop;
-    }
 }
 
 void stampNow(std::string& hm, std::string& hms) {
@@ -156,7 +127,7 @@ std::atomic<bool> gHideVanilla{true};
 std::atomic<bool> gStack{true};
 
 std::mutex chatLock;
-std::deque<Entry> history;
+std::deque<Entry> said;
 std::atomic<int> historyLimit{100};
 uint64_t historyRevision = 1;
 
@@ -164,9 +135,16 @@ void limitHistory(int requested) {
     int limit = std::clamp(requested, 20, 200);
     std::scoped_lock g(chatLock);
     historyLimit.store(limit);
-    while (history.size() > size_t(limit)) history.pop_front();
+    while (said.size() > size_t(limit)) said.pop_front();
     ++historyRevision;
 }
+
+bool containsCI(std::string_view hay, std::string_view needle) { return chatwords::find(hay, needle) != std::string_view::npos; }
+
+std::vector<std::string> markWords, hideWords;
+std::atomic<ULONGLONG> shownAt{0}, chimedAt{0};
+std::atomic<bool> gChime{false};
+SoundChoice chime{"mention", "pop", 60, 100};
 
 char searchBuf[96]{};
 std::string copyNotice;
@@ -182,14 +160,20 @@ bool onGameChat(const std::string& text, float, bool catchUp) {
     std::scoped_lock g(chatLock);
     if (catchUp) {
         const ULONGLONG win = gamechat::guiHooked() ? 2500 : 1500;
-        for (auto it = history.rbegin(); it != history.rend() && now - it->at <= win; ++it)
-            if (it->plain == plain) return !hide;
+        for (auto it = said.rbegin(); it != said.rend() && now - it->at <= win; ++it)
+            if (it->plain == plain) return !hide && !it->hidden;
     }
     ++historyRevision;
-    if (doStack && !history.empty() && history.back().plain == plain) {
-        history.back().count++;
-        history.back().at = now;
-        stampNow(history.back().timeHm, history.back().timeHms);
+    const bool hidden = chatwords::holdsAny(plain, hideWords), marked = !hidden && chatwords::holdsAny(plain, markWords);
+    if (!hidden) shownAt = now;
+    if (marked && gChime && !catchUp && now - chimedAt > 1500) {
+        chimedAt = now;
+        chime.play();
+    }
+    if (doStack && !said.empty() && said.back().plain == plain) {
+        said.back().count++;
+        said.back().at = now;
+        stampNow(said.back().timeHm, said.back().timeHms);
     } else {
         Entry e;
         e.raw = text;
@@ -198,26 +182,21 @@ bool onGameChat(const std::string& text, float, bool catchUp) {
         e.spans = parseSpans(text);
         e.at = now;
         e.count = 1;
-        history.push_back(std::move(e));
-        while (history.size() > size_t(historyLimit.load())) history.pop_front();
+        e.marked = marked;
+        e.hidden = hidden;
+        said.push_back(std::move(e));
+        while (said.size() > size_t(historyLimit.load())) said.pop_front();
     }
-    return !hide;
-}
-
-bool containsCI(std::string_view hay, std::string_view needle) {
-    if (needle.empty()) return true;
-    auto low = [](char c) { return char(c >= 'A' && c <= 'Z' ? c + 32 : c); };
-    return std::search(hay.begin(), hay.end(), needle.begin(), needle.end(),
-                       [&](char a, char b) { return low(a) == low(b); }) != hay.end();
+    return !hide && !hidden;
 }
 
 } // namespace
 
 CleanChat::CleanChat()
     : Module("Chat",
-             "Clean Facet-styled chat tab with custom text size, spacing, background opacity, optional borders and "
-             "timestamps, repeated-message stacking (x2, x3…), keyword highlight, live search and 1-click copy.") {
-    present("Chat", "HUD", "chat", "Customisable Facet chat with timestamps, stacking, search and copy.");
+             "Minecraft's chat in Facet's look. Repeated messages share a line, words you pick stand out or stay away, and "
+             "everything said can be searched and copied.") {
+    present("Chat", "HUD", "chat", "Timestamps, search and copy.");
     hud::add({this, &place_, [this](float k) { return measure(k); }, [this](ImVec2 size) { return spot(size); },
               [this](ImDrawList* d, ImVec2 at, float k, float alpha) { paint(d, at, k, alpha, true); }});
     owner.store(this, std::memory_order_release);
@@ -238,26 +217,52 @@ void CleanChat::readSettings() {
     showSeconds_ = setting("showSeconds", false);
     stack_ = setting("stack", true);
     keepColors_ = setting("keepColors", true);
-    showAccentBar_ = setting("showAccentBar", true);
-    showBorder_ = setting("showBorder", true);
-    textShadow_ = setting("textShadow", true);
     maxLines_ = std::clamp(setting("maxLines", 10), 4, 20);
-    fadeSec_ = std::clamp(setting("fadeSec", 12), 3, 30);
+    fadeSec_ = std::clamp(setting("fadeSec", 12), 3, 60);
+    newestFirst_ = setting("newestFirst", false);
+    markSound_ = setting("markSound", false);
+    markColor_ = std::clamp(setting("markColor", 0), 0, theme::paletteOwn);
+    markOwn_.load(settings(), "markColorCustom");
+    chime.read(settings());
+    if (markSound_) chime.prepare();
     widthPx_ = std::clamp(setting("width", 380), 260, 620);
     textSize_ = std::clamp(setting("textSize", 14), 10, 20);
     lineGap_ = std::clamp(setting("lineGap", 2), 0, 8);
-    bgOpacity_ = std::clamp(setting("bgOpacity", 72), 0, 100);
-    rounding_ = std::clamp(setting("rounding", 0), 0, 10);
-    std::string hl = setting("highlight", std::string{});
-    std::snprintf(highlightBuf_, sizeof(highlightBuf_), "%s", hl.c_str());
+    std::snprintf(markBuf_, sizeof(markBuf_), "%s", setting("highlight", std::string{}).c_str());
+    std::snprintf(hideBuf_, sizeof(hideBuf_), "%s", setting("hideWords", std::string{}).c_str());
+    words();
+    if (!settings().contains("look")) {
+        nlohmann::json look = nlohmann::json::object();
+        if (const int seen = setting("bgOpacity", 72); seen != 72) look["boxAlpha"] = std::clamp(seen, 0, 100);
+        if (const int round = setting("rounding", 0); round > 0) look.update({{"corner", int(look::Round)}, {"cornerSize", std::clamp(round * 9, 0, 100)}});
+        if (!setting("showBorder", true)) look["frame"] = int(look::NoFrame);
+        if (!setting("textShadow", true)) look["textShadow"] = int(look::NoShadow);
+        if (!look.empty()) settings()["look"] = std::move(look);
+    }
+    for (const char* old : {"bgOpacity", "rounding", "showBorder", "showAccentBar", "textShadow"}) settings().erase(old);
     place_.load(settings());
+    applied();
+}
+
+void CleanChat::applied() {
     gHideVanilla.store(hideVanilla_.load(), std::memory_order_relaxed);
     gStack.store(stack_.load(), std::memory_order_relaxed);
+    gChime.store(markSound_.load(), std::memory_order_relaxed);
+}
+
+void CleanChat::words() {
+    std::scoped_lock g(chatLock);
+    markWords = chatwords::split(markBuf_);
+    hideWords = chatwords::split(hideBuf_);
+    for (auto& e : said) {
+        e.hidden = chatwords::holdsAny(e.plain, hideWords);
+        e.marked = !e.hidden && chatwords::holdsAny(e.plain, markWords);
+    }
+    ++historyRevision;
 }
 
 void CleanChat::onEnable() {
-    gHideVanilla.store(hideVanilla_.load(), std::memory_order_relaxed);
-    gStack.store(stack_.load(), std::memory_order_relaxed);
+    applied();
     gEnabled.store(true, std::memory_order_release);
     gamechat::setListener(onGameChat);
 }
@@ -271,20 +276,25 @@ bool CleanChat::draws() const {
     if (!place_.visible()) return false;
     if (ui::menuOpen()) return true;
     ULONGLONG now = GetTickCount64();
-    ULONGLONG ttl = ULONGLONG(fadeSec_.load(std::memory_order_relaxed) + 2) * 1000ull;
-    std::scoped_lock g(chatLock);
-    return !history.empty() && now - history.back().at <= ttl;
+    const ULONGLONG at = shownAt;
+    return at && now - at <= ULONGLONG(fadeSec_.load(std::memory_order_relaxed) + 2) * 1000ull;
+}
+
+CleanChat::Sizes CleanChat::sizes(float k) const {
+    const look::Look& l = place_.face();
+    const float base = float(textSize_.load(std::memory_order_relaxed)) * k, room = l.boxAlpha > 0 ? float(l.room) / 100.f : 0.f;
+    Sizes z{look::words(l, base * place_.textMul()), look::figures(l, std::max(9.f * k, base * 0.84f) * place_.numberMul())};
+    float letters = (z.text.base - z.text.top) * 1.44f;
+    if (timestamps_.load(std::memory_order_relaxed)) letters = std::max(letters, (z.time.base - z.time.top) * 1.44f);
+    z.line = std::round(letters + float(lineGap_.load(std::memory_order_relaxed) + 4) * k);
+    z.padX = std::round(12.f * k * room);
+    z.padY = std::round(8.f * k * room);
+    return z;
 }
 
 ImVec2 CleanChat::measure(float k) const {
-    float w = std::round(float(widthPx_.load(std::memory_order_relaxed)) * k);
-    float base = float(textSize_.load(std::memory_order_relaxed)) * k;
-    float fontSz = base * place_.textMul();
-    float timeSz = std::max(9.f * k, base * 0.80f) * place_.numberMul();
-    float textH = timestamps_.load(std::memory_order_relaxed) ? std::max(fontSz, timeSz) : fontSz;
-    float lineH = std::round(textH + float(lineGap_.load(std::memory_order_relaxed) + 4) * k);
-    float pad = std::round(8.f * k);
-    return {w, std::round(pad * 2.f + lineH * 5.f)};
+    const Sizes z = sizes(k);
+    return {std::round(float(widthPx_.load(std::memory_order_relaxed)) * k), std::round(z.padY * 2.f + z.line * 5.f)};
 }
 
 ImVec2 CleanChat::spot(ImVec2 size) const {
@@ -293,115 +303,123 @@ ImVec2 CleanChat::spot(ImVec2 size) const {
     return {std::round(12.f * sc), std::max(12.f * sc, std::floor(view.y - size.y - 96.f * sc))};
 }
 
-void CleanChat::paint(ImDrawList* d, ImVec2 at, float k, float alpha, bool sample) {
-    float w = std::round(float(widthPx_.load(std::memory_order_relaxed)) * k);
-    float base = float(textSize_.load(std::memory_order_relaxed)) * k;
-    float fontSz = base * place_.textMul();
-    float timeSz = std::max(9.f * k, base * 0.80f) * place_.numberMul();
-    const bool showTs = timestamps_.load(std::memory_order_relaxed);
-    float textH = showTs ? std::max(fontSz, timeSz) : fontSz;
-    float lineH = std::round(textH + float(lineGap_.load(std::memory_order_relaxed) + 4) * k);
-    float padX = std::round(9.f * k), padY = std::round(6.f * k);
-    bool barOn = showAccentBar_.load(std::memory_order_relaxed);
-    bool borderOn = showBorder_.load(std::memory_order_relaxed);
-    bool shadowOn = textShadow_.load(std::memory_order_relaxed);
-    bool colorsOn = keepColors_.load(std::memory_order_relaxed);
-    bool secsOn = showSeconds_.load(std::memory_order_relaxed);
-    float barW = barOn ? std::max(2.f, std::round(2.f * k)) : 0.f;
-    float bgFactor = float(bgOpacity_.load(std::memory_order_relaxed)) / 100.f;
-    float roundPx = std::round(float(rounding_.load(std::memory_order_relaxed)) * k);
-    int limit = maxLines_.load(std::memory_order_relaxed);
-    ULONGLONG now = GetTickCount64();
-    ULONGLONG holdMs = ULONGLONG(fadeSec_.load(std::memory_order_relaxed)) * 1000ull;
-
-    std::vector<Entry> visible;
-    std::vector<float> alphas;
+void CleanChat::compose(Paper& paper, const Sizes& z, float k, bool sample) const {
+    const float w = std::round(float(widthPx_.load(std::memory_order_relaxed)) * k);
+    const int limit = maxLines_;
+    const bool stamps = timestamps_, seconds = showSeconds_;
+    const std::array<float, 6> sizes{w, z.padX, z.text.size, z.time.size, z.text.top + z.text.base, k};
+    std::vector<Entry> list;
     if (sample) {
-        Entry e1{"\xC2\xA7" "d[Facet] \xC2\xA7" "fClean chat ready", "[Facet] Clean chat ready", "20:41", "20:41:08",
-                 parseSpans("\xC2\xA7" "d[Facet] \xC2\xA7" "fClean chat ready"), now, 1};
-        constexpr const char* longer = "\xC2\xA7" "aPlayer\xC2\xA7" "f: a long message like this one goes on in the next line";
-        Entry e2{longer, cleanchat::stripFormat(longer), "20:41", "20:41:12", parseSpans(longer), now, 1};
-        Entry e3{"\xC2\xA7" "eGG!", "GG!", "20:42", "20:42:03", parseSpans("\xC2\xA7" "eGG!"), now, 3};
-        visible = {e1, e2, e3};
-        alphas = {1.f, 1.f, 1.f};
+        const ULONGLONG now = GetTickCount64();
+        auto add = [&](const char* raw, const char* hm, const char* hms, int count) { list.push_back({raw, cleanchat::stripFormat(raw), hm, hms, parseSpans(raw), now, count}); };
+        add("\xC2\xA7" "aPlayer\xC2\xA7" "f: a long message like this one goes on in the next line", "20:41", "20:41:12", 1);
+        add("\xC2\xA7" "bPlayer\xC2\xA7" "f: gg", "20:42", "20:42:03", 3);
+        list.back().marked = markBuf_[0] != 0;
     } else {
         std::scoped_lock g(chatLock);
-        for (auto it = history.rbegin(); it != history.rend() && int(visible.size()) < limit; ++it) {
-            ULONGLONG age = now >= it->at ? now - it->at : 0;
-            float la = 1.f;
-            if (!ui::menuOpen()) {
-                if (age > holdMs + 1500) continue;
-                if (age > holdMs) la = 1.f - float(age - holdMs) / 1500.f;
+        if (paper.revision == historyRevision && paper.sizes == sizes && paper.text == z.text.font && paper.time == z.time.font && paper.limit == limit && paper.stamps == stamps &&
+            paper.seconds == seconds)
+            return;
+        paper.revision = historyRevision;
+        for (auto it = said.rbegin(); it != said.rend() && int(list.size()) < limit; ++it)
+            if (!it->hidden) list.push_back(*it);
+        std::ranges::reverse(list);
+    }
+    paper.sizes = sizes;
+    paper.text = z.text.font;
+    paper.time = z.time.font;
+    paper.limit = limit;
+    paper.stamps = stamps;
+    paper.seconds = seconds;
+    paper.notes.clear();
+    paper.lines.clear();
+    ImFont* font = z.text.font;
+    const float size = z.text.size;
+    for (const Entry& e : list) {
+        Note note{stamps ? (seconds ? e.timeHms : e.timeHm) : "", e.count > 1 ? "x" + std::to_string(e.count) : "", e.at};
+        note.marked = e.marked;
+        note.indent = z.padX + (stamps ? look::width(z.time, note.time) + std::round(4.f * k) : 0.f);
+        note.badgeWide = note.badge.empty() ? 0.f : look::width(z.time, note.badge) + std::round(10.f * k);
+        const float room = std::max(w - note.indent - z.padX - (note.badgeWide > 0.f ? note.badgeWide + std::round(4.f * k) : 0.f), size);
+        std::string text;
+        for (const auto& s : e.spans) text += s.text;
+        const char *begin = text.data(), *end = begin + text.size();
+        const size_t from = paper.lines.size();
+        for (const char* at = begin; at < end;) {
+            while (at < end && (*at == ' ' || *at == '\n')) at++;
+            if (at == end) break;
+            const char* stop = std::max(font->CalcWordWrapPosition(size, at, end, room), at + 1);
+            while (stop < end && (uint8_t(*stop) & 0xC0) == 0x80) stop++;
+            stop = std::min(stop, std::find(at, end, '\n'));
+            Line line{{}, paper.notes.size(), paper.lines.size() == from};
+            const char* piece = begin;
+            float x = note.indent;
+            for (const auto& s : e.spans) {
+                const char *a = std::max(piece, at), *b = std::min(piece + s.text.size(), stop);
+                if (a < b) {
+                    line.pieces.push_back({std::string(a, b), s.rgb, x});
+                    x += font->CalcTextSizeA(size, FLT_MAX, 0.f, a, b).x;
+                }
+                piece += s.text.size();
             }
-            visible.push_back(*it);
-            alphas.push_back(std::clamp(la, 0.f, 1.f));
+            paper.lines.push_back(std::move(line));
+            at = stop;
         }
-        std::reverse(visible.begin(), visible.end());
-        std::reverse(alphas.begin(), alphas.end());
+        paper.notes.push_back(std::move(note));
     }
-    if (visible.empty()) return;
+}
 
-    auto tsOf = [&](const Entry& e) { return "[" + (secsOn ? e.timeHms : e.timeHm) + "] "; };
-    auto badgeOf = [](const Entry& e) { return "x" + std::to_string(e.count); };
-    auto monoW = [&](const std::string& s) { return theme::mono()->CalcTextSizeA(timeSz, FLT_MAX, 0.f, s.c_str()).x; };
-    std::vector<Line> lines;
-    std::vector<float> indents, badges;
-    for (size_t i = 0; i < visible.size(); i++) {
-        const auto& e = visible[i];
-        indents.push_back(barW + padX + (showTs ? monoW(tsOf(e)) : 0.f));
-        badges.push_back(e.count > 1 ? monoW(badgeOf(e)) + std::round(10.f * k) : 0.f);
-        float room = w - indents[i] - padX - (e.count > 1 ? badges[i] + std::round(4.f * k) : 0.f);
-        wrap(e.spans, i, theme::regular(), fontSz, std::max(room, fontSz), lines);
+void CleanChat::paint(ImDrawList* d, ImVec2 at, float k, float alpha, bool sample) {
+    const look::Look& face = place_.face();
+    const Sizes z = sizes(k);
+    Paper example;
+    Paper& paper = sample ? example : paper_;
+    compose(paper, z, k, sample);
+
+    const ULONGLONG now = GetTickCount64(), hold = ULONGLONG(fadeSec_.load(std::memory_order_relaxed)) * 1000ull;
+    const bool keep = sample || ui::menuOpen(), flipped = newestFirst_;
+    auto left = [&](const Note& n) {
+        const ULONGLONG age = now > n.at ? now - n.at : 0;
+        return keep || age <= hold ? 1.f : std::clamp(1.f - float(age - hold) / 1500.f, 0.f, 1.f);
+    };
+    const size_t limit = size_t(maxLines_.load(std::memory_order_relaxed)), count = paper.lines.size();
+    size_t first = 0;
+    while (first < count && left(paper.notes[paper.lines[first].entry]) <= 0.f) first++;
+    if (first == count) return;
+    first = std::max(first, count > limit ? count - limit : 0);
+
+    const float w = std::round(float(widthPx_.load(std::memory_order_relaxed)) * k), boxH = std::round(z.padY * 2.f + float(count - first) * z.line);
+    const float bottom = at.y + measure(k).y;
+    ImVec2 a{at.x, flipped ? std::max(0.f, std::min(at.y, ImGui::GetIO().DisplaySize.y - boxH)) : std::max(0.f, bottom - boxH)}, b{a.x + w, a.y + boxH};
+    const bool boxed = face.boxAlpha > 0;
+    const ImU32 ink = look::ink(face, boxed), quiet = look::fade(look::quiet(face, boxed), 0.85f);
+    if (boxed) look::box(d, face, {a, b}, k, alpha * left(paper.notes.back()));
+
+    const bool colorsOn = keepColors_;
+    const float mark = (boxed ? 3.f : -4.f) * k;
+    float y = a.y + z.padY;
+    auto draw = [&](const Line& l) {
+        const Note& n = paper.notes[l.entry];
+        const float fade = alpha * left(n), mid = y + z.line * 0.5f;
+        if (n.marked) d->AddRectFilled({a.x + mark, y}, {b.x - mark, y + z.line}, theme::hue(markColor_, markOwn_, 0.24f * fade));
+        if (l.first && !n.time.empty()) look::put(d, face, z.time, {a.x + z.padX, mid}, quiet, n.time, k, fade);
+        for (const Piece& p : l.pieces) look::put(d, face, z.text, {a.x + p.x, mid}, colorsOn && p.rgb != plainText ? look::legible(face, boxed, theme::rgba(p.rgb, 1.f)) : ink, p.text, k, fade);
+        if (l.first && !n.badge.empty()) {
+            const float edge = b.x - z.padX;
+            look::shape(d, face, {edge - n.badgeWide, std::round(y + 2.f * k)}, {edge, std::round(y + z.line - 2.f * k)}, theme::accent(0.24f * fade), k, 0.45f);
+            look::put(d, face, z.time, {edge - (n.badgeWide + look::width(z.time, n.badge)) * 0.5f, mid}, look::legible(face, boxed, theme::accent2(1.f)), n.badge, k, fade);
+        }
+        y += z.line;
+    };
+    if (!flipped) {
+        for (size_t i = first; i < count; i++) draw(paper.lines[i]);
+        return;
     }
-    // like the game's own chat, the oldest lines go first
-    if (int(lines.size()) > limit) lines.erase(lines.begin(), lines.end() - limit);
-    if (lines.empty()) return;
-
-    float boxH = std::round(padY * 2.f + float(lines.size()) * lineH);
-    // it grows upwards from the bottom of its box; at the top of the screen the lines that don't fit go below it
-    ImVec2 boxMin{at.x, std::max(0.f, at.y + measure(k).y - boxH)};
-    ImVec2 boxMax{boxMin.x + w, boxMin.y + boxH};
-
-    float maxLineA = 0.f;
-    for (const auto& l : lines) maxLineA = std::max(maxLineA, alphas[l.entry]);
-    float bgA = alpha * maxLineA;
-
-    if (bgFactor > 0.005f) d->AddRectFilled(boxMin, boxMax, theme::panel(bgFactor * bgA), roundPx);
-    if (barOn) d->AddRectFilled(boxMin, {boxMin.x + barW, boxMax.y}, theme::accent(0.9f * bgA), roundPx, ImDrawFlags_RoundCornersLeft);
-    if (borderOn) d->AddRect(boxMin, boxMax, theme::line(0.6f * bgA), roundPx);
-
-    const std::string_view hlWord(highlightBuf_);
-    float y = boxMin.y + padY;
-    for (const auto& l : lines) {
-        const auto& e = visible[l.entry];
-        float a = alpha * alphas[l.entry];
-        if (!hlWord.empty() && containsCI(e.plain, hlWord)) {
-            d->AddRectFilled({boxMin.x + barW + 2.f * k, y}, {boxMax.x - 2.f * k, y + lineH}, theme::accent(0.18f * a));
-        }
-        if (showTs && l.first)
-            d->AddText(theme::mono(), timeSz, {std::round(boxMin.x + barW + padX), std::round(y + (lineH - timeSz) * 0.5f)},
-                       theme::muted(0.85f * a), tsOf(e).c_str());
-        float cx = boxMin.x + indents[l.entry], ty = std::round(y + (lineH - fontSz) * 0.5f);
-        for (const auto& p : l.pieces) {
-            if (shadowOn)
-                d->AddText(theme::regular(), fontSz, {std::round(cx + 1.f), ty + 1.f}, IM_COL32(0, 0, 0, int(150 * a)),
-                           p.text.c_str());
-            d->AddText(theme::regular(), fontSz, {std::round(cx), ty}, colorsOn ? theme::rgba(p.rgb, a) : theme::text(a),
-                       p.text.c_str());
-            cx += theme::regular()->CalcTextSizeA(fontSz, FLT_MAX, 0.f, p.text.c_str()).x;
-        }
-        if (e.count > 1 && l.first) {
-            float badgeW = badges[l.entry];
-            ImVec2 ba{boxMax.x - padX - badgeW, std::round(y + 2.f * k)};
-            ImVec2 bb{boxMax.x - padX, std::round(y + lineH - 2.f * k)};
-            d->AddRectFilled(ba, bb, theme::accent(0.24f * a));
-            std::string badge = badgeOf(e);
-            ImVec2 bsz = theme::mono()->CalcTextSizeA(timeSz, FLT_MAX, 0.f, badge.c_str());
-            d->AddText(theme::mono(), timeSz,
-                       {std::round(ba.x + (badgeW - bsz.x) * 0.5f), std::round(ba.y + (bb.y - ba.y - bsz.y) * 0.5f)},
-                       theme::accent2(a), badge.c_str());
-        }
-        y += lineH;
+    for (size_t end = count; end > first;) {
+        size_t start = end;
+        while (start > first && paper.lines[start - 1].entry == paper.lines[end - 1].entry) start--;
+        for (size_t i = start; i < end; i++) draw(paper.lines[i]);
+        end = start;
     }
 }
 
@@ -414,236 +432,139 @@ void CleanChat::onFrame(ImDrawList* draw) {
     hud::dim(draw, from, place_.opacity);
 }
 
-void CleanChat::save() {
-    auto& s = settings();
-    s["historyLimit"] = historyLimit.load();
-    s["hideVanilla"] = hideVanilla_.load();
-    s["timestamps"] = timestamps_.load();
-    s["showSeconds"] = showSeconds_.load();
-    s["stack"] = stack_.load();
-    s["keepColors"] = keepColors_.load();
-    s["showAccentBar"] = showAccentBar_.load();
-    s["showBorder"] = showBorder_.load();
-    s["textShadow"] = textShadow_.load();
-    s["maxLines"] = maxLines_.load();
-    s["fadeSec"] = fadeSec_.load();
-    s["width"] = widthPx_.load();
-    s["textSize"] = textSize_.load();
-    s["lineGap"] = lineGap_.load();
-    s["bgOpacity"] = bgOpacity_.load();
-    s["rounding"] = rounding_.load();
-    s["highlight"] = std::string(highlightBuf_);
-    saved();
-    gHideVanilla.store(hideVanilla_.load(), std::memory_order_relaxed);
-    gStack.store(stack_.load(), std::memory_order_relaxed);
+void CleanChat::drawText() {
+    number("Width", widthPx_, "width", 260, 620, "%d px", nullptr, &place_);
+    number("Visible lines", maxLines_, "maxLines", 4, 20, "%d", "A long message takes several.");
+    number("Text size", textSize_, "textSize", 10, 20, "%d px", nullptr, &place_);
+}
+
+void CleanChat::drawRare() {
+    flag("Stack repeated messages (x2, x3…)", stack_, "stack");
+    flag("Keep Minecraft colors (§)", keepColors_, "keepColors");
+    if (timestamps_) flag("With seconds", showSeconds_, "showSeconds");
+    number("Line spacing", lineGap_, "lineGap", 0, 8, "%d px", nullptr, &place_);
 }
 
 void CleanChat::drawSettings() {
-    hud::settings(place_);
+    theme::heading("Messages");
+    flag("Hide vanilla Minecraft chat", hideVanilla_, "hideVanilla", "Otherwise every message shows twice.");
+    flag("Show timestamps", timestamps_, "timestamps");
+    flag("Newest on top", newestFirst_, "newestFirst");
+    number("Fade after", fadeSec_, "fadeSec", 3, 60, "%d s");
 
-    theme::heading("Behavior");
-    auto flag = [&](const char* label, const char* tip, std::atomic<bool>& v) {
-        bool on = v;
-        if (theme::toggleRow(label, on)) {
-            v = !on;
-            save();
+    theme::heading("Words");
+    const float wide = ImGui::GetContentRegionAvail().x;
+    auto field = [&](const char* label, const char* id, char (&text)[96], const char* hint, const char* key) {
+        theme::name(label);
+        if (theme::field(id, text, sizeof(text), hint, wide).changed) {
+            settings()[key] = std::string(text);
+            saved();
+            words();
         }
-        theme::tooltip(tip);
+        theme::gap();
     };
-    flag("Hide vanilla Minecraft chat", "Prevents messages from showing twice by hiding Minecraft's default chat.", hideVanilla_);
-    flag("Show timestamps", "Prefixes each message with the local arrival time.", timestamps_);
-    if (timestamps_) {
-        int tf = showSeconds_ ? 1 : 0;
-        if (theme::chips("chatTsFmt", tsFormats, tf)) {
-            showSeconds_ = (tf == 1);
-            save();
-        }
-        theme::tooltip("Choose between compact hours:minutes or full seconds.");
+    field("Highlight messages with", "chatMark", markBuf_, "Your name, another word", "highlight");
+    if (markBuf_[0]) {
+        tint(nullptr, "markColor", theme::palette, markColor_, markOwn_);
+        flag("Play a sound", markSound_, "markSound");
+        if (markSound_ && chime.draw(settings())) saved();
     }
-    flag("Stack repeated messages (x2, x3…)", "Combines identical consecutive messages into one line with a counter badge.", stack_);
-    flag("Keep Minecraft colors (§)", "Uses the server's §-colour codes; turn off for a uniform clean monochrome look.", keepColors_);
-
-    theme::heading("Appearance");
-    int ts = textSize_, lg = lineGap_, bg = bgOpacity_, rd = rounding_;
-    int ml = maxLines_, fs = fadeSec_, wd = widthPx_;
-    bool changed = false;
-    if (theme::slider("Text size", &ts, 10, 20, "%d px", true)) changed = true;
-    theme::tooltip("Font size of chat lines.");
-    if (theme::slider("Line spacing", &lg, 0, 8, "%d px", true)) changed = true;
-    theme::tooltip("Extra vertical padding between consecutive chat lines.");
-    if (theme::slider("Background opacity", &bg, 0, 100, "%d %%", true)) changed = true;
-    theme::tooltip("Opacity of the chat box backdrop (0 % = fully transparent floating text).");
-    if (theme::slider("Corner rounding", &rd, 0, 10, "%d px", true)) changed = true;
-    theme::tooltip("Rounds the outer corners of the chat backdrop.");
-    if (theme::slider("Visible lines", &ml, 4, 20, "%d")) changed = true;
-    theme::tooltip("Maximum number of chat lines on the HUD; a long message takes several.");
-    if (theme::slider("Fade after", &fs, 3, 30, "%d s")) changed = true;
-    theme::tooltip("Seconds before an incoming message gently fades out.");
-    if (theme::slider("Width", &wd, 260, 620, "%d px", true)) changed = true;
-    theme::tooltip("Maximum horizontal width of the chat box.");
-    if (changed) {
-        textSize_ = ts;
-        lineGap_ = lg;
-        bgOpacity_ = bg;
-        rounding_ = rd;
-        maxLines_ = ml;
-        fadeSec_ = fs;
-        widthPx_ = wd;
-        save();
-    }
-
-    flag("Accent bar", "Shows the thin coloured bar on the left edge of the chat panel.", showAccentBar_);
-    flag("Box border", "Shows the subtle outline around the chat panel.", showBorder_);
-    flag("Text shadow", "Draws a crisp 1 px drop shadow behind chat text for readability on bright skies.", textShadow_);
-
-    theme::heading("Highlight keyword");
-    float avail = ImGui::GetContentRegionAvail().x;
-    if (theme::field("chatHl", highlightBuf_, sizeof(highlightBuf_), "Highlight word (e.g. your name) …", avail).changed)
-        save();
-    theme::tooltip("Any message containing this word gets a subtle accent highlight in the chat HUD.");
-
-    int keep = historyLimit.load();
-    if (theme::slider("Session history limit", &keep, 20, 200, "%d")) {
-        limitHistory(keep);
-        save();
-    }
-    theme::tooltip("Caps how many messages stay in RAM for searching and copying.");
-
-    if (theme::buttonRow("Chat look", "Reset")) {
-        timestamps_ = true;
-        showSeconds_ = false;
-        stack_ = true;
-        keepColors_ = true;
-        showAccentBar_ = true;
-        showBorder_ = true;
-        textShadow_ = true;
-        maxLines_ = 10;
-        fadeSec_ = 12;
-        widthPx_ = 380;
-        textSize_ = 14;
-        lineGap_ = 2;
-        bgOpacity_ = 72;
-        rounding_ = 0;
-        save();
-    }
+    field("Hide messages with", "chatHide", hideBuf_, "Advertising, another word", "hideWords");
+    theme::hint("Put a comma between words. Only whole words count, and hidden messages stay in the history below.");
 
     theme::heading("Search & copy history");
-    theme::field("chatSearch", searchBuf, sizeof(searchBuf), "Filter messages …", avail);
-    ImGui::Dummy({0.f, 4.f * ui::scale()});
+    history();
+}
 
-    // Keep only searchable fields. Rebuild when history changes, never for a hover.
-    struct Row { std::string plain, timeStr; int count; };
+void CleanChat::history() {
+    const float wide = ImGui::GetContentRegionAvail().x, sc = ui::scale(), rowH = std::round(22.f * sc);
+    theme::field("chatSearch", searchBuf, sizeof(searchBuf), "Filter messages …", wide);
+    theme::gap();
+    struct Row {
+        std::string plain, shown;
+    };
     static std::vector<Row> snap;
     static uint64_t revision = 0;
     {
         std::scoped_lock g(chatLock);
         if (historyRevision != revision) {
             snap.clear();
-            snap.reserve(history.size());
-            for (const auto& entry : history) snap.push_back({entry.plain, entry.timeHm, int(entry.count)});
+            snap.reserve(said.size());
+            for (const auto& e : said) snap.push_back({e.plain, e.timeHm + "  " + e.plain + (e.count > 1 ? "  x" + std::to_string(e.count) : "")});
             revision = historyRevision;
         }
     }
-    if (snap.empty()) {
-        theme::hint("No chat messages captured yet this session. Click any message here once chat arrives to copy it.");
-    } else {
-        float sc = ui::scale(), rowH = std::round(22.f * sc);
-        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, {0.f, 0.f});
-        if (ImGui::BeginChild("##chat_hist", {avail, std::round(132.f * sc)}, 0, ImGuiWindowFlags_NoBackground)) {
-            int id = 0;
-            for (auto it = snap.rbegin(); it != snap.rend(); ++it) {
-                if (searchBuf[0] && !containsCI(it->plain, searchBuf)) continue;
-                ImGui::PushID(id++);
-                ImVec2 a = ImGui::GetCursorScreenPos();
-                ImVec2 b{a.x + ImGui::GetContentRegionAvail().x, a.y + rowH};
-                bool clicked = ImGui::InvisibleButton("msg", {b.x - a.x, rowH});
-                bool hot = ImGui::IsItemHovered();
-                ImDrawList* dl = ImGui::GetWindowDrawList();
-                if (hot) dl->AddRectFilled(a, b, theme::accent(0.14f));
-                std::string line = "[" + it->timeStr + "] " + it->plain + (it->count > 1 ? (" (x" + std::to_string(it->count) + ")") : "");
-                theme::write(dl, theme::regular(), 12.5f * sc, {a.x + 4.f * sc, a.y + (rowH - 12.5f * sc) * 0.5f},
-                             hot ? theme::text(1.f) : theme::muted(0.95f), line, b.x - a.x - 8.f * sc);
-                if (hot) theme::tip(i18n::tr("Click to copy message"));
-                if (clicked) {
-                    clip::put(it->plain);
-                    copyNotice = i18n::tr("Message copied to clipboard.");
-                    copyNoticeAt = ImGui::GetTime();
-                }
-                ImGui::PopID();
+    if (snap.empty()) theme::hint("Nothing was said yet this session. Click a message here to copy it.");
+    else if (ImGui::BeginChild("##chat_hist", {wide, std::round(132.f * sc)}, 0, ImGuiWindowFlags_NoBackground)) {
+        int id = 0;
+        for (auto it = snap.rbegin(); it != snap.rend(); ++it) {
+            if (searchBuf[0] && !containsCI(it->plain, searchBuf)) continue;
+            ImGui::PushID(id++);
+            const ImVec2 a = ImGui::GetCursorScreenPos(), b{a.x + ImGui::GetContentRegionAvail().x, a.y + rowH};
+            const bool clicked = ImGui::InvisibleButton("msg", {b.x - a.x, rowH}), hot = ImGui::IsItemHovered();
+            ImDrawList* dl = ImGui::GetWindowDrawList();
+            if (hot) dl->AddRectFilled(a, b, theme::accent(0.14f));
+            theme::write(dl, theme::regular(), 12.5f * sc, {a.x + 4.f * sc, a.y + (rowH - 12.5f * sc) * 0.5f}, hot ? theme::text(1.f) : theme::muted(0.95f), it->shown, b.x - a.x - 8.f * sc);
+            if (hot) theme::tip(i18n::tr("Click to copy message"));
+            if (clicked) {
+                clip::put(it->plain);
+                copyNotice = i18n::tr("Message copied to clipboard.");
+                copyNoticeAt = ImGui::GetTime();
             }
-        }
-        ImGui::EndChild();
-        ImGui::PopStyleVar();
-        if (!copyNotice.empty() && ImGui::GetTime() - copyNoticeAt < 3.0)
-            theme::lines(copyNotice, theme::accent2(1.f));
-        if (theme::buttonRow("Session chat history", "Clear")) {
-            std::scoped_lock g(chatLock);
-            history.clear();
-            snap.clear();
-            ++historyRevision;
+            ImGui::PopID();
         }
     }
+    if (!snap.empty()) ImGui::EndChild();
+    if (!copyNotice.empty() && ImGui::GetTime() - copyNoticeAt < 3.0) theme::lines(copyNotice, theme::accent2(1.f));
+    int keep = historyLimit.load();
+    if (theme::slider("Session history limit", &keep, 20, 200, "%d")) {
+        limitHistory(keep);
+        settings()["historyLimit"] = keep;
+        saved();
+    }
+    if (!theme::buttonRow("Session chat history", "Clear")) return;
+    std::scoped_lock g(chatLock);
+    said.clear();
+    snap.clear();
+    shownAt = 0;
+    ++historyRevision;
 }
 
 static const i18n::Entry german[] = {
-    {"Customisable Facet chat with timestamps, stacking, search and copy.",
-     "Anpassbarer Facet-Chat mit Zeitstempeln, Stapeln, Suche und Kopieren."},
-    {"Clean Facet-styled chat tab with custom text size, spacing, background opacity, optional borders and "
-     "timestamps, repeated-message stacking (x2, x3…), keyword highlight, live search and 1-click copy.",
-     "Aufgeräumter Chat-Tab im Facet-Look mit Schriftgröße, Zeilenabstand, Hintergrund-Deckkraft, optionalem Rahmen "
-     "und Zeitstempeln, Stapeln gleicher Nachrichten (x2, x3…), Hervorhebung, Live-Suche und 1-Klick-Kopieren."},
-    {"Behavior", "Verhalten"},
+    {"Timestamps, search and copy.", "Zeitstempel, Suche und Kopieren."},
     {"Hide vanilla Minecraft chat", "Normalen Minecraft-Chat ausblenden"},
-    {"Prevents messages from showing twice by hiding Minecraft's default chat.",
-     "Verhindert doppelte Nachrichten, indem der Standard-Chat ausgeblendet wird."},
     {"Show timestamps", "Zeitstempel anzeigen"},
-    {"Prefixes each message with the local arrival time.", "Setzt vor jede Nachricht die lokale Uhrzeit."},
-    {"Choose between compact hours:minutes or full seconds.", "Wählt zwischen kompakt (HH:MM) oder mit Sekunden (HH:MM:SS)."},
     {"Stack repeated messages (x2, x3…)", "Gleiche Nachrichten stapeln (x2, x3…)"},
-    {"Combines identical consecutive messages into one line with a counter badge.",
-     "Fasst identische Nachrichten direkt hintereinander mit Zähler zusammen."},
     {"Keep Minecraft colors (§)", "Minecraft-Farben (§) behalten"},
-    {"Uses the server's §-colour codes; turn off for a uniform clean monochrome look.",
-     "Nutzt die §-Farbcodes vom Server; aus für ein ruhiges, einheitliches Schriftbild."},
-    {"Appearance", "Aussehen"},
     {"Text size", "Schriftgröße"},
-    {"Font size of chat lines.", "Schriftgröße der Chat-Zeilen."},
     {"Line spacing", "Zeilenabstand"},
-    {"Extra vertical padding between consecutive chat lines.", "Zusätzlicher Abstand zwischen den Chat-Zeilen."},
-    {"Background opacity", "Hintergrund-Deckkraft"},
-    {"Opacity of the chat box backdrop (0 % = fully transparent floating text).",
-     "Deckkraft des Chat-Hintergrunds (0 % = komplett transparent)."},
-    {"Corner rounding", "Ecken-Rundung"},
-    {"Rounds the outer corners of the chat backdrop.", "Rundet die äußeren Ecken des Chat-Feldes ab."},
     {"Visible lines", "Sichtbare Zeilen"},
-    {"Maximum number of chat lines on the HUD; a long message takes several.", "Höchstzahl der Chat-Zeilen im HUD; eine lange Nachricht braucht mehrere."},
-    {"Fade after", "Ausblenden nach"},
-    {"Seconds before an incoming message gently fades out.", "Sekunden, bis eine Nachricht weich ausgeblendet wird."},
+    {"Fade after", "Nachrichten verblassen nach"},
     {"Width", "Breite"},
-    {"Maximum horizontal width of the chat box.", "Maximale Breite des Chat-Feldes."},
-    {"Accent bar", "Akzent-Balken"},
-    {"Shows the thin coloured bar on the left edge of the chat panel.", "Zeigt den dünnen farbigen Balken am linken Rand."},
-    {"Box border", "Rahmen anzeigen"},
-    {"Shows the subtle outline around the chat panel.", "Zeigt den feinen Rahmen um das Chat-Feld."},
-    {"Text shadow", "Textschatten"},
-    {"Draws a crisp 1 px drop shadow behind chat text for readability on bright skies.",
-     "Zeichnet einen feinen Schatten hinter den Text für bessere Lesbarkeit vor hellem Himmel."},
-    {"Highlight keyword", "Stichwort hervorheben"},
-    {"Highlight word (e.g. your name) …", "Stichwort (z. B. Name) …"},
-    {"Any message containing this word gets a subtle accent highlight in the chat HUD.",
-     "Nachrichten mit diesem Wort werden im Chat-HUD dezent farblich hervorgehoben."},
     {"Session history limit", "Verlaufsgrenze pro Sitzung"},
-    {"Caps how many messages stay in RAM for searching and copying.",
-     "Begrenzt, wie viele Nachrichten zum Suchen und Kopieren im Speicher bleiben."},
-    {"Chat look", "Chat-Aussehen"},
-    {"Reset", "Zurücksetzen"},
     {"Search & copy history", "Verlauf durchsuchen & kopieren"},
     {"Filter messages …", "Nachrichten filtern …"},
-    {"No chat messages captured yet this session. Click any message here once chat arrives to copy it.",
-     "In dieser Sitzung wurden noch keine Nachrichten erfasst. Klicke hier auf eine Nachricht zum Kopieren."},
     {"Click to copy message", "Klicken zum Kopieren"},
     {"Message copied to clipboard.", "Nachricht in die Zwischenablage kopiert."},
     {"Session chat history", "Sitzungsverlauf"},
     {"Clear", "Leeren"},
+    {"Minecraft's chat in Facet's look. Repeated messages share a line, words you pick stand out or stay away, and everything "
+     "said can be searched and copied.",
+     "Minecrafts Chat im Look von Facet. Gleiche Nachrichten teilen sich eine Zeile, Wörter deiner Wahl fallen auf oder "
+     "bleiben weg, und alles lässt sich durchsuchen und kopieren."},
+    {"Messages", "Nachrichten"},
+    {"Otherwise every message shows twice.", "Sonst steht jede Nachricht doppelt da."},
+    {"With seconds", "Mit Sekunden"},
+    {"Newest on top", "Neueste oben"},
+    {"A long message takes several.", "Eine lange Nachricht braucht mehrere."},
+    {"Words", "Wörter"},
+    {"Highlight messages with", "Nachrichten hervorheben mit"},
+    {"Hide messages with", "Nachrichten ausblenden mit"},
+    {"Your name, another word", "Dein Name, noch ein Wort"},
+    {"Advertising, another word", "Werbung, noch ein Wort"},
+    {"Put a comma between words. Only whole words count, and hidden messages stay in the history below.",
+     "Trenne Wörter mit einem Komma. Es zählen nur ganze Wörter, und ausgeblendete Nachrichten bleiben unten im Verlauf."},
+    {"Nothing was said yet this session. Click a message here to copy it.",
+     "In dieser Sitzung hat noch niemand etwas geschrieben. Klick hier auf eine Nachricht, um sie zu kopieren."},
 };
 static const i18n::Table table(german);

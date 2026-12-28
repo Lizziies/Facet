@@ -14,10 +14,11 @@ public:
     void onDisable() override;
     void readSettings() override;
     void drawSettings() override;
+    void preview() override;
 
 private:
     void sync();
-    void save();
+    void applied() override { sync(); }
 
     std::atomic<int> strength_{25};
     std::atomic<int> maxTrail_{72};     // 35..78 %

@@ -1,6 +1,7 @@
 #include "Crystal.hpp"
 #include "core/Client.hpp"
 #include "core/Lang.hpp"
+#include "game/CrystalWait.hpp"
 #include "game/Game.hpp"
 #include "game/World.hpp"
 #include "ui/Theme.hpp"
@@ -10,18 +11,23 @@
 
 CrystalOptimizer::CrystalOptimizer()
     : Module("Crystal Optimizer",
-             "A crystal you hit disappears for you right away instead of waiting for the server. Your next right click "
-             "lands on the free block, so you crystal faster by your ping. Nothing extra is sent.") {
-    present("Crystal Optimizer", "Crystal", "crystal", "Hit crystals vanish at once, so your next one lands sooner.");
+             "A crystal you hit disappears at once instead of waiting for the server, so your next click lands on the free "
+             "block. Nothing extra is sent.") {
+    present("Crystal Optimizer", "Crystal", "crystal", "Your next crystal lands sooner.");
     warning_ = "Some servers count crystal optimizers as an advantage. Only use it where the rules allow it.";
     game::onAttack([this](const game::Ref& e) {
         if (!enabled() || !game::isCrystal(e)) return;
-        if (game::hide(e, wait_)) hits_++;
+        if (game::hide(e, limit())) hits_++;
     });
 }
 
 void CrystalOptimizer::readSettings() {
+    auto_ = setting("auto", !settings().contains("wait"));
     wait_ = std::clamp(setting("wait", 400), 100, 1500);
+}
+
+int CrystalOptimizer::limit() const {
+    return auto_ ? game::CrystalWait::limit(game::removalMs(), wait_) : wait_.load();
 }
 
 bool CrystalOptimizer::available() const { return game::attackHooked() && world::hooked(); }
@@ -29,36 +35,41 @@ bool CrystalOptimizer::available() const { return game::attackHooked() && world:
 void CrystalOptimizer::onDisable() { game::unhideAll(); }
 
 void CrystalOptimizer::drawSettings() {
-    int wait = wait_;
-    if (theme::slider("Max wait", &wait, 100, 1500, "%d ms")) {
-        wait_ = wait;
-        settings()["wait"] = wait;
-        saved();
-    }
-    theme::hint("How long a hit crystal stays hidden if the server doesn't remove it. A bit more than your ping is right.");
-    ImGui::Spacing();
-    theme::stat("Crystals removed instantly", std::to_string(hits_.load()));
-    theme::stat("Hidden right now", std::to_string(game::hiddenCount()));
-    // Flarial fires its attack event before the game's attack and this listener runs after it, so with both
-    // optimizers on, whatever Flarial changes on the crystal is already there when its box is saved here
+    flag("Set the wait by itself", auto_, "auto",
+         "Measures how long the server takes to remove a crystal and waits a bit longer than that. Until the first crystal it uses 400 ms.");
+    if (!auto_)
+        number("Max wait", wait_, "wait", 100, 1500, "%d ms",
+               "A crystal the server doesn't remove comes back after this time. A bit more than your ping is right.");
+    theme::gap();
+    const int took = game::removalMs();
+    theme::live("The server takes", took > 0 ? i18n::fmt("{} ms", took) : i18n::tr("not measured yet"));
+    theme::live("A crystal comes back after", i18n::fmt("{} ms", limit()));
+    theme::live("Crystals removed instantly", std::to_string(hits_.load()));
     if (client::mainChoice().main == mainclient::Kind::flarial)
         theme::hint("If Flarial's own Crystal Optimizer is on, turn one of the two off, or both work on the same crystal.");
 }
 
 static const i18n::Entry german[] = {
-    {"Hit crystals vanish at once, so your next one lands sooner.", "Getroffene Crystals verschwinden sofort, dein nächster sitzt früher."},
-    {"A crystal you hit disappears for you right away instead of waiting for the server. Your next right click "
-     "lands on the free block, so you crystal faster by your ping. Nothing extra is sent.",
-     "Ein getroffener Crystal verschwindet bei dir sofort, statt auf den Server zu warten. Dein nächster Rechtsklick trifft "
-     "gleich den freien Block, so crystallst du um deinen Ping schneller. Es wird nichts zusätzlich gesendet."},
+    {"Your next crystal lands sooner.", "Dein nächster Crystal sitzt früher."},
     {"Some servers count crystal optimizers as an advantage. Only use it where the rules allow it.",
      "Manche Server werten Crystal-Optimierer als Vorteil. Nur nutzen, wo die Regeln es erlauben."},
     {"Max wait", "Höchstens warten"},
-    {"How long a hit crystal stays hidden if the server doesn't remove it. A bit more than your ping is right.",
-     "So lange bleibt ein getroffener Crystal versteckt, falls der Server ihn nicht entfernt. Etwas mehr als dein Ping ist richtig."},
     {"Crystals removed instantly", "Crystals sofort entfernt"},
-    {"Hidden right now", "Gerade versteckt"},
     {"If Flarial's own Crystal Optimizer is on, turn one of the two off, or both work on the same crystal.",
      "Wenn in Flarial dessen eigener Crystal Optimizer an ist, mach einen der beiden aus, sonst arbeiten beide am selben Crystal."},
+    {"A crystal you hit disappears at once instead of waiting for the server, so your next click lands on the free block. "
+     "Nothing extra is sent.",
+     "Ein getroffener Crystal verschwindet sofort, statt auf den Server zu warten. Dein nächster Klick trifft gleich den "
+     "freien Block. Es wird nichts zusätzlich gesendet."},
+    {"Set the wait by itself", "Wartezeit selbst einstellen lassen"},
+    {"Measures how long the server takes to remove a crystal and waits a bit longer than that. Until the first crystal it "
+     "uses 400 ms.",
+     "Misst, wie lange der Server zum Entfernen braucht, und wartet etwas länger. Bis zum ersten Crystal gelten 400 ms."},
+    {"A crystal the server doesn't remove comes back after this time. A bit more than your ping is right.",
+     "Ein Crystal, den der Server nicht entfernt, kommt nach dieser Zeit zurück. Etwas mehr als dein Ping ist richtig."},
+    {"The server takes", "Der Server braucht"},
+    {"not measured yet", "noch nicht gemessen"},
+    {"A crystal comes back after", "Ein Crystal kommt zurück nach"},
+    {"{} ms", "{} ms"},
 };
 static const i18n::Table table(german);

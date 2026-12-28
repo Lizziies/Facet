@@ -12,19 +12,21 @@ public:
         float scale = 1.f;
         float duration = 1.f;
         float x = 0.f, y = 0.f;
+        bool same(const Style& o) const;
         bool vanilla() const;
     };
 
     TotemPop();
     bool available() const override;
     void drawSettings() override;
+    void preview() override { play(style()); }
     void readSettings() override;
 
     Style style();
 
 private:
     void store(const Style& st);
-    void preview(const Style& st);
+    void play(const Style& st);
 
     std::mutex lock_;
     Style style_;

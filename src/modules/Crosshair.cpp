@@ -1,4 +1,5 @@
 #include "Crosshair.hpp"
+#include "Scene.hpp"
 #include "core/Client.hpp"
 #include "core/Guard.hpp"
 #include "core/Lang.hpp"
@@ -21,6 +22,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cctype>
 #include <cmath>
 #include <fstream>
 #include <initializer_list>
@@ -43,7 +45,7 @@ constexpr theme::Swatch palette[] = {
 constexpr int paletteSize = int(std::size(palette));
 constexpr const char* shapeNames[] = {"Cross", "Dot", "Circle", "Cross + Dot", "T", "Heart", "Square", "Diamond", "Triangle",
                                       "Pixel art", "PNG image", "X", "Star", "Sparkle", "Flower", "Chevron", "Brackets",
-                                      "Corners", "Scope", "Hexagon", "Crystal", "Moon", "Split circle", "Bow", "Dot ring"};
+                                      "Corners", "Scope", "Hexagon", "Crystal", "Moon", "Split circle", "Ribbon", "Dot ring"};
 static_assert(std::size(shapeNames) == ShapeCount);
 // the order the shape tiles show in: the plain ones first, pixel art and PNG last
 constexpr int shapeOrder[] = {Cross, CrossDot, Tee, Ex, Dot, Circle, Scope, Arcs, Dots, Chevron, Brackets, Corners, Square,
@@ -51,10 +53,10 @@ constexpr int shapeOrder[] = {Cross, CrossDot, Tee, Ex, Dot, Circle, Scope, Arcs
 static_assert(std::size(shapeOrder) == ShapeCount);
 // the colours a player picks, each from the palette or the custom swatch after it
 constexpr int Style::*roles[] = {&Style::color, &Style::second, &Style::outlineColor, &Style::targetColor, &Style::dotColor,
-                                 &Style::glowColor};
-constexpr const char* roleKeys[] = {"color", "second", "outlineColor", "targetColor", "dotColor", "glowColor"};
-enum Role { MainRole, SecondRole, OutlineRole, TargetRole, DotRole, GlowRole };
-constexpr const char* styleNames[] = {"Classic", "Competitive", "Pro dot", "Sniper", "Love", "Sakura", "Crystal", "Starlight", "Minimal"};
+                                 &Style::glowColor, &Style::crystalColor};
+constexpr const char* roleKeys[] = {"color", "second", "outlineColor", "targetColor", "dotColor", "glowColor", "crystalColor"};
+enum Role { MainRole, SecondRole, OutlineRole, TargetRole, DotRole, GlowRole, CrystalRole };
+constexpr const char* styleNames[] = {"Classic", "Competitive", "Pro dot", "Sniper", "Heart", "Flower", "Crystal", "Star", "Minimal"};
 constexpr const char* armNames[] = {"All four", "No top", "No bottom", "Sideways", "Up and down"};
 constexpr int armMasks[] = {15, 14, 11, 10, 5};
 constexpr const char* dotNames[] = {"Round", "Square"};
@@ -145,7 +147,7 @@ void install() {
 ID3D11Device* gpuDevice = nullptr;
 ID3D11BlendState* invertState = nullptr;
 ID3D11ShaderResourceView* picSrv = nullptr;
-const img::Image* picSrvSource = nullptr;
+std::shared_ptr<const img::Image> picSrvSource;
 
 void releaseGpu() {
     if (invertState) invertState->Release();
@@ -163,7 +165,7 @@ void ensureGpuDevice(ID3D11Device* dev) {
     }
 }
 
-ImTextureID pictureTexture(const img::Image* pic) {
+ImTextureID pictureTexture(const std::shared_ptr<const img::Image>& pic) {
     if (!pic || pic->width <= 0 || pic->height <= 0 || pic->rgba.size() < size_t(pic->width) * size_t(pic->height) * 4) return 0;
     ID3D11Device* dev = ui::device();
     if (!dev) return 0;
@@ -229,11 +231,9 @@ ImVec4 rainbow(float speed) {
 
 float approach(float from, float to, float step) { return from < to ? std::min(to, from + step) : std::max(to, from - step); }
 
-float ease(float from, float to, float rate, float dt) { return to + (from - to) * std::exp(-rate * dt); }
-
-float smooth(float t) {
-    t = std::clamp(t, 0.f, 1.f);
-    return t * t * (3.f - 2.f * t);
+float ease(float from, float to, float rate, float dt) {
+    const float left = (from - to) * std::exp(-rate * dt);
+    return std::fabs(left) < 0.001f ? to : to + left;
 }
 
 bool held(int vk) {
@@ -341,7 +341,7 @@ void drawGrid(const Pen& pen, const Style& st, const Frame& f, bool exact) {
            [&](uint32_t v) { return v == 2 ? f.second : v == 3 ? black : f.color; });
 }
 
-void drawPicture(const Pen& pen, const Style& st, const Frame& f, const img::Image* pic, bool exact) {
+void drawPicture(const Pen& pen, const Style& st, const Frame& f, const std::shared_ptr<const img::Image>& pic, bool exact) {
     if (!pic || pic->width <= 0 || pic->height <= 0) return;
     float px = st.imageScale * f.k * (1.f + f.spread * 0.05f);
     if (exact && px >= 1.f) px = std::round(px);
@@ -370,7 +370,7 @@ void drawPicture(const Pen& pen, const Style& st, const Frame& f, const img::Ima
 }
 
 // pixel art and pictures; every other shape is a distance field (CrosshairShape)
-void drawPixels(ImDrawList* d, const Style& st, const Frame& f, const img::Image* pic) {
+void drawPixels(ImDrawList* d, const Style& st, const Frame& f, const std::shared_ptr<const img::Image>& pic) {
     bool turned = f.angle != 0.f;
     Pen pen{d, f.centre, std::sin(f.angle), std::cos(f.angle)};
     if (st.shape == Pixels) drawGrid(pen, st, f, !turned);
@@ -499,9 +499,9 @@ void openFolder() { paths::show(folder()); }
 
 Crosshair::Crosshair()
     : Module("Custom Crosshair",
-             "Your own crosshair, exactly in the middle: 23 shapes, pixel art or a PNG, each with its own sizes, outline, "
-             "glow, centre dot, outer lines and colors. It shows up only when the game would draw its own.") {
-    present("Custom Crosshair", "Visual", "crosshair", "Your own crosshair: 23 shapes, pixel art or a PNG.");
+             "Your own crosshair, exactly in the middle: 23 shapes, pixel art or a PNG. It shows up only when the game would "
+             "draw its own.") {
+    present("Custom Crosshair", "Visual", "crosshair", "23 shapes, pixel art or a PNG.");
     world::onTick([this](uintptr_t player) { tick(player); }, "Custom Crosshair tick");
     dx::onDeviceLost(releaseGpu);
     install();
@@ -571,6 +571,8 @@ void Crosshair::readSettings() {
     style_.clickSpread = num("clickSpread", d.clickSpread, 0, 16);
     style_.target = flag("target", d.target);
     aiming_ = style_.target;
+    style_.crystalOwn = flag("crystalOwn", d.crystalOwn);
+    telling_ = style_.crystalOwn;
     style_.invert = flag("invert", d.invert);
     style_.rotation = num("rotation", d.rotation, 0, 359);
     style_.spin = flag("spin", d.spin);
@@ -623,9 +625,17 @@ void Crosshair::tick(uintptr_t player) {
         logger::info("crosshair: first entity under the crosshair");
         loggedTarget_ = true;
     }
+    const bool crystal = entity && telling_.load(std::memory_order_relaxed) && world::crystalAimed(player);
+    if (crystal && !loggedCrystal_) {
+        logger::info("crosshair: first crystal under the crosshair");
+        loggedCrystal_ = true;
+    }
     entity_ = entity;
+    if (entity) crystal_ = crystal;
     tickAt_ = GetTickCount64();
 }
+
+unsigned Crosshair::aimed() const { return rgb(style_.crystalOwn && aimCrystal_ ? CrystalRole : TargetRole); }
 
 bool Crosshair::onTarget() const { return entity_ && GetTickCount64() - tickAt_.load() <= staleMs; }
 
@@ -677,6 +687,7 @@ void Crosshair::save() {
     s["sneakShrink"] = st.sneakShrink;
     s["clickSpread"] = st.clickSpread;
     s["target"] = st.target;
+    s["crystalOwn"] = st.crystalOwn;
     s["invert"] = st.invert;
     s["rotation"] = st.rotation;
     s["spin"] = st.spin;
@@ -701,6 +712,7 @@ void Crosshair::save() {
 // a click while the game has the mouse, or a press on the preview while the menu is open
 bool Crosshair::clicking() const {
     if (previewClick_) return true;
+    if (!style_.clickColor && !style_.pulse && !(style_.dynamic && style_.clickSpread > 0)) return false;
     if (ui::menuOpen() || !input::gameMouse()) return false;
     return held(VK_LBUTTON);
 }
@@ -737,7 +749,7 @@ Crosshair::Frame Crosshair::frame(ImVec2 centre, float k, float target) const {
     f.aim = st.target ? target : 0.f;
     f.alpha = float(st.opacity) / 100.f;
     ImVec4 base = st.rainbow ? rainbow(st.rainbowSpeed) : rgbOf(rgb(MainRole));
-    if (f.aim > 0.f) base = mix(base, rgbOf(rgb(TargetRole)), f.aim);
+    if (f.aim > 0.f) base = mix(base, rgbOf(aimed()), f.aim);
     if (st.clickColor) base = mix(base, rgbOf(rgb(SecondRole)), pulse_);
     f.color = shade(base, f.alpha);
     f.second = theme::rgba(rgb(SecondRole), f.alpha);
@@ -829,18 +841,17 @@ const std::vector<xhair::Run>& Crosshair::Cached::get(const xhair::Geometry& g, 
 }
 
 // a newly picked picture shows once the worker has read it, a frame or two later
-const img::Image* Crosshair::picture() {
+std::shared_ptr<const img::Image> Crosshair::picture() {
     std::scoped_lock g(libLock_);
     if (lib_.pictureName != style_.image) {
         lib_.pictureName = style_.image;
         lib_.picture = nullptr;
     }
-    picture_ = lib_.picture;
-    return picture_.get();
+    return lib_.picture;
 }
 
 void Crosshair::paint(ImDrawList* d, const Frame& f, Cached& cache) {
-    const img::Image* pic = style_.shape == Picture ? picture() : nullptr;
+    const std::shared_ptr<const img::Image> pic = style_.shape == Picture ? picture() : nullptr;
     auto reset = ImGui::GetPlatformIO().DrawCallback_ResetRenderState;
     bool invert = style_.invert && invertible(style_.shape) && reset;
     if (!drawn(style_.shape)) {
@@ -857,7 +868,7 @@ void Crosshair::paint(ImDrawList* d, const Frame& f, Cached& cache) {
         if (f.aim > 0.f) {
             Frame hit = f;
             hit.outline = false;
-            hit.color = hit.second = hit.black = theme::rgba(rgb(TargetRole), f.alpha * f.aim);
+            hit.color = hit.second = hit.black = theme::rgba(aimed(), f.alpha * f.aim);
             drawPixels(d, style_, hit, pic);
         }
         return;
@@ -880,7 +891,7 @@ void Crosshair::paint(ImDrawList* d, const Frame& f, Cached& cache) {
         d->AddCallback(reset, nullptr);
     }
     if (f.aim > 0.f) {
-        ImU32 hit = theme::rgba(rgb(TargetRole), f.alpha * f.aim);
+        ImU32 hit = theme::rgba(aimed(), f.alpha * f.aim);
         emit(d, runs, o, {0, 0, hit, hit, hit});
     }
 }
@@ -890,6 +901,7 @@ void Crosshair::onFrame(ImDrawList* draw) {
     if (fresh_.exchange(false)) misses_ = 0;
     else if (misses_ <= 2) misses_++;
     auto& io = ImGui::GetIO();
+    aimCrystal_ = crystal_;
     target_ = approach(target_, onTarget() ? 1.f : 0.f, io.DeltaTime / 0.05f);
     animate(clicking());
     if (!showing()) return;
@@ -905,56 +917,33 @@ void Crosshair::onFrame(ImDrawList* draw) {
     paint(draw, frame(c, ui::scale(), target_), game_);
 }
 
-// a little scene behind the crosshair: bright sky, dark ground, and with the target colour on a player who
-// steps under it now and then; pressing on it tries the click effects
-void Crosshair::preview() {
-    float sc = ui::scale();
-    ImDrawList* d = ImGui::GetWindowDrawList();
-    float width = std::floor(ImGui::GetContentRegionAvail().x), height = std::round(136.f * sc);
-    ImVec2 at = ImGui::GetCursorScreenPos();
-    ImVec2 p{std::floor(at.x), std::floor(at.y)}, q{p.x + width, p.y + height};
-    ImGui::SetCursorScreenPos(p);
-    ImGui::InvisibleButton("preview", {width, height});
-    previewClick_ = ImGui::IsItemActive();
-    animate(clicking());
-    float r = theme::corner(), horizon = std::round(p.y + height * 0.68f), grass = std::round(5.f * sc);
-    d->AddRectFilled(p, {q.x, p.y + r}, theme::rgba(0x8FC3F2, 1.f), r, ImDrawFlags_RoundCornersTop);
-    d->AddRectFilledMultiColor({p.x, p.y + r}, {q.x, horizon}, theme::rgba(0x8FC3F2, 1.f), theme::rgba(0x8FC3F2, 1.f),
-                               theme::rgba(0xD2E8FB, 1.f), theme::rgba(0xD2E8FB, 1.f));
-    d->AddRectFilled({p.x, horizon}, {q.x, horizon + grass}, theme::rgba(0x5EA845, 1.f));
-    d->AddRectFilled({p.x, horizon + grass}, q, theme::rgba(0x6B4C31, 1.f), r, ImDrawFlags_RoundCornersBottom);
+void Crosshair::sample(ImDrawList* draw, ImVec2 middle, float k) {
+    Frame f = frame(middle, k, 0.f);
+    f.centre = middle;
+    paint(draw, f, preview_);
+}
 
-    ImVec2 c{std::floor(p.x + width * 0.5f), std::floor(p.y + height * 0.5f)};
-    float t = float(ImGui::GetTime());
+void Crosshair::preview() {
+    const scene::Canvas c = scene::canvas(0.3f);
+    previewClick_ = c.held;
+    animate(clicking());
     float aim = 0.f;
     if (style_.target) {
-        float phase = std::fmod(t, 3.6f);
-        float in = smooth((phase - 1.4f) / 0.4f) - smooth((phase - 3.2f) / 0.4f);
-        float u = std::round(3.f * sc), body = 4.f * u;
-        float fx = std::round(c.x + (1.f - in) * 26.f * u - body * 0.5f), feet = horizon + std::round(2.f * sc);
-        auto part = [&](float x0, float y0, float x1, float y1, unsigned rgb) {
-            d->AddRectFilled({fx + x0 * u, feet - y1 * u}, {fx + x1 * u, feet - y0 * u}, theme::rgba(rgb, 1.f));
-        };
-        part(0.f, 0.f, 2.f, 6.f, 0x3D4A8C);
-        part(2.f, 0.f, 4.f, 6.f, 0x343F7A);
-        part(0.f, 6.f, 4.f, 12.f, 0x3FA7A0);
-        part(-1.5f, 6.5f, 0.f, 12.f, 0xD8A27A);
-        part(4.f, 6.5f, 5.5f, 12.f, 0xD8A27A);
-        part(0.f, 12.f, 4.f, 16.f, 0xD8A27A);
-        part(0.f, 15.f, 4.f, 16.f, 0x4B3021);
-        bool under = c.x > fx && c.x < fx + body && c.y > feet - 16.f * u && c.y < feet;
-        demoAim_ = approach(demoAim_, under ? 1.f : 0.f, ImGui::GetIO().DeltaTime / 0.05f);
+        const auto phase = float(std::fmod(ImGui::GetTime(), 3.6));
+        demoAim_ = approach(demoAim_, phase > 1.6f && phase < 3.4f ? 1.f : 0.f, ImGui::GetIO().DeltaTime / 0.05f);
         aim = demoAim_;
+        if (demoAim_ <= 0.f) demoCrystal_ = std::fmod(ImGui::GetTime(), 7.2) > 3.6;
+        aimCrystal_ = demoCrystal_;
     }
-    d->AddRect(p, q, theme::line(1.f), r, 0, 1.f);
-    Frame f = frame(c, sc, aim);
-    f.centre = c;
-    d->PushClipRect(p, q, true);
-    paint(d, f, preview_);
-    d->PopClipRect();
-    ImGui::Dummy({width, 4.f * sc});
-    if (style_.clickColor || style_.pulse || (style_.dynamic && style_.clickSpread > 0))
-        theme::hint("Press on the picture to try the click effects.");
+    if (c.seen) {
+        scene::land(c.d, c.a, c.b);
+        const ImVec2 middle{std::floor((c.a.x + c.b.x) * 0.5f), std::floor((c.a.y + c.b.y) * 0.5f)};
+        Frame f = frame(middle, c.unit, aim);
+        f.centre = middle;
+        c.d->PushClipRect(c.a, c.b, true);
+        paint(c.d, f, preview_);
+        c.d->PopClipRect();
+    }
 }
 
 // one click sets a whole look; your pixel art, picture, movement, target colour and position stay as they are
@@ -974,6 +963,8 @@ void Crosshair::styles() {
     next.clickSpread = style_.clickSpread;
     next.target = style_.target;
     next.targetColor = style_.targetColor;
+    next.crystalOwn = style_.crystalOwn;
+    next.crystalColor = style_.crystalColor;
     next.offsetX = style_.offsetX;
     next.offsetY = style_.offsetY;
     next.custom = style_.custom;
@@ -990,14 +981,12 @@ void Crosshair::styles() {
         next.outerOpacity = 55;
         next.color = 7;
         next.clickColor = false;
-        next.pulse = false;
         break;
     case 2:
         next.shape = Dot;
         next.dot = 4;
         next.squareDot = true;
         next.clickColor = false;
-        next.pulse = false;
         break;
     case 3:
         next.shape = Scope;
@@ -1006,17 +995,12 @@ void Crosshair::styles() {
         next.thickness = 1;
         next.centerDot = true;
         next.dot = 1;
-        next.pulse = false;
         break;
     case 4:
         next.shape = Heart;
         next.length = 6;
         next.color = 1;
         next.second = 4;
-        next.glow = true;
-        next.glowSize = 5;
-        next.glowStrength = 45;
-        next.pulseSize = 30;
         break;
     case 5:
         next.shape = Flower;
@@ -1033,19 +1017,12 @@ void Crosshair::styles() {
         next.length = 8;
         next.color = 2;
         next.second = 1;
-        next.glow = true;
-        next.glowOwn = true;
-        next.glowColor = 1;
-        next.glowStrength = 40;
         break;
     case 7:
-        next.shape = Sparkle;
+        next.shape = Star;
         next.length = 8;
-        next.second = 5;
-        next.glow = true;
-        next.glowOwn = true;
-        next.glowColor = 7;
-        next.glowStrength = 55;
+        next.color = 5;
+        next.second = 1;
         break;
     default:
         next.length = 3;
@@ -1054,7 +1031,6 @@ void Crosshair::styles() {
         next.outline = false;
         next.opacity = 85;
         next.clickColor = false;
-        next.pulse = false;
         break;
     }
     style_ = next;
@@ -1109,7 +1085,7 @@ void Crosshair::shapes() {
         ImU32 ink = on ? theme::accent(1.f) : theme::text(hover ? 1.f : 0.78f);
         ImVec2 c{p.x + size * 0.5f, p.y + size * 0.5f};
         if (i == Picture) {
-            const img::Image* pic = picture();
+            const auto pic = picture();
             if (pic) thumb(d, *pic, c, size * 0.62f);
             else {
                 ImFont* font = theme::mono();
@@ -1179,7 +1155,7 @@ void Crosshair::sizes() {
     if (arm) slider("Gap", style_.gap, 0, 20);
     if (s == Chevron) slider("Below the middle", style_.gap, 0, 20);
     if (s == Arcs) slider("Gap between arcs", style_.gap, 0, 20);
-    if (s == Star) slider("Points", style_.starPoints, 3, 8, "%d");
+    if (s == Star) slider("Star points", style_.starPoints, 3, 8, "%d");
     if (s == Flower) slider("Petals", style_.petals, 3, 8, "%d");
     if (s == Dots) slider("Dots", style_.dotCount, 2, 8, "%d");
     if (s == Arcs) slider("Arcs", style_.arcCount, 2, 6, "%d");
@@ -1202,7 +1178,7 @@ void Crosshair::centre() {
     if (!drawn(s)) return;
     float sc = ui::scale();
     if (s != Dot && s != CrossDot) {
-        ImGui::Dummy({0.f, 4.f * sc});
+        theme::gap(4.f);
         if (theme::toggleRow("Center dot", style_.centerDot)) {
             style_.centerDot = !style_.centerDot;
             save();
@@ -1230,8 +1206,7 @@ void Crosshair::centre() {
 
 void Crosshair::outerLines() {
     if (!armed(style_.shape)) return;
-    float sc = ui::scale();
-    ImGui::Dummy({0.f, 4.f * sc});
+    theme::gap(4.f);
     if (theme::toggleRow("Outer lines", style_.outer)) {
         style_.outer = !style_.outer;
         save();
@@ -1254,11 +1229,6 @@ void Crosshair::edges() {
     auto slider = [this](const char* label, int& value, int min, int max, const char* format = "%d px") {
         if (theme::slider(label, &value, min, max, format, true)) save();
     };
-    if (drawn(s) && theme::toggleRow("Smooth edges", style_.smooth)) {
-        style_.smooth = !style_.smooth;
-        save();
-    }
-    if (drawn(s) && !style_.smooth) theme::hint("Hard pixels like the game's own crosshair.");
     bool inverted = style_.invert && invertible(s);
     ImVec2 row = ImGui::GetCursorScreenPos();
     if (theme::toggleRow("Outline", style_.outline, !inverted)) {
@@ -1268,12 +1238,12 @@ void Crosshair::edges() {
     if (style_.outline && !inverted) {
         ImGui::SetCursorScreenPos({row.x, row.y + 26.f * sc});
         colorRow("outline", OutlineRole);
-        ImGui::Dummy({0.f, 2.f * sc});
+        theme::gap(2.f);
         slider("Outline width", style_.outlineWidth, 1, 4);
         slider("Outline opacity", style_.outlineOpacity, 10, 100, "%d %%");
     }
     if (drawn(s)) {
-        ImGui::Dummy({0.f, 4.f * sc});
+        theme::gap(4.f);
         if (theme::toggleRow("Glow", style_.glow && !inverted, !inverted)) {
             style_.glow = !style_.glow;
             save();
@@ -1292,8 +1262,12 @@ void Crosshair::edges() {
             }
         }
     }
-    ImGui::Dummy({0.f, 4.f * sc});
-    slider("Overall size", style_.scale, 50, 300, "%d %%");
+    theme::gap(4.f);
+    if (drawn(s) && theme::toggleRow("Smooth edges", style_.smooth)) {
+        style_.smooth = !style_.smooth;
+        save();
+    }
+    if (drawn(s) && !style_.smooth) theme::hint("Hard pixels like the game's own crosshair.");
 }
 
 bool Crosshair::colorRow(const char* id, int role, bool lit) {
@@ -1320,7 +1294,7 @@ void Crosshair::editor() {
     if (theme::slider("Pixel size", &style_.cell, 1, 6, "%d px", true)) save();
     int shown = cells * int(std::max(1.f, std::round(float(style_.cell) * sc)));
     theme::hint(i18n::fmt("On screen: {} x {} pixels", shown, shown).c_str());
-    ImGui::Dummy({0.f, 4.f * sc});
+    theme::gap(4.f);
 
     float cs = std::floor(14.f * sc), side = cs * float(cells);
     ImVec2 o = ImGui::GetCursorScreenPos();
@@ -1357,12 +1331,12 @@ void Crosshair::editor() {
         if (active && ImGui::IsMouseDown(ImGuiMouseButton_Left)) put(mx, my, char('0' + brush_));
         if (active && ImGui::IsMouseDown(ImGuiMouseButton_Right)) put(mx, my, '0');
     }
-    ImGui::Dummy({0.f, 4.f * sc});
+    theme::gap(4.f);
     theme::hint("Left click paints, right click erases.");
     int brush = brush_ - 1;
     if (theme::chips("brush", brushNames, brush)) brush_ = brush + 1;
 
-    ImGui::Dummy({0.f, 4.f * sc});
+    theme::gap(4.f);
     int none = -1;
     if (theme::chips("presets", presetNames, none)) {
         style_.grid = preset(none);
@@ -1541,9 +1515,9 @@ void Crosshair::library() {
             style_.shape = Picture;
             save();
         }
-        ImGui::Dummy({0.f, 2.f * sc});
+        theme::gap(2.f);
     }
-    ImGui::Dummy({0.f, 2.f * sc});
+    theme::gap(2.f);
     int none = -1;
     if (theme::chips("folder", folderNames, none)) openFolder();
     if (!status_.empty()) theme::hint(status_.c_str());
@@ -1553,22 +1527,24 @@ void Crosshair::colors() {
     float sc = ui::scale();
     theme::heading("Color");
     colorRow("color", MainRole, !style_.invert && !style_.rainbow);
-    ImGui::Dummy({0.f, 2.f * sc});
+    theme::gap(2.f);
+    if (theme::slider("Opacity", &style_.opacity, 10, 100, "%d %%", true)) save();
+    theme::gap(2.f);
     if (theme::toggleRow("Rainbow", style_.rainbow, !style_.invert)) {
         style_.rainbow = !style_.rainbow;
         save();
     }
     if (style_.rainbow && !style_.invert && theme::sliderf("Rainbow speed", &style_.rainbowSpeed, 0.1f, 5.f, 0.1f, 1.f, "%.1f")) save();
-    if (theme::slider("Opacity", &style_.opacity, 10, 100, "%d %%", true)) save();
-    bool canInvert = invertible(style_.shape);
+    theme::gap(2.f);
+    const bool canInvert = invertible(style_.shape);
     if (theme::toggleRow("Invert like vanilla", style_.invert && canInvert, canInvert)) {
         style_.invert = !style_.invert;
         save();
     }
     if (!canInvert) theme::hint("Not for PNG images.");
     else if (style_.invert) theme::hint("Like the game's crosshair: it inverts the colors under it, so it shows on light and dark backgrounds.");
-    ImGui::Dummy({0.f, 4.f * sc});
-    bool aim = world::hooked();
+    theme::gap(4.f);
+    bool aim = settable(world::hooked());
     ImVec2 row = ImGui::GetCursorScreenPos();
     if (theme::toggleRow("Color on target", style_.target && aim, aim)) {
         style_.target = !style_.target;
@@ -1582,8 +1558,19 @@ void Crosshair::colors() {
     if (!style_.target) return;
     ImGui::SetCursorScreenPos({row.x, row.y + 26.f * sc});
     colorRow("target", TargetRole);
-    ImGui::Dummy({0.f, 2.f * sc});
-    theme::hint("While a player or mob in hitting range is under the crosshair.");
+    theme::gap(2.f);
+    row = ImGui::GetCursorScreenPos();
+    if (theme::toggleRow("Own color for crystals", style_.crystalOwn)) {
+        style_.crystalOwn = !style_.crystalOwn;
+        telling_ = style_.crystalOwn;
+        save();
+    }
+    if (style_.crystalOwn) {
+        ImGui::SetCursorScreenPos({row.x, row.y + 26.f * sc});
+        colorRow("crystal", CrystalRole);
+        theme::gap(2.f);
+    }
+    theme::hint("While a player, mob or crystal in hitting range is under the crosshair.");
 }
 
 void Crosshair::clicks() {
@@ -1597,7 +1584,7 @@ void Crosshair::clicks() {
     if (style_.clickColor || style_.shape == Pixels) {
         ImGui::SetCursorScreenPos({row.x, row.y + 26.f * sc});
         colorRow("second", SecondRole);
-        ImGui::Dummy({0.f, 2.f * sc});
+        theme::gap(2.f);
         if (style_.shape == Pixels) theme::hint("Also the second color of your pixel art.");
     }
     if (theme::toggleRow("Pulse while clicking", style_.pulse)) {
@@ -1605,11 +1592,10 @@ void Crosshair::clicks() {
         save();
     }
     if (style_.pulse && theme::slider("Pulse strength", &style_.pulseSize, 5, 60, "%d %%")) save();
+    if (style_.clickColor || style_.pulse) theme::hint("Press on the picture to try the click effects.");
 }
 
-
 void Crosshair::motion() {
-    float sc = ui::scale();
     auto slider = [this](const char* label, int& value, int min, int max, const char* format) {
         if (theme::slider(label, &value, min, max, format)) save();
     };
@@ -1625,7 +1611,7 @@ void Crosshair::motion() {
         slider("Spread while clicking", style_.clickSpread, 0, 16, "%d px");
         theme::hint("Reads W, A, S, D, Space and Left Shift, only while you play.");
     }
-    ImGui::Dummy({0.f, 6.f * sc});
+    theme::gap(6.f);
     theme::heading("Position");
     slider("Rotation", style_.rotation, 0, 359, "%d°");
     if (theme::toggleRow("Constant spin", style_.spin)) {
@@ -1638,39 +1624,41 @@ void Crosshair::motion() {
 }
 
 void Crosshair::drawSettings() {
-    float sc = ui::scale();
     {
         std::scoped_lock g(libLock_);
         if (!lib_.status.empty()) status_ = std::exchange(lib_.status, std::string());
     }
-    preview();
-    ImGui::Dummy({0.f, 4.f * sc});
+    theme::loose();
+    if (scene::placed()) preview();
+    theme::gap(4.f);
     theme::heading("Styles");
     styles();
-    ImGui::Dummy({0.f, 6.f * sc});
+    theme::gap(6.f);
     theme::heading("Shape");
     shapes();
-    ImGui::Dummy({0.f, 6.f * sc});
+    theme::gap(6.f);
+    if (drawn(style_.shape)) theme::heading("Size");
+    if (theme::slider("Overall size", &style_.scale, 50, 300, "%d %%", true)) save();
     sizes();
     centre();
     outerLines();
-    ImGui::Dummy({0.f, 6.f * sc});
-    edges();
-    ImGui::Dummy({0.f, 6.f * sc});
+    theme::gap(6.f);
     colors();
-    ImGui::Dummy({0.f, 6.f * sc});
+    theme::gap(6.f);
+    edges();
+    theme::gap(6.f);
     clicks();
-    ImGui::Dummy({0.f, 6.f * sc});
+    theme::gap(6.f);
     motion();
-    ImGui::Dummy({0.f, 6.f * sc});
+    theme::gap(6.f);
     const char* now = !showing() ? "none right now" : style_.target && onTarget() ? "replaced, target in sight" : "replaced";
-    theme::stat("In game", i18n::tr(now));
+    theme::live("In game", i18n::tr(now));
     if (const char* main = mainclient::name(client::mainChoice().main); *main)
         theme::hint(i18n::fmt("If {} has its own crosshair on, turn it off there, or the two get in each other's way.", main).c_str());
 }
 
 static const i18n::Entry german[] = {
-    {"Your own crosshair: 23 shapes, pixel art or a PNG.", "Dein eigenes Fadenkreuz: 23 Formen, Pixel-Art oder ein PNG."},
+    {"23 shapes, pixel art or a PNG.", "23 Formen, Pixel-Art oder ein PNG."},
     {"White", "Weiß"},
     {"Pink", "Rosa"},
     {"Purple", "Lila"},
@@ -1699,19 +1687,15 @@ static const i18n::Entry german[] = {
     {"Corners", "Ecken"},
     {"Scope", "Zielfernrohr"},
     {"Hexagon", "Sechseck"},
-    {"Crystal", "Kristall"},
     {"Moon", "Mond"},
     {"Split circle", "Geteilter Kreis"},
-    {"Bow", "Schleife"},
+    {"Ribbon", "Schleife"},
     {"Dot ring", "Punktring"},
     {"Styles", "Stile"},
     {"Classic", "Klassisch"},
     {"Competitive", "Turnier"},
     {"Pro dot", "Profi-Punkt"},
     {"Sniper", "Scharfschütze"},
-    {"Love", "Liebe"},
-    {"Sakura", "Sakura"},
-    {"Starlight", "Sternenlicht"},
     {"Minimal", "Minimal"},
     {"All four", "Alle vier"},
     {"No top", "Ohne oben"},
@@ -1726,7 +1710,7 @@ static const i18n::Entry german[] = {
     {"Up and down length", "Länge oben und unten"},
     {"Below the middle", "Unter der Mitte"},
     {"Gap between arcs", "Lücke zwischen den Bögen"},
-    {"Points", "Zacken"},
+    {"Star points", "Zacken"},
     {"Petals", "Blütenblätter"},
     {"Dots", "Punkte"},
     {"Arcs", "Bögen"},
@@ -1754,10 +1738,6 @@ static const i18n::Entry german[] = {
     {"Own glow color", "Eigene Farbe fürs Leuchten"},
     {"Overall size", "Gesamtgröße"},
     {"Pulse strength", "Stärke des Pulsierens"},
-    {"Your own crosshair, exactly in the middle: 23 shapes, pixel art or a PNG, each with its own sizes, outline, "
-     "glow, centre dot, outer lines and colors. It shows up only when the game would draw its own.",
-     "Dein eigenes Fadenkreuz, genau in der Mitte: 23 Formen, Pixel-Art oder ein PNG, jede mit eigenen Größen, Rand, "
-     "Leuchten, Mittelpunkt, äußeren Linien und Farben. Es erscheint nur, wenn das Spiel sein eigenes zeichnen würde."},
     {"Press on the picture to try the click effects.", "Drück auf das Bild, um die Klick-Effekte auszuprobieren."},
     {"Length", "Länge"},
     {"Radius", "Radius"},
@@ -1795,11 +1775,11 @@ static const i18n::Entry german[] = {
     {"None yet. Save your pixel art as a PNG, or put PNG files of up to 64 pixels into the crosshairs folder.",
      "Noch keine. Speichere deine Pixel-Art als PNG oder lege PNG-Dateien bis 64 Pixel in den Ordner crosshairs."},
     {"in use", "aktiv"},
-    {"use", "benutzen"},
+    {"use", "nutzen"},
     {"Open folder", "Ordner öffnen"},
     {"Color", "Farbe"},
     {"Rainbow", "Regenbogen"},
-    {"Rainbow speed", "Regenbogen-Tempo"},
+    {"Rainbow speed", "Tempo des Regenbogens"},
     {"Opacity", "Deckkraft"},
     {"Invert like vanilla", "Invertieren wie Vanilla"},
     {"Not for PNG images.", "Nicht für PNG-Bilder."},
@@ -1808,8 +1788,6 @@ static const i18n::Entry german[] = {
     {"Color on target", "Farbe auf Ziel"},
     {"Needs the player tick, which is missing on this Minecraft version.",
      "Braucht den Spieler-Tick, und der fehlt auf dieser Minecraft-Version."},
-    {"While a player or mob in hitting range is under the crosshair.",
-     "Solange ein Spieler oder Mob in Schlagreichweite unter dem Fadenkreuz ist."},
     {"Clicking", "Klicken"},
     {"Color while clicking", "Farbe beim Klicken"},
     {"Also the second color of your pixel art.", "Auch die Zweitfarbe deiner Pixel-Art."},
@@ -1835,5 +1813,12 @@ static const i18n::Entry german[] = {
     {"In game", "Im Spiel"},
     {"If {} has its own crosshair on, turn it off there, or the two get in each other's way.",
      "Hat {} ein eigenes Fadenkreuz an, schalte es dort aus, sonst kommen sich die beiden in die Quere."},
+    {"Your own crosshair, exactly in the middle: 23 shapes, pixel art or a PNG. It shows up only when the game would draw its "
+     "own.",
+     "Dein eigenes Fadenkreuz, genau in der Mitte: 23 Formen, Pixel-Art oder ein PNG. Es erscheint nur, wenn das Spiel sein "
+     "eigenes zeigen würde."},
+    {"Own color for crystals", "Eigene Farbe für Crystals"},
+    {"While a player, mob or crystal in hitting range is under the crosshair.",
+     "Solange ein Spieler, Mob oder Crystal in Schlagweite unter dem Fadenkreuz ist."},
 };
 static const i18n::Table table(german);

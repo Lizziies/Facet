@@ -14,8 +14,8 @@ std::atomic<bool> turning{false};
 }
 
 SmoothFov::SmoothFov()
-    : Module("Smooth FOV", "Ease field of view changes when sprinting or stopping. Mouse aim stays direct.") {
-    present("Smooth FOV", "Visual", "crosshair", "Softer field of view transitions.");
+    : Module("Smooth FOV", "Eases the wider view when you sprint, stop or get a speed effect. Your aim stays direct.") {
+    present("Smooth FOV", "Visual", "crosshair", "Softer changes when you sprint.");
 }
 
 void SmoothFov::readSettings() {
@@ -34,7 +34,7 @@ bool SmoothFov::available() const { return camera::fovHooked(); }
 bool SmoothFov::yields() const { return !client::facetFeel(); }
 
 std::string SmoothFov::yieldNote() const {
-    return i18n::fmt("{} leads the camera, so Smooth FOV rests. Set Camera & input to Facet in the loader to use it.",
+    return i18n::fmt("{} leads the camera, so Smooth FOV rests. Set Camera & input to Facet in the launcher to use it.",
                      mainclient::name(client::mainChoice().main));
 }
 
@@ -49,34 +49,22 @@ void SmoothFov::onDisable() {
 }
 
 void SmoothFov::drawSettings() {
-    int ms = smoothing, amount = strength;
-    bool changed = theme::slider("FOV smoothing", &ms, 0, 300, "%d ms");
-    if (theme::toggleRow("Widen FOV on mouse turns", turning)) {
-        turning = !turning;
-        changed = true;
-    }
-    if (turning) changed |= theme::slider("Maximum increase", &amount, 0, 8, "%d°");
-    theme::hint("Longer smoothing makes transitions softer. Set it to 0 ms to test turning alone.");
-    if (!changed) return;
-    smoothing = ms;
-    strength = amount;
-    mainChanged();
-    settings()["smoothMs"] = ms;
-    settings()["degrees"] = amount;
-    settings()["turning"] = turning.load();
-    saved();
+    number("How soft", smoothing, "smoothMs", 0, 300, smoothing ? "%d ms" : "Off", "How long the view takes to widen when you sprint and to narrow when you stop.");
+    flag("Widen the view while turning fast", turning, "turning");
+    if (turning) number("At most", strength, "degrees", 0, 8, "%d°");
 }
 
 static const i18n::Entry german[] = {
-    {"Softer field of view transitions.", "Weiche Übergänge beim Sichtfeldwechsel."},
-    {"{} leads the camera, so Smooth FOV rests. Set Camera & input to Facet in the loader to use it.",
-     "{} führt die Kamera, deshalb ruht Smooth FOV. Stell im Loader Kamera & Eingabe auf Facet, um es zu nutzen."},
-    {"Ease field of view changes when sprinting or stopping. Mouse aim stays direct.",
-     "Glättet Sichtfeldwechsel beim Sprinten und Anhalten. Die Maus reagiert weiterhin direkt."},
-    {"FOV smoothing", "Sichtfeldglättung"},
-    {"Widen FOV on mouse turns", "Sichtfeld beim Drehen erweitern"},
-    {"Maximum increase", "Maximale Erweiterung"},
-    {"Longer smoothing makes transitions softer. Set it to 0 ms to test turning alone.",
-     "Mehr Zeit macht Übergänge weicher. Mit 0 ms testest du den Dreheffekt allein."},
+    {"Softer changes when you sprint.", "Weichere Übergänge beim Sprinten."},
+    {"{} leads the camera, so Smooth FOV rests. Set Camera & input to Facet in the launcher to use it.",
+     "{} führt die Kamera, deshalb ruht Smooth FOV. Stell im Launcher Kamera & Eingabe auf Facet, um es zu nutzen."},
+    {"Eases the wider view when you sprint, stop or get a speed effect. Your aim stays direct.",
+     "Macht den Wechsel des Sichtfelds weich, wenn du sprintest, anhältst oder ein Tempo-Effekt kommt. Dein Zielen bleibt "
+     "direkt."},
+    {"How soft", "Wie weich"},
+    {"How long the view takes to widen when you sprint and to narrow when you stop.",
+     "Wie lange das Sichtfeld beim Sprinten zum Weiten und beim Anhalten zum Verengen braucht."},
+    {"Widen the view while turning fast", "Sichtfeld beim schnellen Drehen weiten"},
+    {"At most", "Höchstens"},
 };
 static const i18n::Table table(german);

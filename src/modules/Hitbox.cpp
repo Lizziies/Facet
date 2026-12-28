@@ -1,16 +1,21 @@
 #include "Hitbox.hpp"
+#include "Scene.hpp"
 #include "core/Lang.hpp"
 #include "game/Render3D.hpp"
 #include "ui/Theme.hpp"
 
 #include <algorithm>
 #include <iterator>
+#include <string>
 
 namespace {
 constexpr theme::Swatch hbPalette[] = {
     {"White", 0xFFFFFF}, {"Pink", 0xF28DB2}, {"Purple", 0xB79CFF}, {"Mint", 0x7FE8C3},
     {"Cyan", 0x5CE1E6},  {"Gold", 0xFFD27A}, {"Red", 0xFF5A6E},
 };
+
+constexpr const char* kindKeys[] = {"playerColor", "crystalColor", "mobColor", "itemColor"};
+constexpr const char* kindNames[] = {"Players", "End Crystals", "Mobs", "Dropped items"};
 
 void rgbOf(unsigned hex, float& r, float& g, float& b) {
     r = float((hex >> 16) & 0xFF) / 255.f;
@@ -21,19 +26,23 @@ void rgbOf(unsigned hex, float& r, float& g, float& b) {
 
 Hitbox::Hitbox()
     : Module("Hitbox",
-             "Draws depth-tested 3D entity bounding boxes like Java Edition's F3+B, with customisable colours, "
-             "eye-level line, look vector, hurt flash and target filters. Purely visual, never shows through walls "
-             "and never changes reach or hitboxes.") {
-    present("Hitbox", "Combat", "hitbox", "Depth-tested 3D entity hitboxes like Java F3+B.");
+             "Shows the box a hit has to touch around players, crystals and mobs, like F3+B in Java. It only draws: no boxes "
+             "through walls, no change to where you can hit.") {
+    present("Hitbox", "Combat", "hitbox", "3D hitboxes like in Java (F3+B).");
 }
 
 bool Hitbox::available() const { return render3d::hitboxAvailable(); }
 
+unsigned Hitbox::kindRgb(int kind) const {
+    const int pick = kindPick_[kind];
+    return pick < int(std::size(hbPalette)) ? hbPalette[pick].rgb : kindOwn_[kind].rgb();
+}
+
 void Hitbox::sync() {
     int colIdx = std::clamp(color_.load(), 0, int(std::size(hbPalette)));
     unsigned boxHex = colIdx < int(std::size(hbPalette)) ? hbPalette[colIdx].rgb : own_.rgb();
-    unsigned eyeHex = hbPalette[std::clamp(eyeColor_.load(), 0, int(std::size(hbPalette)) - 1)].rgb;
-    unsigned lookHex = hbPalette[std::clamp(lookColor_.load(), 0, int(std::size(hbPalette)) - 1)].rgb;
+    const auto shade = [](int pick, const theme::Own& own) { return pick < int(std::size(hbPalette)) ? hbPalette[pick].rgb : own.rgb(); };
+    const unsigned eyeHex = shade(eyeColor_, eyeOwn_), lookHex = shade(lookColor_, lookOwn_);
 
     render3d::HitboxCfg cfg;
     cfg.enabled = active();
@@ -55,6 +64,10 @@ void Hitbox::sync() {
     rgbOf(lookHex, cfg.lookR, cfg.lookG, cfg.lookB);
     cfg.a = float(opacity_.load()) / 100.f;
     cfg.maxDistance = float(maxDist_.load());
+    cfg.width = thickness_;
+    cfg.fill = float(fill_) / 100.f;
+    cfg.ownKinds = kinds_;
+    for (int i = 0; i < 4; i++) rgbOf(kindRgb(i), cfg.kinds[i][0], cfg.kinds[i][1], cfg.kinds[i][2]);
     render3d::setHitbox(cfg);
 }
 
@@ -73,11 +86,22 @@ void Hitbox::readSettings() {
     rainbow_ = setting("rainbow", false);
     rainbowSpeed_ = std::clamp(setting("rainbowSpeed", 100), 25, 300);
     color_ = std::clamp(setting("color", 0), 0, int(std::size(hbPalette)));
-    eyeColor_ = std::clamp(setting("eyeColor", 6), 0, int(std::size(hbPalette)) - 1);
-    lookColor_ = std::clamp(setting("lookColor", 4), 0, int(std::size(hbPalette)) - 1);
+    eyeColor_ = std::clamp(setting("eyeColor", 6), 0, int(std::size(hbPalette)));
+    eyeOwn_.load(settings(), "eyeColorCustom");
+    lookColor_ = std::clamp(setting("lookColor", 4), 0, int(std::size(hbPalette)));
+    lookOwn_.load(settings(), "lookColorCustom");
     opacity_ = std::clamp(setting("opacity", 90), 20, 100);
     maxDist_ = std::clamp(setting("maxDist", 48), 16, 96);
     own_.load(settings(), "own");
+    thickness_ = std::clamp(setting("thickness", 1), 1, 6);
+    fill_ = std::clamp(setting("fill", 0), 0, 60);
+    kinds_ = setting("kinds", false);
+    constexpr int usual[] = {1, 4, 5, 3};
+    for (size_t i = 0; i < std::size(kindKeys); i++) {
+        kindPick_[i] = std::clamp(setting(kindKeys[i], usual[i]), 0, int(std::size(hbPalette)));
+        kindOwn_[i] = {};
+        kindOwn_[i].load(settings(), (std::string(kindKeys[i]) + "Own").c_str());
+    }
     sync();
 }
 
@@ -105,147 +129,130 @@ void Hitbox::save() {
     s["opacity"] = opacity_.load();
     s["maxDist"] = maxDist_.load();
     own_.store(s, "own");
+    s["thickness"] = thickness_.load();
+    s["fill"] = fill_.load();
+    s["kinds"] = kinds_.load();
+    for (size_t i = 0; i < std::size(kindKeys); i++) {
+        s[kindKeys[i]] = kindPick_[i];
+        kindOwn_[i].store(s, (std::string(kindKeys[i]) + "Own").c_str());
+    }
     saved();
     sync();
 }
 
+void Hitbox::preview() {
+    const float t = scene::loop(2.4f);
+    scene::Shot s;
+    s.hand = scene::Hand::sword;
+    s.aside = true;
+    if (hurtFlash_) s.flash = scene::rise(t, 0.8f, 0.84f) - scene::rise(t, 1.3f, 1.34f);
+    scene::Look vanilla, mine;
+    vanilla.fov = mine.fov = 56.f;
+    mine.boxPlayers = players_;
+    mine.boxCrystals = crystals_;
+    auto& box = mine.box;
+    const float alpha = float(opacity_) / 100.f;
+    const int pick = std::clamp(color_.load(), 0, int(std::size(hbPalette)));
+    box.on = true;
+    box.color = rainbow_ ? scene::rainbow(float(rainbowSpeed_) / 100.f, alpha) : scene::color(pick < int(std::size(hbPalette)) ? hbPalette[pick].rgb : own_.rgb(), alpha);
+    box.lines = thickness_;
+    box.fill = float(fill_) / 100.f;
+    box.crystal = box.color;
+    if (kinds_ && !rainbow_) {
+        box.color = scene::color(kindRgb(0), alpha);
+        box.crystal = scene::color(kindRgb(1), alpha);
+    }
+    if (s.flash > 0.5f) box.color = {1.f, 0.2f, 0.2f, alpha};
+    if (eyeLine_) box.eye = scene::color(hbPalette[std::clamp(eyeColor_.load(), 0, int(std::size(hbPalette)) - 1)].rgb, alpha);
+    if (lookVector_) box.reach = lookLength_;
+    box.look = scene::color(hbPalette[std::clamp(lookColor_.load(), 0, int(std::size(hbPalette)) - 1)].rgb, alpha);
+    scene::pair(s, vanilla, s, mine);
+}
+
 void Hitbox::drawSettings() {
-    theme::heading("Targets");
-    auto flag = [&](const char* label, const char* tip, std::atomic<bool>& v) {
-        if (theme::toggleRow(label, v)) {
-            v = !v;
-            save();
-        }
-        theme::tooltip(tip);
-    };
-    flag("Players", "Draws hitboxes around other players.", players_);
-    flag("End Crystals", "Draws hitboxes around End Crystals.", crystals_);
-    flag("Mobs", "Draws hitboxes around animals and hostile mobs.", mobs_);
-    flag("Dropped items", "Draws small boxes around dropped items on the floor.", items_);
-    if (items_)
-        flag("Box follows Item Physics",
-             "Draws an item's box where Item Physics lays the item. Off shows the game's own box, which stays the same "
-             "either way.",
-             followItems_);
-    flag("Own hitbox (in third person)", "Shows your own hitbox when viewing third person (F5 / FreeLook).", self_);
-    flag("Hide invisible entities", "Skips entities that carry the invisibility flag, matching vanilla fairness.", hideInvisible_);
+    preview();
+    theme::heading("Boxes around");
+    flag("Players", players_, "players");
+    flag("End Crystals", crystals_, "crystals");
+    flag("Mobs", mobs_, "mobs");
+    flag("Dropped items", items_, "items");
 
-    theme::heading("Details");
-    flag("Eye-height line", "Draws a horizontal band at player eye level.", eyeLine_);
-    flag("Look direction vector", "Draws a line showing where each entity is looking.", lookVector_);
-    if (lookVector_) {
-        float ll = lookLength_;
-        if (theme::sliderf("Look vector length", &ll, 0.5f, 4.0f, 0.25f, 2.0f, "%.2f m")) {
-            lookLength_ = ll;
-            save();
-        }
-        theme::tooltip("Length of the look-direction line in blocks.");
-    }
-    flag("Flash box on hurt", "Highlights an entity's hitbox in red while its hurt timer is active.", hurtFlash_);
-
-    theme::heading("Colors");
-    int col = color_;
-    if (theme::ownSwatches("hbCol", hbPalette, col, own_, !rainbow_)) {
-        color_ = col;
-        rainbow_ = false;
-        save();
-    }
-    theme::tooltip("Main wireframe colour for entity hitboxes (includes custom colour picker).");
-    flag("Rainbow", "Cycles hitbox colours smoothly through the rainbow.", rainbow_);
+    theme::heading("Look");
+    flag("Rainbow", rainbow_, "rainbow");
+    flag("A color for each kind", kinds_, "kinds", nullptr, !rainbow_);
     if (rainbow_) {
-        int rs = rainbowSpeed_;
-        if (theme::slider("Rainbow speed", &rs, 25, 300, "%d %%", true)) {
-            rainbowSpeed_ = rs;
+        number("Rainbow speed", rainbowSpeed_, "rainbowSpeed", 25, 300, "%d %%");
+    } else if (kinds_) {
+        const std::atomic<bool>* shown[] = {&players_, &crystals_, &mobs_, &items_};
+        for (int i = 0; i < 4; i++) {
+            if (!*shown[i]) continue;
+            theme::name(kindNames[i]);
+            if (theme::ownSwatches(kindKeys[i], hbPalette, kindPick_[i], kindOwn_[i])) save();
+            theme::gap();
+        }
+    } else {
+        theme::name("Color");
+        int col = color_;
+        if (theme::ownSwatches("hbCol", hbPalette, col, own_)) {
+            color_ = col;
             save();
         }
-        theme::tooltip("Speed of the rainbow colour cycle.");
+        theme::gap();
     }
+    number("Opacity", opacity_, "opacity", 20, 100, "%d %%");
+    number("Line thickness", thickness_, "thickness", 1, 6, "%d px");
+    number("Filled sides", fill_, "fill", 0, 60, fill_ ? "%d %%" : "Off");
+    flag("Red after a hit", hurtFlash_, "hurtFlash", "The box turns red while its player or mob has just been hurt.");
 
-    if (eyeLine_) {
-        theme::heading("Eye-line color");
-        int ec = eyeColor_;
-        if (theme::swatches("hbEyeCol", hbPalette, ec, true)) {
-            eyeColor_ = ec;
-            save();
-        }
-    }
+    theme::heading("Eyes");
+    flag("Line at eye height", eyeLine_, "eyeLine");
+    if (eyeLine_) tint(nullptr, "eyeColor", hbPalette, eyeColor_, eyeOwn_);
+    flag("Line of sight", lookVector_, "lookVector", "Shows where a player or mob is looking.");
     if (lookVector_) {
-        theme::heading("Look-vector color");
-        int lc = lookColor_;
-        if (theme::swatches("hbLookCol", hbPalette, lc, true)) {
-            lookColor_ = lc;
-            save();
-        }
+        tint(nullptr, "lookColor", hbPalette, lookColor_, lookOwn_);
+        real("Length", lookLength_, "lookLength", 0.5f, 4.f, 0.25f, 2.f, "%.2f m");
     }
 
-    theme::heading("Visibility");
-    int op = opacity_, dist = maxDist_;
-    bool changed = false;
-    if (theme::slider("Opacity", &op, 20, 100, "%d %%", true)) changed = true;
-    theme::tooltip("Transparency of the hitbox lines.");
-    if (theme::slider("Max distance", &dist, 16, 96, "%d m")) changed = true;
-    theme::tooltip("Hides hitboxes farther than this distance to keep distant views clean and fast.");
-    if (changed) {
-        opacity_ = op;
-        maxDist_ = dist;
-        save();
-    }
-
-    theme::hint("Uses Minecraft's depth buffer so boxes stay hidden behind blocks.");
+    const theme::Aside more("More");
+    number("Max distance", maxDist_, "maxDist", 16, 96, "%d m");
+    flag("Yourself in third person", self_, "self");
+    flag("Hide invisible entities", hideInvisible_, "hideInvisible", "Invisible players and mobs get no box, just as Minecraft hides them.");
+    if (items_)
+        flag("Box follows Item Physics", followItems_, "followItems", "Off shows the game's own box, which stays where it is when Item Physics lays the item down.");
 }
 
 static const i18n::Entry german[] = {
-    {"Depth-tested 3D entity hitboxes like Java F3+B.", "Tiefengeprüfte 3D-Hitboxen wie in Java (F3+B)."},
-    {"Draws depth-tested 3D entity bounding boxes like Java Edition's F3+B, with customisable colours, "
-     "eye-level line, look vector, hurt flash and target filters. Purely visual, never shows through walls "
-     "and never changes reach or hitboxes.",
-     "Zeichnet tiefengeprüfte 3D-Rahmen um Spieler, Kristalle und Mobs wie Java F3+B, mit eigener Farbe, "
-     "Augenhöhen-Linie, Blickvektor, Treffer-Blinken und Zielfiltern. Rein visuell, nie durch Wände."},
-    {"Targets", "Ziele"},
+    {"3D hitboxes like in Java (F3+B).", "3D-Hitboxen wie in Java (F3+B)."},
     {"Players", "Spieler"},
-    {"Draws hitboxes around other players.", "Zeichnet Hitboxen um andere Spieler."},
-    {"End Crystals", "Endkristalle"},
-    {"Draws hitboxes around End Crystals.", "Zeichnet Hitboxen um Endkristalle."},
+    {"%d m", "%d m"},
+    {"%.2f m", "%.2f m"},
+    {"End Crystals", "End-Crystals"},
     {"Mobs", "Mobs"},
-    {"Draws hitboxes around animals and hostile mobs.", "Zeichnet Hitboxen um Tiere und Monster."},
     {"Dropped items", "Fallengelassene Items"},
-    {"Draws small boxes around dropped items on the floor.", "Zeichnet kleine Rahmen um Items am Boden."},
     {"Box follows Item Physics", "Box folgt Item Physics"},
-    {"Draws an item's box where Item Physics lays the item. Off shows the game's own box, which stays the same "
-     "either way.",
-     "Zeichnet die Box eines Items dort, wo Item Physics es hinlegt. Ausgeschaltet zeigt sie die Box des Spiels, die "
-     "in beiden Fällen gleich bleibt."},
-    {"Own hitbox (in third person)", "Eigene Hitbox (Third Person)"},
-    {"Shows your own hitbox when viewing third person (F5 / FreeLook).", "Zeigt deine eigene Hitbox in der Außenansicht (F5 / FreeLook)."},
     {"Hide invisible entities", "Unsichtbare Ziele ausblenden"},
-    {"Skips entities that carry the invisibility flag, matching vanilla fairness.",
-     "Überspringt unsichtbare Ziele wie im Vanilla-Spiel."},
-    {"Details", "Details"},
-    {"Eye-height line", "Augenhöhen-Linie"},
-    {"Draws a horizontal band at player eye level.", "Zeichnet eine waagerechte Linie auf Augenhöhe von Spielern."},
-    {"Look direction vector", "Blickrichtungs-Vektor"},
-    {"Draws a line showing where each entity is looking.", "Zeichnet eine Linie in Blickrichtung."},
-    {"Look vector length", "Blickvektor-Länge"},
-    {"Length of the look-direction line in blocks.", "Länge der Blicklinie in Blöcken."},
-    {"Flash box on hurt", "Bei Treffer rot aufleuchten"},
-    {"Highlights an entity's hitbox in red while its hurt timer is active.",
-     "Färbt die Hitbox kurz rot ein, solange ein Ziel gerade Schaden bekommt."},
-    {"Colors", "Farben"},
-    {"Main wireframe colour for entity hitboxes (includes custom colour picker).",
-     "Hauptfarbe der Hitbox-Rahmen (inkl. eigener Farbwahl)."},
+    {"Invisible players and mobs get no box, just as Minecraft hides them.",
+     "Unsichtbare Spieler und Mobs bekommen keine Box, so wie Minecraft sie versteckt."},
+    {"Line of sight", "Blickrichtung"},
+    {"The box turns red while its player or mob has just been hurt.",
+     "Die Box wird rot, solange ihr Spieler oder Mob gerade Schaden bekommen hat."},
     {"Rainbow", "Regenbogen"},
-    {"Cycles hitbox colours smoothly through the rainbow.", "Lässt die Hitbox-Farbe weich durch den Regenbogen laufen."},
-    {"Rainbow speed", "Regenbogen-Tempo"},
-    {"Speed of the rainbow colour cycle.", "Geschwindigkeit des Regenbogen-Verlaufs."},
-    {"Eye-line color", "Farbe Augenhöhen-Linie"},
-    {"Look-vector color", "Farbe Blickvektor"},
-    {"Visibility", "Sichtbarkeit"},
+    {"Rainbow speed", "Tempo des Regenbogens"},
     {"Opacity", "Deckkraft"},
-    {"Transparency of the hitbox lines.", "Sichtbarkeit der Hitbox-Linien."},
     {"Max distance", "Maximale Distanz"},
-    {"Hides hitboxes farther than this distance to keep distant views clean and fast.",
-     "Blendet Hitboxen jenseits dieser Entfernung aus und hält die Sicht ruhig und schnell."},
-    {"Uses Minecraft's depth buffer so boxes stay hidden behind blocks.",
-     "Nutzt Minecrafts Tiefenpuffer, sodass Boxen hinter Blöcken verdeckt bleiben."},
+    {"Shows the box a hit has to touch around players, crystals and mobs, like F3+B in Java. It only draws: no boxes through "
+     "walls, no change to where you can hit.",
+     "Zeigt die Box um Spieler, Crystals und Mobs, die ein Treffer berühren muss, wie F3+B in Java. Es wird nur gezeichnet: "
+     "keine Boxen durch Wände, keine Änderung daran, wo du triffst."},
+    {"Boxes around", "Boxen um"},
+    {"Yourself in third person", "Dich in der Außenansicht"},
+    {"Off shows the game's own box, which stays where it is when Item Physics lays the item down.",
+     "Aus zeigt die Box des Spiels. Sie bleibt, wo sie ist, wenn Item Physics das Item hinlegt."},
+    {"A color for each kind", "Eigene Farbe je Art"},
+    {"Red after a hit", "Rot nach einem Treffer"},
+    {"Eyes", "Augen"},
+    {"Line at eye height", "Linie auf Augenhöhe"},
+    {"Shows where a player or mob is looking.", "Zeigt, wohin ein Spieler oder Mob schaut."},
+    {"Length", "Länge"},
 };
 static const i18n::Table table(german);

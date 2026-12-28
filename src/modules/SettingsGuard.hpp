@@ -18,6 +18,7 @@ public:
 namespace settingsguard {
 
 // on Facet's worker thread
-void tick();
+void start();
+bool stop();
 
 }

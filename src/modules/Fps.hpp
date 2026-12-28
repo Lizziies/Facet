@@ -17,27 +17,32 @@ public:
     void onEnable() override;
     void onDisable() override;
     void onFrame(ImDrawList* draw) override;
+    void drawText() override;
     void drawSettings() override;
+    void drawRare() override;
     void readSettings() override;
 
 private:
-    ImVec2 measure(float k) const;
-    ImVec2 spot(ImVec2 size) const;
-    void paint(ImDrawList* d, ImVec2 at, float k, float alpha, ImVec2 size);
+    void applied() override;
+    ImVec2 measure(const readout::Sheet& s) const;
+    int graphSpot(const readout::Sheet& s) const;
+    void example();
+    void paint(ImDrawList* d, const readout::Sheet& s, ImVec2 at, ImVec2 size, float alpha);
+    void curve(ImDrawList* d, const readout::Sheet& s, const look::Box& box, float alpha) const;
     void update();
 
-    std::atomic<int> style_{0};
     std::atomic<int> color_{0};
     std::atomic<int> target_{144};
     std::atomic<int> pace_{1};
-    std::atomic<bool> label_{true};
+    std::atomic<bool> label_{true}, count_{true};
     std::atomic<bool> frameTime_{false};
     std::atomic<bool> lows_{false};
     std::atomic<int> windowSeconds_{3}, spikePercent_{200};
     std::atomic<bool> graph_{false};
-    hud::Place place_{60, 200};
+    std::atomic<int> graphAt_{-1};
+    hud::Place place_{60, 200, hud::HasBoth, look::Boxes | look::Rows};
     theme::Own own_;
-    readout::Layout layout_{readout::After};
+    readout::Layout layout_;
 
     // the time between the last frames in ms, newest at next_ - 1; render thread only
     std::array<float, 2048> frames_{};

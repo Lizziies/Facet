@@ -15,9 +15,11 @@ public:
     void onDisable() override;
     void readSettings() override;
     void drawSettings() override;
+    void preview() override;
 
 private:
     void sync();
+    void applied() override { sync(); }
     void save();
 
     std::atomic<bool> players_{true};
@@ -34,9 +36,13 @@ private:
     std::atomic<bool> rainbow_{false};
     std::atomic<int> rainbowSpeed_{100};
     std::atomic<int> color_{0};
-    std::atomic<int> eyeColor_{6};  // Red default
-    std::atomic<int> lookColor_{4}; // Cyan default
+    std::atomic<int> eyeColor_{6}; 
+    std::atomic<int> lookColor_{4};
     std::atomic<int> opacity_{90};
-    std::atomic<int> maxDist_{48};
-    theme::Own own_{330.f, 45.f, 100.f};
+    std::atomic<int> maxDist_{48}, thickness_{1}, fill_{0};
+    std::atomic<bool> kinds_{false};
+    int kindPick_[4]{1, 4, 5, 3};
+    theme::Own kindOwn_[4];
+    unsigned kindRgb(int kind) const;
+    theme::Own own_{330.f, 45.f, 100.f}, eyeOwn_, lookOwn_;
 };

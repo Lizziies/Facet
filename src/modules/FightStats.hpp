@@ -47,6 +47,7 @@ public:
     };
 
     FightStats();
+    ~FightStats() override;
     bool available() const override;
     bool draws() const override;
     void onEnable() override;

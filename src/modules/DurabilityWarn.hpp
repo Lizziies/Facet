@@ -15,6 +15,8 @@ public:
     DurabilityWarn();
     bool available() const override;
     bool draws() const override;
+    void onEnable() override;
+    void onDisable() override;
     void onFrame(ImDrawList* draw) override;
     void readSettings() override;
     void drawSettings() override;
@@ -43,10 +45,13 @@ private:
     static ImVec2 room(const Sizes& z);
     ImVec2 spot(ImVec2 size) const;
     void paint(ImDrawList* d, ImVec2 at, float k, float alpha, bool sample) const;
+    void paintAlert(ImDrawList* d, ImVec2 at, float k, float alpha, const Alert& a) const;
 
     mutable std::mutex alertLock_;
     Alert alert_{};
     uint64_t lastChimeAt_ = 0, news_ = 0;
+    std::atomic<bool> alertActive_{false};
+    std::atomic<uint64_t> newsAt_{0};
 
     std::atomic<int> threshold_{20};
     std::atomic<bool> checkArmor_{true};

@@ -53,7 +53,7 @@ void BowSensitivity::tick(uintptr_t player) {
         return;
     }
     uintptr_t stack = world::carriedItem(player);
-    int itemAt = sigs::offset("stack.item", 8);
+    int itemAt = sigs::cachedOffset<struct BowStackItem>("stack.item", 8);
     uintptr_t it = (stack && itemAt >= 0) ? mem::pointer(mem::pointer(stack + uintptr_t(itemAt))) : 0;
     bool isBow = false, crossbow = false;
     if (it) {

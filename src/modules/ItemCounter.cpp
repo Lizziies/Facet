@@ -238,7 +238,10 @@ void ItemCounter::save() {
 // the slots only need the tick hook; the layout itself is searched for in game and checked
 bool ItemCounter::available() const { return world::hooked() && !inv::broken(); }
 
+void ItemCounter::onEnable() { icons::needIcons(icons::ItemCounterUse, true); }
+
 void ItemCounter::onDisable() {
+    icons::needIcons(icons::ItemCounterUse, false);
     for (auto& c : counts_) c = -1;
     held_ = -1;
     seen_ = 0;

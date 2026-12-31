@@ -73,7 +73,7 @@ void KeyToggle::work() {
 void KeyToggle::tick(uintptr_t player) {
     if (!enabled()) return;
     if (uintptr_t level = world::levelOf(player); level != level_) {
-        if (std::exchange(level_, level) && which_ == input::SneakLatch) input::dropLatch(which_);
+        if (std::exchange(level_, level)) input::dropLatch(which_);
     }
     const bool moving = game::flag(equip::refOf(player), flagBits[which_]);
     moving_.store(moving, std::memory_order_relaxed);

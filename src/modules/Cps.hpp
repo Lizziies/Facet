@@ -10,7 +10,7 @@
 class CpsDisplay : public Module {
 public:
     CpsDisplay();
-    bool draws() const override { return place_.visible(); }
+    bool draws() const override;
     void onEnable() override;
     void onDisable() override;
     void onFrame(ImDrawList* draw) override;

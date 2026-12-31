@@ -43,6 +43,7 @@ public:
     void drawRare() override;
     void preview() override;
     void readSettings() override;
+    void onEnable() override;
     void onDisable() override;
 
 private:

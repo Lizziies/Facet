@@ -94,7 +94,7 @@ ImVec2 AnchorCharge::spot(ImVec2 size) const {
 bool AnchorCharge::stray(uintptr_t player, uintptr_t block, int charge) const {
     if (!guard_ || !block || charge >= 0) return false;
     uintptr_t stack = world::carriedItem(player);
-    uintptr_t item = stack ? mem::pointer(mem::pointer(stack + sigs::offset("stack.item", 8))) : 0;
+    uintptr_t item = stack ? mem::pointer(mem::pointer(stack + sigs::cachedOffset<struct AnchorStackItem>("stack.item", 8))) : 0;
     return item && equip::itemId(item) == "minecraft:glowstone";
 }
 
@@ -112,7 +112,7 @@ void AnchorCharge::onDisable() {
 
 void AnchorCharge::tick(uintptr_t player) {
     if (!enabled() || client::unloading()) return;
-    int id = sigs::offset("state.anchorCharge");
+    int id = sigs::cachedOffset<struct AnchorStateCharge>("state.anchorCharge");
     world::BlockPos pos;
     uintptr_t block = id >= 0 ? world::targetBlock(player, pos) : 0;
     int charge = block ? world::state(block, id) : -1;

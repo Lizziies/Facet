@@ -17,6 +17,7 @@ public:
     };
 
     TotemPop();
+    ~TotemPop() override;
     bool available() const override;
     void drawSettings() override;
     void preview() override { play(style()); }

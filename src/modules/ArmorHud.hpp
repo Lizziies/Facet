@@ -7,6 +7,7 @@
 #include <array>
 #include <atomic>
 #include <cstdint>
+#include <memory>
 #include <mutex>
 #include <string>
 
@@ -16,6 +17,8 @@ public:
     ArmorHud();
     bool available() const override;
     bool draws() const override;
+    void onEnable() override;
+    void onDisable() override;
     void onFrame(ImDrawList* draw) override;
     void readSettings() override;
     void drawText() override;
@@ -27,6 +30,7 @@ private:
         std::string id;
         int cur = 0, max = 0;
         bool valid = false;
+        bool operator==(const Piece&) const = default;
     };
 
     static constexpr size_t worn = 4, slots = 6;
@@ -34,6 +38,7 @@ private:
 
     void tick(uintptr_t player);
     Pieces pieces(bool sample) const;
+    std::shared_ptr<const Pieces> livePieces() const;
     static int cells(const Pieces& list);
     ImVec2 room(float k, int cells) const;
     struct Sizes {
@@ -48,7 +53,9 @@ private:
     ImU32 stateOf(float share) const;
 
     mutable std::mutex dataLock_;
-    Pieces pieces_{};
+    std::shared_ptr<const Pieces> pieces_;
+    Pieces lastPieces_{};
+    bool hasPieces_ = false;
     std::atomic<uint64_t> seenAt_{0};
     std::atomic<int> lowest_{100};
 

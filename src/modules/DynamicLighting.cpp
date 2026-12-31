@@ -76,7 +76,7 @@ struct Known {
 };
 
 int stackLight(uintptr_t stack, int sources, Known& known) {
-    int itemAt = sigs::offset("stack.item", 8);
+    int itemAt = sigs::cachedOffset<struct DynLightStackItem>("stack.item", 8);
     if (!stack || itemAt < 0) return 0;
     uintptr_t item = mem::pointer(mem::pointer(stack + uintptr_t(itemAt)));
     if (!item) return 0;

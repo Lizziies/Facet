@@ -20,6 +20,7 @@ public:
     bool available() const override;
     bool draws() const override;
     void onEnable() override;
+    void onDisable() override;
     void onFrame(ImDrawList* draw) override;
     void drawTop() override;
     void drawSettings() override;

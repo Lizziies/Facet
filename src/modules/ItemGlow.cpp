@@ -123,18 +123,29 @@ int kindOf(uintptr_t item) {
     uint64_t tag[2]{};
     int name = offItemName;
     if (!mem::read(item, tag[0]) || (name >= 8 && !mem::read(item + name - 8, tag[1]))) return -1;
+    struct FastSlot {
+        uintptr_t item = 0;
+        uint64_t tag0 = 0, tag1 = 0;
+        int kind = -1;
+    };
+    static thread_local FastSlot fast[32]{};
+    FastSlot& slot = fast[((item >> 4) ^ (item >> 11)) & 31];
+    if (slot.item == item && slot.tag0 == tag[0] && slot.tag1 == tag[1]) return slot.kind;
     {
         std::scoped_lock g(cacheLock);
         auto it = kindCache.find(item);
-        if (it != kindCache.end() && it->second.tag[0] == tag[0] && it->second.tag[1] == tag[1]) return it->second.kind;
+        if (it != kindCache.end() && it->second.tag[0] == tag[0] && it->second.tag[1] == tag[1]) {
+            slot = {item, tag[0], tag[1], it->second.kind};
+            return it->second.kind;
+        }
     }
-    // classify() reads game memory, so it must run outside cacheLock
     int k = classify(item);
     {
         std::scoped_lock g(cacheLock);
         if (kindCache.size() > 4096) kindCache.clear();
         kindCache[item] = {{tag[0], tag[1]}, k};
     }
+    slot = {item, tag[0], tag[1], k};
     return k;
 }
 

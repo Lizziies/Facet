@@ -35,7 +35,7 @@ ImVec4 BlockOutline::color() const {
 void BlockOutline::tick(uintptr_t player) {
     if (!active() || armed_) return render3d::restOutline(false);
     const uintptr_t stack = world::carriedItem(player);
-    const uintptr_t item = stack ? mem::pointer(mem::pointer(stack + uintptr_t(sigs::offset("stack.item", 8)))) : 0;
+    const uintptr_t item = stack ? mem::pointer(mem::pointer(stack + uintptr_t(sigs::cachedOffset<struct OutlineStackItem>("stack.item", 8)))) : 0;
     if (item != held_ || ++heldFor_ > 20) {
         held_ = item;
         heldFor_ = 0;

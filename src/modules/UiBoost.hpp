@@ -7,6 +7,7 @@
 class UiBoost : public Module {
 public:
     UiBoost();
+    ~UiBoost() override;
     bool available() const override;
     bool startsEnabled() const override { return true; }
     bool inProfiles() const override { return false; }

@@ -237,8 +237,9 @@ float ease(float from, float to, float rate, float dt) {
 }
 
 bool held(int vk) {
-    input::Ours ours;
-    return (GetAsyncKeyState(vk) & 0x8000) != 0;
+    if (vk == VK_LBUTTON) return input::liveMouse(0);
+    if (vk == VK_LSHIFT) return input::liveKey(VK_LSHIFT) || input::liveKey(VK_SHIFT);
+    return input::liveKey(vk);
 }
 
 // shapes the vector drawing makes; pixel art and pictures keep their own pixels
@@ -1035,6 +1036,7 @@ void Crosshair::styles() {
     }
     style_ = next;
     aiming_ = style_.target;
+    telling_ = style_.crystalOwn;
     save();
 }
 

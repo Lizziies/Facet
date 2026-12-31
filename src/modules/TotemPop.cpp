@@ -36,14 +36,15 @@ using PopFn = uintptr_t (*)(uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_
                             uintptr_t, uintptr_t, uintptr_t, uintptr_t);
 PopFn original = nullptr;
 bool installed = false;
-TotemPop* self = nullptr;
+std::atomic<TotemPop*> self{nullptr};
+int rectIndex = 7;
 int ticksIndex = 11;
 std::array<std::atomic<void (*)()>, 4> popListeners{};
 // the ticks left in the last call; a pop starts when they go up, at the first call of its animation
 std::atomic<int> lastLeft{0};
 
 uintptr_t partialAt(uintptr_t ctx) {
-    int indexAt = sigs::offset("pop.partialIndex"), partialAt = sigs::offset("pop.partial");
+    int indexAt = sigs::cachedOffset<struct PopPartialIdx>("pop.partialIndex"), partialAt = sigs::cachedOffset<struct PopPartialOff>("pop.partial");
     uint8_t index = 0;
     if (indexAt < 0 || partialAt < 0 || !mem::read(ctx + indexAt, index)) return 0;
     return ctx + partialAt + 4 * (index < 4 ? index : 0);
@@ -76,8 +77,9 @@ uintptr_t render(uintptr_t a1, uintptr_t a2, uintptr_t a3, uintptr_t a4, uintptr
     hook::Active active;
     uintptr_t a[14]{a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14};
     noticePop(a[ticksIndex]);
-    if (!self || !self->enabled()) return call(a);
-    TotemPop::Style st = self->style();
+    TotemPop* cur = self.load(std::memory_order_acquire);
+    if (!cur || !cur->enabled()) return call(a);
+    TotemPop::Style st = cur->style();
     static std::atomic<bool> told{false};
     if (st.hide) {
         logger::once(told, "pop animation: first pop hidden");
@@ -85,7 +87,7 @@ uintptr_t render(uintptr_t a1, uintptr_t a2, uintptr_t a3, uintptr_t a4, uintptr
     }
     if (st.vanilla()) return call(a);
 
-    int rectAt = argIndex("pop.rectArg", 8), ticksAt = argIndex("pop.ticksArg", 12);
+    int rectAt = rectIndex, ticksAt = ticksIndex;
     uintptr_t ctx = a2, rect = a[rectAt], left = a[ticksAt];
     bool skip = false, swapped = false;
     // the rect may carry more than the four sides (near and far, maybe more); the copy keeps a generous run of
@@ -133,15 +135,21 @@ TotemPop::TotemPop()
     : Module("Totem Pop",
              "The pop when your totem goes off: smaller, shorter, moved aside or gone, so it doesn't cover the fight.") {
     present("Pop Animation", "Totem", "pop", "A smaller or shorter totem pop.");
-    self = this;
+    self.store(this, std::memory_order_release);
     uintptr_t fn = sigs::address("ItemActivation::render");
     if (!fn) {
         logger::warn("totem pop: signature not found, the module stays grey");
         return;
     }
+    rectIndex = argIndex("pop.rectArg", 8);
     ticksIndex = argIndex("pop.ticksArg", 12);
     installed = hook::install("ItemActivation::render", reinterpret_cast<void*>(fn), render, &original);
     if (installed) logger::info("totem pop hook installed");
+}
+
+TotemPop::~TotemPop() {
+    TotemPop* expected = this;
+    self.compare_exchange_strong(expected, nullptr, std::memory_order_acq_rel);
 }
 
 bool TotemPop::available() const { return installed; }

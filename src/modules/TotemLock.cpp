@@ -75,7 +75,7 @@ Kind kindOf(uintptr_t item, int glow) {
 bool fighting(uintptr_t player) {
     static uintptr_t seen = 0;
     static bool keep = true;
-    const uintptr_t stack = world::carriedItem(player), item = stack ? mem::pointer(mem::pointer(stack + sigs::offset("stack.item", 8))) : 0;
+    const uintptr_t stack = world::carriedItem(player), item = stack ? mem::pointer(mem::pointer(stack + sigs::cachedOffset<struct LockStackItem>("stack.item", 8))) : 0;
     if (!item) return false;
     if (item == std::exchange(seen, item)) return keep;
     const std::string id = equip::itemId(item);

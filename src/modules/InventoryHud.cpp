@@ -10,6 +10,7 @@
 #include "ui/Ui.hpp"
 
 #include <algorithm>
+#include <charconv>
 #include <cmath>
 #include <string>
 
@@ -30,6 +31,10 @@ InventoryHud::InventoryHud()
 }
 
 bool InventoryHud::available() const { return world::hooked() && !inv::broken(); }
+
+void InventoryHud::onEnable() { icons::needIcons(icons::InventoryUse, true); }
+
+void InventoryHud::onDisable() { icons::needIcons(icons::InventoryUse, false); }
 
 void InventoryHud::readSettings() {
     slots_ = setting("slots", true);
@@ -62,14 +67,14 @@ void InventoryHud::tick(uintptr_t player) {
     seenAt_.store(GetTickCount64(), std::memory_order_relaxed);
     if (!dirty) return;
 
-    std::array<SlotData, 27> next{};
+    auto next = std::make_shared<Grid>();
     for (int i = 0; i < 27; i++) {
         if (curPtr[size_t(i)] && curCnt[size_t(i)] > 0) {
             std::string id = equip::itemId(curPtr[size_t(i)]);
-            if (id != "minecraft:air") next[size_t(i)] = {std::move(id), curCnt[size_t(i)]};
+            if (id != "minecraft:air") (*next)[size_t(i)] = {std::move(id), curCnt[size_t(i)]};
         }
     }
-    holds_.store(std::ranges::any_of(next, [](const SlotData& s) { return !s.id.empty(); }), std::memory_order_relaxed);
+    holds_.store(std::ranges::any_of(*next, [](const SlotData& s) { return !s.id.empty(); }), std::memory_order_relaxed);
     lastItemPtr_ = curPtr;
     lastCount_ = curCnt;
     static std::atomic<bool> told{false};
@@ -100,21 +105,26 @@ ImVec2 InventoryHud::spot(ImVec2 size) const {
 }
 
 void InventoryHud::paint(ImDrawList* d, ImVec2 at, float k, float alpha, bool sample) const {
-    std::array<SlotData, 27> list{};
-    if (sample) {
-        list[0] = {"minecraft:totem_of_undying", 1};
-        list[1] = {"minecraft:totem_of_undying", 1};
-        list[2] = {"minecraft:end_crystal", 64};
-        list[3] = {"minecraft:obsidian", 64};
-        list[4] = {"minecraft:respawn_anchor", 16};
-        list[5] = {"minecraft:glowstone", 64};
-        list[9] = {"minecraft:golden_apple", 32};
-        list[10] = {"minecraft:ender_pearl", 16};
-        list[11] = {"minecraft:experience_bottle", 64};
-    } else {
+    static const Grid sampleGrid = [] {
+        Grid g{};
+        g[0] = {"minecraft:totem_of_undying", 1};
+        g[1] = {"minecraft:totem_of_undying", 1};
+        g[2] = {"minecraft:end_crystal", 64};
+        g[3] = {"minecraft:obsidian", 64};
+        g[4] = {"minecraft:respawn_anchor", 16};
+        g[5] = {"minecraft:glowstone", 64};
+        g[9] = {"minecraft:golden_apple", 32};
+        g[10] = {"minecraft:ender_pearl", 16};
+        g[11] = {"minecraft:experience_bottle", 64};
+        return g;
+    }();
+    static const Grid emptyGrid{};
+    std::shared_ptr<const Grid> snap;
+    if (!sample) {
         std::scoped_lock g(dataLock_);
-        list = grid_;
+        snap = grid_;
     }
+    const Grid& list = sample ? sampleGrid : snap ? *snap : emptyGrid;
 
     const look::Look& l = place_.face();
     const Sizes z = sizes(k);
@@ -137,7 +147,9 @@ void InventoryHud::paint(ImDrawList* d, ImVec2 at, float k, float alpha, bool sa
         const ImVec2 a = cornerOf(i);
         icons::drawById(d, slot.id, a + ImVec2{inset, inset}, z.icon, alpha);
         if (slot.count < 2 || !counts_) continue;
-        const std::string text = std::to_string(slot.count);
+        char buf[16];
+        auto [end, ec] = std::to_chars(buf, buf + sizeof(buf), slot.count);
+        const std::string_view text(buf, ec == std::errc{} ? size_t(end - buf) : 0);
         look::put(d, count, type, {a.x + z.cell - look::width(type, text), a.y + z.cell - (type.base - type.top) * 0.5f - std::round(k)}, ink, text, k, alpha);
     }
 }

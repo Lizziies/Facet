@@ -10,6 +10,7 @@
 #include "ui/Ui.hpp"
 
 #include <algorithm>
+#include <charconv>
 #include <cmath>
 #include <string>
 
@@ -36,6 +37,10 @@ ImU32 ArmorHud::stateOf(float share) const {
 
 bool ArmorHud::available() const { return world::hooked(); }
 
+void ArmorHud::onEnable() { icons::needIcons(icons::ArmorUse, true); }
+
+void ArmorHud::onDisable() { icons::needIcons(icons::ArmorUse, false); }
+
 void ArmorHud::readSettings() {
     layout_ = std::clamp(setting("layout", 0), 0, int(std::size(ahLayouts)) - 1);
     mode_ = std::clamp(setting("mode", 1), 0, int(std::size(ahModes)) - 1);
@@ -55,7 +60,7 @@ void ArmorHud::tick(uintptr_t player) {
     if (!enabled() || !player) return;
     const game::Ref me = equip::refOf(player);
     if (!equip::ready(me)) return;
-    const int itemAt = sigs::offset("stack.item", 8);
+    const int itemAt = sigs::cachedOffset<struct ArmorStackItem>("stack.item", 8);
     Pieces next{};
     int lowest = 101;
     auto take = [&](size_t slot, uintptr_t stack, bool always) {
@@ -75,9 +80,12 @@ void ArmorHud::tick(uintptr_t player) {
     static std::atomic<bool> told{false};
     if (auto first = std::ranges::find_if(next, [](const Piece& p) { return !p.id.empty(); }); first != next.end())
         logger::once(told, "armor hud: first piece read, {}", first->valid ? "with durability" : "without durability");
-    {
+    if (!hasPieces_ || next != lastPieces_) {
+        lastPieces_ = next;
+        hasPieces_ = true;
+        auto snap = std::make_shared<Pieces>(std::move(next));
         std::scoped_lock g(dataLock_);
-        pieces_ = std::move(next);
+        pieces_ = std::move(snap);
     }
     lowest_.store(lowest, std::memory_order_relaxed);
     seenAt_.store(GetTickCount64(), std::memory_order_relaxed);
@@ -123,10 +131,15 @@ ImVec2 ArmorHud::room(float k, int cells) const {
 
 ImVec2 ArmorHud::measure(float k) const { return room(k, int(worn) + hand_ + offhand_); }
 
+std::shared_ptr<const ArmorHud::Pieces> ArmorHud::livePieces() const {
+    std::scoped_lock g(dataLock_);
+    return pieces_;
+}
+
 ArmorHud::Pieces ArmorHud::pieces(bool sample) const {
     if (!sample) {
-        std::scoped_lock g(dataLock_);
-        return pieces_;
+        auto snap = livePieces();
+        return snap ? *snap : Pieces{};
     }
     Pieces list{Piece{"minecraft:netherite_helmet", 370, 407, true}, Piece{"minecraft:netherite_chestplate", 495, 592, true},
                 Piece{"minecraft:netherite_leggings", 240, 555, true}, Piece{"minecraft:netherite_boots", 88, 481, true}};
@@ -174,7 +187,18 @@ void ArmorHud::paint(ImDrawList* d, ImVec2 at, float k, float alpha, const Piece
         const float share = std::clamp(float(p.cur) / float(p.max), 0.f, 1.f), low = icon.y + z.icon + std::round(k);
         if (z.bar > 0.f) look::meter(d, l, {icon.x, low}, {icon.x + z.icon, low + z.bar}, share, stateOf(share), alpha);
         if (!mode) continue;
-        const std::string text = mode == 1 ? std::to_string(int(std::lround(share * 100.f))) + "%" : std::to_string(p.cur);
+        char buf[16];
+        std::string_view text;
+        if (mode == 1) {
+            auto [end, ec] = std::to_chars(buf, buf + sizeof(buf) - 1, int(std::lround(share * 100.f)));
+            if (ec == std::errc{}) {
+                *end++ = '%';
+                text = {buf, size_t(end - buf)};
+            }
+        } else {
+            auto [end, ec] = std::to_chars(buf, buf + sizeof(buf), p.cur);
+            if (ec == std::errc{}) text = {buf, size_t(end - buf)};
+        }
         const ImU32 ink = color == 1 ? look::ink(l, l.boxAlpha > 0) : look::legible(l, l.boxAlpha > 0, color == 2 ? theme::accent2(1.f) : color == 3 ? theme::rgba(own_.rgb(), 1.f) : stateOf(share));
         const float w = look::width(z.type, text), digits = z.type.base - z.type.top;
         const ImVec2 spot = across ? ImVec2{cell.x + (z.cell.x - w) * 0.5f, cell.y + z.cell.y - digits * 0.5f} : ImVec2{icon.x + z.icon + std::round(8.f * k) + z.text - w, icon.y + z.icon * 0.5f};
@@ -184,8 +208,10 @@ void ArmorHud::paint(ImDrawList* d, ImVec2 at, float k, float alpha, const Piece
 
 void ArmorHud::onFrame(ImDrawList* draw) {
     if (!draws()) return;
+    static const Pieces emptyPieces{};
     float k = place_.scale();
-    const Pieces list = pieces(false);
+    const auto snap = livePieces();
+    const Pieces& list = snap ? *snap : emptyPieces;
     const ImVec2 full = measure(k), size = room(k, std::max(1, cells(list)));
     ImVec2 at = place_.at(full, spot(full));
     const ImVec2 middle = at + full * 0.5f;

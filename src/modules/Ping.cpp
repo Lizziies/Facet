@@ -114,13 +114,14 @@ void PingDisplay::paint(ImDrawList* d, const readout::Sheet& s, ImVec2 at, ImVec
 }
 
 void PingDisplay::curve(ImDrawList* d, const readout::Sheet& s, const look::Box& box, float alpha) const {
-    std::vector<float> known;
+    float known[ping::historySize];
+    size_t count = 0;
     for (float v : history_)
-        if (v >= 0.f) known.push_back(v);
-    if (known.empty()) return;
-    std::nth_element(known.begin(), known.begin() + std::ptrdiff_t(known.size() / 2), known.end());
-    const float median = known[known.size() / 2];
-    const float top = std::max({20.f, median * 2.f, *std::max_element(known.begin(), known.end()) * 1.1f});
+        if (v >= 0.f) known[count++] = v;
+    if (!count) return;
+    std::nth_element(known, known + std::ptrdiff_t(count / 2), known + count);
+    const float median = known[count / 2];
+    const float top = std::max({20.f, median * 2.f, *std::max_element(known, known + count) * 1.1f});
     auto& bars = readout::beginBars();
     for (float v : history_) {
         const bool spike = v > median * 1.5f && v - median > 15.f;

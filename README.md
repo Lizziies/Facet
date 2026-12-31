@@ -86,7 +86,9 @@ Facet stays legit. It has no auto totem, auto crystal, autoclicker or reach, and
 
 The launcher fills your screen; at its top right you can turn it into a window or a small one with nothing but the button. Under **Modules** you set up everything before the game runs, each page with a live preview: a small moving scene shows Minecraft's own picture next to yours. If the game is already running, it takes every change at once.
 
-Under **Look**, **Minecraft** you pick the start screen and the pause menu: two of Facet's or Minecraft's own. They come as a texture pack that Minecraft's own lists leave out, so it can't be switched off by accident. Before you stop using Facet, pick **Minecraft** there. If Facet is already gone, delete the folder `FacetMenu` in Minecraft's `resource_packs` folder instead.
+Under **Look**, **Minecraft** you pick the start screen and the pause menu: two of Facet's or Minecraft's own. They come as a texture pack that Minecraft's own lists leave out, so it can't be switched off by accident. They are only there together with Facet: once you close the launcher and no game runs, Minecraft has its own again.
+
+To get rid of Facet, open the launcher's settings (the gear) and click **Remove Facet** under Help. It takes everything of Facet out of Minecraft and deletes its folder; your worlds, servers and texture packs stay. After that you can delete `FacetLoader.exe`. If Facet is already gone and its start screen is still there, delete the folder `FacetMenu` in Minecraft's `resource_packs` folder.
 
 In game, **Right Shift** opens the menu. You can change the key under **Info & Key**. **Ctrl+End** unloads Facet.
 

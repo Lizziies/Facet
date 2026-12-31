@@ -122,11 +122,14 @@ bool KillEffects::draws() const {
 }
 
 void KillEffects::onEnable() {
+    icons::needIcons(icons::KillEffectsUse, true);
     if (mobs_) events::startMobs();
     else events::start();
     if (playSound_) sound_.prepare();
     if (hitAudio_) hitSound_.prepare();
 }
+
+void KillEffects::onDisable() { icons::needIcons(icons::KillEffectsUse, false); }
 
 void KillEffects::readSettings() {
     mobs_ = setting("mobs", true);
@@ -172,7 +175,7 @@ void KillEffects::readSettings() {
 void KillEffects::tick(uintptr_t player) {
     if (!enabled() || !text_ || icon_ != 0) return;
     const uintptr_t stack = world::carriedItem(player);
-    const uintptr_t item = stack ? mem::pointer(mem::pointer(stack + uintptr_t(sigs::offset("stack.item", 8)))) : 0;
+    const uintptr_t item = stack ? mem::pointer(mem::pointer(stack + uintptr_t(sigs::cachedOffset<struct KillStackItem>("stack.item", 8)))) : 0;
     if (item == heldItem_) return;
     heldItem_ = item;
     held_ = item ? equip::itemId(item) : std::string{};

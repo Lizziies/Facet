@@ -16,7 +16,7 @@
 class HitDisplay : public Module {
 public:
     bool available() const override;
-    bool draws() const override { return place_.visible(); }
+    bool draws() const override;
     void onEnable() override;
     void onDisable() override;
     void onFrame(ImDrawList* draw) override;
@@ -35,6 +35,8 @@ protected:
     // when the number changed last, to light the edge up and to leave between fights
     virtual unsigned long long changedAt(const hits::Numbers& n) const = 0;
     virtual bool wanted(const hits::Numbers&) const { return true; }
+    virtual bool canHide() const { return fightOnly_.load(std::memory_order_relaxed); }
+    bool fightOnly() const { return fightOnly_.load(std::memory_order_relaxed); }
     virtual void readOwn() {}
     virtual void ownSettings() = 0;
     virtual void valueSettings() {}
@@ -59,8 +61,8 @@ private:
     theme::Own own_;
     readout::Layout layout_;
 
-    // render thread
     unsigned long long seen_ = 0;
+    uint32_t seenSeq_ = ~0u;
     float lit_ = 0.f, shown_ = 0.f;
 };
 
@@ -93,6 +95,7 @@ private:
     hits::Numbers sample() const override;
     unsigned long long changedAt(const hits::Numbers& n) const override { return n.landedAt; }
     bool wanted(const hits::Numbers& n) const override { return n.combo >= from_; }
+    bool canHide() const override { return fightOnly() || from_.load(std::memory_order_relaxed) > 0; }
     void readOwn() override;
     void rareSettings() override;
     void ownSettings() override;

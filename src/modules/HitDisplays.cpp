@@ -51,11 +51,22 @@ bool HitDisplay::available() const {
 void HitDisplay::onEnable() {
     hits::use(true);
     lit_ = shown_ = 0.f;
+    seenSeq_ = ~0u;
 }
 
 void HitDisplay::onDisable() {
     hits::use(false);
     readout::hide(slot_);
+}
+
+bool HitDisplay::draws() const {
+    if (!place_.visible()) return false;
+#ifdef FACET_SHOTS
+    return true;
+#else
+    if (!canHide() || shown_ > 0.f) return true;
+    return hits::eventSeq(mobs_.load(std::memory_order_relaxed)) != seenSeq_;
+#endif
 }
 
 ImU32 HitDisplay::shade(ImU32 value) const {
@@ -85,7 +96,10 @@ void HitDisplay::paint(ImDrawList* d, const readout::Sheet& s, ImVec2 at, ImVec2
 }
 
 void HitDisplay::onFrame(ImDrawList* draw) {
-    const hits::Numbers n = hits::now(mobs_);
+    const bool withMobs = mobs_.load(std::memory_order_relaxed);
+    const uint32_t seq = hits::eventSeq(withMobs);
+    const hits::Numbers n = hits::now(withMobs);
+    seenSeq_ = seq;
     const float dt = ImGui::GetIO().DeltaTime;
     const unsigned long long at = changedAt(n);
     if (at != seen_) lit_ = std::exchange(seen_, at) < at ? 1.f : 0.f;

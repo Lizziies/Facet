@@ -3,6 +3,18 @@
 What changed in each Facet release, newest first. The launcher updates itself, and after an update Facet shows the
 notes of the new version under **Info & Key** in game.
 
+## 0.5.1 (2026-12-31)
+
+- Profiles save themselves now: whatever you change goes into the profile you have loaded, so nothing is lost when you press its key or switch to another one. Load your first profile, and the setup you had before is kept as one too.
+- Your last change is saved even when you close Minecraft right after it, and a card tells you when Windows won't let Facet write its files. A profile you pick in the launcher brings its color along.
+- Facet on your Discord profile: while you play, others see that you use Facet, with your playing time and two buttons to the website and the Facet Discord. Never your Minecraft name or the server. Facet tells you the first time, and one click turns it off.
+- Cosmetics on Minecraft's own skins: Alex, Steve, Efe and looks from the Character Creator can wear Facet's cosmetics too now. The launcher shows your figure in them, and your friends see their face.
+- A skin you pick in the launcher is on in Minecraft too when you wore one of Minecraft's own skins there, and the dressing room shows the same one. Before, you had to pick Facet's by hand.
+- Facet's start screen and pause menu only show with Facet now: once you close the launcher, Minecraft has its own again. While the game runs they stay, also when you close the launcher.
+- New button Remove Facet: it takes Facet's menus, modpacks and skin out of Minecraft and its folder off your PC. You find it in the launcher's settings under Help. Your worlds and texture packs stay.
+- Fixed: Minecraft's friends menu, your Minecraft profile and Account in the settings now show you your own skin's face too. In 0.5.0 you only saw it in the list of players.
+- Fixed: Toggle Sprint stayed on when you changed worlds or servers, a very quick tap on the menu key could get lost, and keys could get stuck when you switched windows.
+
 ## 0.5.0 (2026-12-28)
 
 - New launcher: it opens in a window, fills the screen after a double click on its top, stands upright on a turned monitor or stays small. Start any version, set up every module with a live preview, move the HUD and switch profiles before the game even runs. A running game takes every change at once.

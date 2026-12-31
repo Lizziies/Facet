@@ -67,6 +67,15 @@ void CpsDisplay::onDisable() {
     readout::hide(readout::CpsSlot);
 }
 
+bool CpsDisplay::draws() const {
+    if (!place_.visible()) return false;
+#ifdef FACET_SHOTS
+    return true;
+#else
+    return !active_.load(std::memory_order_relaxed) || shown_ > 0.f || clicksFor(buttons_.load(std::memory_order_relaxed)) != seen_;
+#endif
+}
+
 ImVec2 CpsDisplay::measure(const readout::Sheet& s) const {
     auto& parts = readout::beginParts({{"", "00"}});
     if (buttons_ == 1) parts.insert(parts.end(), {{"|", "", false, 0, false, true}, {"", "00"}});

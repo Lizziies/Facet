@@ -32,6 +32,10 @@ DurabilityWarn::DurabilityWarn()
 
 bool DurabilityWarn::available() const { return world::hooked(); }
 
+void DurabilityWarn::onEnable() { icons::needIcons(icons::DurabilityUse, true); }
+
+void DurabilityWarn::onDisable() { icons::needIcons(icons::DurabilityUse, false); }
+
 void DurabilityWarn::readSettings() {
     threshold_ = std::clamp(setting("threshold", 20), 5, 50);
     checkArmor_ = setting("armor", true);
@@ -54,7 +58,7 @@ void DurabilityWarn::tick(uintptr_t player) {
     if (!enabled() || !player) return;
     seenAt_.store(GetTickCount64(), std::memory_order_relaxed);
     game::Ref me = equip::refOf(player);
-    int itemAt = sigs::offset("stack.item", 8);
+    int itemAt = sigs::cachedOffset<struct DurStackItem>("stack.item", 8);
     int thresh = threshold_.load(std::memory_order_relaxed);
 
     Alert worst{};
@@ -91,6 +95,8 @@ void DurabilityWarn::tick(uintptr_t player) {
             ring = true;
         }
         alert_ = std::move(worst);
+        alertActive_.store(alert_.active, std::memory_order_release);
+        newsAt_.store(news_, std::memory_order_relaxed);
     }
     if (ring && sound_) chime_.play();
     static std::atomic<bool> told{false};
@@ -98,10 +104,11 @@ void DurabilityWarn::tick(uintptr_t player) {
 }
 
 bool DurabilityWarn::draws() const {
-    if (!place_.visible() || GetTickCount64() - seenAt_.load(std::memory_order_relaxed) > 1500) return false;
-    std::scoped_lock g(alertLock_);
+    if (!place_.visible() || !alertActive_.load(std::memory_order_acquire)) return false;
+    const ULONGLONG now = GetTickCount64();
+    if (now - seenAt_.load(std::memory_order_relaxed) > 1500) return false;
     const uint64_t stay = uint64_t(stay_.load(std::memory_order_relaxed)) * 1000;
-    return alert_.active && (!stay || GetTickCount64() - news_ < stay);
+    return !stay || now - newsAt_.load(std::memory_order_relaxed) < stay;
 }
 
 // the sample shows the piece that is about to break when there is one, so it always fits the box measured for it
@@ -143,7 +150,10 @@ ImVec2 DurabilityWarn::spot(ImVec2 size) const {
 
 void DurabilityWarn::paint(ImDrawList* d, ImVec2 at, float k, float alpha, bool sample) const {
     if (!sample && !draws()) return;
-    const Alert a = shown();
+    paintAlert(d, at, k, alpha, shown());
+}
+
+void DurabilityWarn::paintAlert(ImDrawList* d, ImVec2 at, float k, float alpha, const Alert& a) const {
     const look::Look& l = place_.face();
     const Sizes z = sizes(k, a);
     const ImVec2 size = room(z);
@@ -166,9 +176,10 @@ void DurabilityWarn::paint(ImDrawList* d, ImVec2 at, float k, float alpha, bool 
 void DurabilityWarn::onFrame(ImDrawList* draw) {
     if (!draws()) return;
     float k = place_.scale();
-    ImVec2 size = measure(k);
+    const Alert a = shown();
+    const ImVec2 size = room(sizes(k, a));
     int from = draw->VtxBuffer.Size;
-    paint(draw, place_.at(size, spot(size)), k, 1.f, false);
+    paintAlert(draw, place_.at(size, spot(size)), k, 1.f, a);
     hud::dim(draw, from, place_.opacity);
 }
 

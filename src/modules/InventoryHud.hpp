@@ -7,6 +7,7 @@
 #include <array>
 #include <atomic>
 #include <cstdint>
+#include <memory>
 #include <mutex>
 #include <string>
 
@@ -16,6 +17,8 @@ public:
     InventoryHud();
     bool available() const override;
     bool draws() const override;
+    void onEnable() override;
+    void onDisable() override;
     void onFrame(ImDrawList* draw) override;
     void readSettings() override;
     void drawText() override;
@@ -36,8 +39,10 @@ private:
     ImVec2 spot(ImVec2 size) const;
     void paint(ImDrawList* d, ImVec2 at, float k, float alpha, bool sample) const;
 
+    using Grid = std::array<SlotData, 27>;
+
     mutable std::mutex dataLock_;
-    std::array<SlotData, 27> grid_{};
+    std::shared_ptr<const Grid> grid_;
     std::array<uintptr_t, 27> lastItemPtr_{};
     std::array<int, 27> lastCount_{};
     std::atomic<uint64_t> seenAt_{0};

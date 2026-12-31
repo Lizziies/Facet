@@ -64,10 +64,10 @@ constexpr int wipeItems = 5, wipeKinds = 3;
 // without a player tick for this long the world is gone, and so is the fight
 constexpr ULONGLONG lostMs = 1500;
 
-FightStats* owner = nullptr;
+std::atomic<FightStats*> owner{nullptr};
 
 void event(const game::Ref& who, int id) {
-    if (owner && id == events::Totem) owner->popped(who);
+    if (FightStats* cur = owner.load(std::memory_order_acquire); cur && id == events::Totem) cur->popped(who);
 }
 
 std::string clock(float seconds) {
@@ -279,6 +279,11 @@ FightStats::FightStats()
               }});
 }
 
+FightStats::~FightStats() {
+    FightStats* expected = this;
+    owner.compare_exchange_strong(expected, nullptr, std::memory_order_acq_rel);
+}
+
 std::array<bool, 8> FightStats::shows() const { return {showHits_, showCrystals_, showPops_, showCps_, showPing_, showItems_, showDealt_, headline_ == 1}; }
 
 ImVec2 FightStats::spot(ImVec2 size) const {
@@ -408,11 +413,13 @@ bool FightStats::draws() const {
 }
 
 void FightStats::onEnable() {
+    icons::needIcons(icons::FightStatsUse, true);
     input::countClicks(true);
     if (showDealt_) events::start();
 }
 
 void FightStats::onDisable() {
+    icons::needIcons(icons::FightStatsUse, false);
     input::countClicks(false);
     std::scoped_lock g(lock_);
     active_ = pending_ = false;

@@ -100,9 +100,14 @@ uintptr_t get(Wrapper* w) { return reinterpret_cast<Plain>(slot(w->closure, 5))(
 using RegisterFn = uintptr_t (*)(uintptr_t bag, uintptr_t source, uintptr_t target, uintptr_t control, uintptr_t fn);
 RegisterFn original = nullptr;
 bool installed = false;
-UiBoost* self = nullptr;
+std::atomic<UiBoost*> self{nullptr};
 uintptr_t imageStart = 0, imageEnd = 0;
 std::atomic<ULONGLONG> nextLog{0};
+
+bool uiBoostActive() {
+    UiBoost* cur = self.load(std::memory_order_acquire);
+    return cur && cur->enabled();
+}
 
 bool inImage(uintptr_t a) { return a >= imageStart && a < imageEnd; }
 
@@ -404,7 +409,7 @@ void request(uintptr_t closure, uintptr_t name, uintptr_t data) {
     hook::Active hold;
     bool skip = false;
     char text[40]{};
-    if (self && self->enabled())
+    if (uiBoostActive())
         guard::call("ui boost", [&] {
             report();
             if (!nameOf(name, text)) return;
@@ -532,10 +537,11 @@ void buildKept(uintptr_t controller, bool all) {
 }
 
 bool paceAddChat(uintptr_t controller, uintptr_t text, float seconds, bool catchUp) {
-    const bool activePace = self && self->enabled() && paceChat.load(std::memory_order_relaxed) && !catchUp;
+    const bool enabledPace = uiBoostActive() && paceChat.load(std::memory_order_relaxed);
+    const bool activePace = enabledPace && !catchUp;
     if (!activePace) {
         bool any = std::any_of(kept.begin(), kept.end(), [&](const Line& l) { return l.controller == controller; });
-        if (self && self->enabled() && paceChat.load(std::memory_order_relaxed)) ++chat.atOnce;
+        if (enabledPace) ++chat.atOnce;
         if (any) buildKept(controller, true);
         return false;
     }
@@ -570,14 +576,14 @@ void paceHudTick(uintptr_t controller, bool resetting, bool catchUp) {
         any = false;
     }
     if (!any) return;
-    const bool all = catchUp || !(self && self->enabled() && paceChat.load(std::memory_order_relaxed));
+    const bool all = catchUp || !(uiBoostActive() && paceChat.load(std::memory_order_relaxed));
     buildKept(controller, all);
 }
 
 uintptr_t registerNotification(uintptr_t bag, uintptr_t source, uintptr_t target, uintptr_t control, uintptr_t fn) {
     hook::Active hold;
     const int before = alive;
-    if (self && self->enabled() && trusted.load(std::memory_order_relaxed))
+    if (uiBoostActive() && trusted.load(std::memory_order_relaxed))
         guard::call("ui boost", [&] {
             wrap(fn);
             report();
@@ -600,7 +606,7 @@ UiBoost::UiBoost()
              "Server menus and scoreboards from a resource pack can drop frames. This lets Minecraft build them with less "
              "work. What you see stays the same.") {
     present("Server Lag Fix", "Utility", "boost", "Fewer stutters from server menus.");
-    self = this;
+    self.store(this, std::memory_order_release);
     const auto base = reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr));
     auto* nt = reinterpret_cast<IMAGE_NT_HEADERS64*>(base + reinterpret_cast<IMAGE_DOS_HEADER*>(base)->e_lfanew);
     imageStart = base;
@@ -633,6 +639,11 @@ UiBoost::UiBoost()
         gamechat::setPacer(paceAddChat, paceHudTick);
         logger::info("ui boost: chat pacing attached to shared chat hooks");
     }
+}
+
+UiBoost::~UiBoost() {
+    UiBoost* expected = this;
+    self.compare_exchange_strong(expected, nullptr, std::memory_order_acq_rel);
 }
 
 void UiBoost::readSettings() {
